@@ -1,0 +1,79 @@
+# rsync --exclude-from 清单：从桥的源码目录导出仓库副本时排除的内容。
+# 同步脚本另有白名单和禁词拦截，这份清单只是第一道。
+
+# 运行环境和缓存
+.venv/
+__pycache__/
+*.pyc
+.backup/
+.humanize/
+.git/
+.DS_Store
+
+# 日志、进程记录、锁
+*.log
+*.out
+*.pid
+*.lock
+router/bridge.process.json
+router/consumer.process.json
+router/*.process.json
+router/.bridge-control.lock
+router/sync.now
+
+# 个人配置和凭据（仓库里只放 example）
+router/config.py
+herdr.local.json
+router/clusters.json
+.env
+*.key
+*.pem
+app.json
+server-app.json
+server-owner.json
+
+# 运行状态（群、会话、发送队列、远端连接）
+router/state.json
+router/groups.json
+router/outbox.json
+router/spawned.json
+router/workers.json
+router/remote_state.json
+router/remote-links.json
+router/remote-trial*
+router/group_style.json
+router/sessions_registry.txt
+router/server_sessions.json
+router/server_state.json
+
+# 收到的附件、语音、跨会话队列、群记录、工作文档状态、测试注入
+router/inbox/
+router/voice/
+router/asks/
+router/inject/
+router/grouplog/
+router/workdocs/
+
+# 前台工作目录里的个人内容（目录本身由 overlay 的 .gitkeep 建出）
+frontdesk/
+
+# 内部记录和原始附件：不进仓库，仓库文档由 overlay 提供
+docs/
+verification/
+vendor/
+upstream/
+README.md
+
+# 测试残留
+tests/__pycache__/
+/tmp/
+
+# 仓库自己维护的文件（源码目录里没有或不用源码的版本）：排除后 rsync --delete 不会删掉它们
+/scripts/
+/.gitignore
+/LICENSE
+/*.example.json
+
+# 本地实现（具体服务商），不进仓库
+router/asr_local.py
+router/*.local.md

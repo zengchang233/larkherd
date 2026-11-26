@@ -1,0 +1,26 @@
+{
+ "_doc": "Test fixture for the tests (tests/_bootstrap.py points clusters.FILE here): the same shape as a real clusters.json, neutral names. cluster-a = the server bridge's own nodes, cluster-b = reached only from node7.",
+ "cluster-a": {
+  "hosts": {
+   "node7": {"ssh": "node7-ssh", "hostname": "h-node7"},
+   "node8": {"ssh": "node8-ssh", "hostname": "h-node8"},
+   "node9": {"ssh": "node9-ssh", "hostname": "h-node9"}
+  },
+  "herdr_session": "{host}",
+  "shared_home": true,
+  "reach": {"server": "local", "mac": "ssh"},
+  "groups_by": "server",
+  "auto_group": ["node8"]
+ },
+ "cluster-b": {
+  "hosts": {
+   "ext1": {"ssh": "ext1-ssh", "hostname": "ext1-ssh"},
+   "ext2": {"ssh": "ext2-ssh", "hostname": "ext2-ssh"}
+  },
+  "herdr_session": "{host}",
+  "shared_home": true,
+  "reach": {"server": "ssh@node7", "mac": "ssh"},
+  "groups_by": "server",
+  "auto_group": ["ext1", "ext2"]
+ }
+}

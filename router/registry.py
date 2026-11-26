@@ -1,0 +1,63 @@
+"""sessions_registry.txt: one session per line, `name | dir or repo | doing | updated`.
+
+A session gets a group only if its herdr workspace is allowlisted AND it is registered here. The name may
+be written as `workspace_id/name` to disambiguate equal names in different workspaces.
+"""
+import time
+from pathlib import Path
+from typing import List, Optional
+
+from common import HERE, file_lock
+
+PATH = HERE / "sessions_registry.txt"
+
+
+def load(path: Path = None) -> List[dict]:
+    path = path or PATH
+    rows = []
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        cells = [c.strip() for c in line.split("|")]
+        if not cells[0]:
+            continue
+        cells += [""] * (4 - len(cells))
+        rows.append({"name": cells[0], "dir": cells[1], "doing": cells[2], "updated": cells[3]})
+    return rows
+
+
+def find(name: str, workspace_id: str = "", path: Path = None) -> Optional[dict]:
+    rows = load(path)
+    for row in rows:
+        if workspace_id and row["name"] == f"{workspace_id}/{name}":
+            return row
+    for row in rows:
+        if row["name"] == name:
+            return row
+    return None
+
+
+def upsert(name: str, directory: str = "", doing: str = "", path: Path = None) -> None:
+    path = path or PATH
+    stamp = time.strftime("%m-%d %H:%M")
+    with file_lock(Path(path)):
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        out, done = [], False
+        for line in lines:
+            cells = [c.strip() for c in line.split("|")]
+            if not done and cells and cells[0] == name and not line.lstrip().startswith("#"):
+                cells += [""] * (4 - len(cells))
+                out.append(" | ".join([name, directory or cells[1], doing or cells[2], stamp]))
+                done = True
+            else:
+                out.append(line)
+        if not done:
+            out.append(" | ".join([name, directory, doing, stamp]))
+        Path(path).write_text("\n".join(out) + "\n", encoding="utf-8")

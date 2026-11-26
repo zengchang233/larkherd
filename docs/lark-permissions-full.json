@@ -1,0 +1,25 @@
+{
+  "scopes": {
+    "tenant": [
+      "im:message.p2p_msg:readonly",
+      "im:message:send_as_bot",
+      "im:message:readonly",
+      "im:chat:create",
+      "im:chat:update",
+      "im:chat:delete",
+      "im:chat:read",
+      "im:chat.members:read",
+      "im:message.group_at_msg:readonly",
+      "im:message.group_at_msg.include_bot:readonly",
+      "im:message.group_msg",
+      "im:message.reactions:write_only",
+      "im:message:update",
+      "im:chat.top_notice:write_only",
+      "docx:document",
+      "docs:permission.member:create",
+      "docs:document.media:upload",
+      "board:whiteboard:node:create"
+    ],
+    "user": []
+  }
+}

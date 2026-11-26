@@ -1,0 +1,52 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Logs, process records, locks
+*.log
+*.out
+*.pid
+*.lock
+router/bridge.process.json
+router/consumer.process.json
+router/*.process.json
+router/sync.now
+
+# Local configuration and credentials (copy the *.example files and fill them in)
+router/config.py
+router/clusters.json
+router/*.local.md
+herdr.local.json
+.env
+*.key
+*.pem
+
+# Runtime state
+router/state.json
+router/groups.json
+router/outbox.json
+router/spawned.json
+router/workers.json
+router/remote_state.json
+router/remote-links.json
+router/remote-trial*
+router/group_style.json
+router/sessions_registry.txt
+router/server_sessions.json
+router/server_state.json
+
+# Received attachments, voice, queues, group logs, work-doc state, test injection
+router/inbox/
+router/voice/
+router/asks/
+router/inject/
+router/grouplog/
+router/workdocs/
+
+# The front desk's working directory: keep only the folder
+frontdesk/*
+!frontdesk/.gitkeep
+
+# Local speech-to-text implementation (see config.example.py: ASR_MODULE)
+router/asr_local.py

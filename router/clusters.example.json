@@ -1,0 +1,34 @@
+{
+  "_doc": [
+    "Copy to router/clusters.json (yours, not in the repository) and fill in your own clusters. Keys starting with _ are ignored.",
+    "Each top-level key is a cluster name (lowercase, also used as the place tag of its groups in Lark).",
+    "hosts: {label: {ssh, hostname}}. label = how the bridge names the host (group names are <label>/<session>); ssh = the name your ~/.ssh/config knows it by (from the Mac, and from the gateway node for an outside cluster); hostname = what `hostname` prints there (the server bridge finds its own node by it).",
+    "herdr_session: the herdr session name on each host; {host} becomes the label.",
+    "shared_home: true when the hosts share one home folder. A note for people only: no code reads it. The server bridge's own (local) cluster must share /home whatever it says: its nodes talk, lock and keep their Lark credentials through files there (cross-node flock: verify once by hand).",
+    "reach: how each side gets there. Sides: mac (the Mac bridge and its bot) and server (the server bridge and its own bot). Values: local = this is the server bridge's own cluster (at most one), ssh = plain ssh from that side, ssh@<node> = only from that node of the local cluster (a gateway). The optional access gate under ssh is configured in config.py (ACCESS_GATE), not here.",
+    "groups_by: mac or server: the one side whose bot owns this cluster's session groups. It must appear in reach. The other side never connects to these hosts for groups.",
+    "auto_group: hosts whose new sessions get a group by themselves; the others only through /group in a DM.",
+    "Check a new entry with: python3 router/clusters.py check <cluster>"
+  ],
+  "cluster-a": {
+    "hosts": {
+      "node1": {"ssh": "cluster-a-head1", "hostname": "a-head1"},
+      "node2": {"ssh": "cluster-a-head2", "hostname": "a-head2"}
+    },
+    "herdr_session": "{host}",
+    "shared_home": true,
+    "reach": {"server": "local", "mac": "ssh"},
+    "groups_by": "server",
+    "auto_group": ["node1", "node2"]
+  },
+  "cluster-b": {
+    "hosts": {
+      "gpu1": {"ssh": "cluster-b-gpu-1", "hostname": "cluster-b-gpu-1"}
+    },
+    "herdr_session": "{host}",
+    "shared_home": false,
+    "reach": {"server": "ssh@node1", "mac": "ssh"},
+    "groups_by": "server",
+    "auto_group": ["gpu1"]
+  }
+}

@@ -1,0 +1,249 @@
+# 日常使用与会话工具手册
+
+本文涵盖 Mac 机器人私信命令、单聊菜单、额度查询、会话群交互与命令表、三级消息卡片、模型切换、重启接回、附件限制以及供前台和任务会话调用的全部脚本。
+
+---
+
+## 1. Mac 机器人私信命令与前台引擎
+
+### 1.1 私信命令
+
+命令会先 `.strip().lower()` 处理。前台的回复、回执和 `/frontdesk` 的回答均为卡片，按引擎配色（Claude 橙色、Gemini 蓝色），标题带模型名（取自 `FRONTDESK_MODEL` / `FRONTDESK_AGY_MODEL`）：
+
+| 输入 | 行为 |
+|---|---|
+| `/ping`、`ping` | 回复 `pong：通路正常。当前空闲。`／`当前有任务在跑。`（会话群未启用时末尾附加「（会话群未启用）」） |
+| `/help`、`help`、`/?` | 发送帮助信息（含 `/frontdesk`、`/quota` 及图片、文件、语音用法） |
+| `/status` | 空闲显示排队数、前台引擎和会话号；忙碌显示已运行分钟数、引擎、前 80 字、最近动作、最近 300 字和排队数 |
+| `/cancel` | 向当前前台轮次的进程组发送 `SIGTERM`，回「正在取消当前任务。」 |
+| `/new` | 清空**当前引擎**的会话号，下一条消息开新会话（不影响另一个引擎保存的会话号） |
+| `/frontdesk` | 不带参数查看当前引擎与会话号；`/frontdesk agy`（也认 `gemini`、`neon`）或 `/frontdesk claude` 切换，当前轮次结束后生效 |
+| `/quota`、`/usage` | 查本机 Claude、Codex、Gemini（agy）每周剩余额度，不跑模型（没装的那家如实说明） |
+| `/groups` | 列出会话群（含群分享链接和工作文档链接，停用的标「（已停用）」） |
+| `/group 会话名` | 为该会话建群或恢复转发；未登记则自动登记再同步 |
+| `/ungroup 会话名` | 将群设为 paused，停止转发 |
+| `/stop` | 取消当前任务，回复「远程通道已关闭。回到电脑后可以重新启动。」并干净退出（LaunchAgent 不会自动拉起） |
+| 语音 | 后台转写后回复「听到的是：「…」」再排队 |
+| 图片 | 立即下载，等待 2 分钟内的下一条文字合并交给前台 |
+| 文件 | 仅记录 `lark-file:<消息 id>` 引用不立即下载，等待 2 分钟 |
+| 视频（media） | 回复「暂不支持视频，这条没有转交。」 |
+| 其余文字 / post | 排队交给前台执行一轮 |
+
+### 1.2 单聊快捷菜单（可选）
+
+如在开发者后台配置了单聊菜单（动作选「发送文字消息」，配置方法见 [Mac 端搭建指南](setup-mac.md#73-单聊快捷菜单可选需要人操作)），点菜单项等于发出以下文字（不分大小写）：
+
+- `当前模型` → `/frontdesk`
+- `切到 Claude` → `/frontdesk claude`
+- `切到 Gemini` → `/frontdesk agy`
+- `额度` / `查询额度` / `剩余额度` → `/quota`
+
+### 1.3 额度查询机制
+
+`/quota`（或 `/usage`）不跑模型，分别调用：`claude -p /usage --output-format json`、`codex app-server`（读 rate limits）、`agy -p /usage`。每个工具都在干净环境、空临时目录里运行，不读、不打印任何凭据，不改工具自身设置。在 Mac 终端也可以单独运行预览输出：
+
+```sh
+python3 router/quota.py
+```
+
+### 1.4 前台排队、重试与双引擎
+
+- **排队与进度**：一次只执行一轮；每 20 分钟发一次「还在处理中。」+ 状态。
+- **API 断网重试**：若回复以 `API Error` 开头且含网络错误字样，每 30 秒探测 `https://api.anthropic.com/`（任意 HTTP 状态即算连通），通后自动重做，最多 3 次。
+- **Claude 引擎**：每轮先读 `router/ROUTER.md`、`router/ROUTER.local.md`（本机规则，有就读）和 `router/sessions_registry.txt`；禁止在轮次里直接跑 `stop.sh`/`start.sh`，需要重启时用 `nohup <CODE_DIR>/router/restart_when_idle.sh >/dev/null 2>&1 &`。
+- **agy 引擎**：由于 agy 没有 `--append-system-prompt`，桥每轮前把通道规则、Claude 前台的记忆、`frontdesk/AGENTS.local.md`（本机规则，可选）和 `frontdesk/agy-notes.md` 写入 `frontdesk/GEMINI.md`（控制在 22,000 字节内）；第一次接手会读 `frontdesk/HANDOFF-frontdesk.md`（可选，不存在就跳过）。这些文件都在 `frontdesk/` 里，不进仓库。Claude 与 agy 的会话号分开保存在 `state.json` 的 `session_id` 和 `agy_conversation_id`，切回去接着原来的对话。
+
+---
+
+## 2. 会话群生命周期与消息规则
+
+### 2.1 会话如何拿到群
+
+- 桥每 60 秒（或检测到 `router/sync.now` 时立即）扫描白名单工作区内的 `claude`、`codex`、`agy` 会话。
+- **建群条件**：Claude 会话需**同时**在白名单工作区且登记在 `router/sessions_registry.txt`（格式：`名字 | 目录或仓库 | 在做什么 | 更新时间`，`#` 开头为注释，名字不可含 `|`）；Codex 与 agy 在白名单工作区会自动登记。同名会话出现在多个工作区且登记表未写 `工作区/名字` 时不建群。
+- **群属性与命名**：私有群，你是群主，机器人是管理员。群名格式为 `<name> · <title>`（远端为 `<主机>/<name>`，非 claude 加「（codex）」「（agy）」，截断至 60 字）。会话 `/rename` 改名或 `/clear` 换会话号时自动沿用原群。
+- **群头像与标签**：头像按种类取 `assets/avatars/claude.png`、`codex.png`、`gemini.png`（首次上传后缓存 `image_key` 至 `router/group_style.json`）。飞书标签按种类（`Claude`/`Codex`/`Gemini`）和位置（`本机` 或 `clusters.json` 集群名）归类，复用同名标签且从不修改你的其他标签。
+
+### 2.2 群消息路由规则
+
+- 忽略机器人自己的消息。
+- 图片和文件只收群主的，缓存 10 分钟与群主下一条 `@` 任务合并；视频拒收。
+- **不 `@` 机器人**：仅两类有效——群主发 `/` 开头命令，或群主发语音且群内真人数 ≤ 1（真人数缓存 5 分钟，查询失败按 1 人计）。
+- **`@` 机器人**：`/` 开头当命令；可解析为菜单选项数字（「2」「选2」「第2项」「选第二项」）当选菜单；其余为任务。其他机器人只能派文字任务，且受限流约束（10 分钟超 8 次暂停 30 分钟，群主 `/bots on` 可提前恢复）。
+- 非群主派的任务打进终端前自动加「【来自 `<名字>`】」；消息开头的 `!` 自动替换为全角「！」以防触发 Claude Code shell 模式。
+- **群主专用命令**：`/exit`、`/bots`、`/input`、`/discard`、`/model`、`/effort`、`/clear`、`/move-herdr`。
+
+### 2.3 群命令完整表
+
+| 命令 | 作用 | 权限 | 是否需要 @ |
+|---|---|---|---|
+| `/status` | 状态、最近一轮实际模型与强度、会话号 + 屏幕最后 12 行 | 真人 | 群主不用；他人要 @ |
+| `/screen` | 返回整屏（45 行） | 真人 | 同上 |
+| `/esc` / `/enter` | 发送 Esc / Enter | 真人 | 同上 |
+| `/keys <键…>` | 发送按键串，仅允许 `up down left right enter esc tab shift+tab space backspace y n 1-9`（含别名 `escape`、`return`、`spc`） | 真人 | 同上 |
+| `/type <内容>` | 菜单里选「N. Type something」项并输入自定义文本回车 | 真人 | 同上 |
+| `/compact` 及其他未知 `/xxx` | 原样打进会话（卡在菜单上时改为贴菜单） | 真人 | 同上 |
+| `/clear` | 原样打进会话 | 仅群主 | 不用 |
+| `//xxx` | 把 `/xxx` 原样发给会话本身（`//model`、`//effort` 直接拒绝） | 真人 | 群主不用 |
+| `/bots on`、`/bots off` | 开关其他机器人派活 | 仅群主 | 不用 |
+| `/model [名字]`、`/effort [级别]` | 查看或以同一会话号安全重开切换模型/强度（见 2.5） | 仅群主 | 不用 |
+| `/input on`、`/input off` | 仅远端群：开关群主向远端终端输入 | 仅群主 | 不用 |
+| `/discard` | 仅远端群：清空远端输入框残留草稿 | 仅群主 | 不用 |
+| `/move-herdr` | 仅远端裸 ssh 会话：搬进该服务器 herdr | 仅群主 | 不用 |
+| `/help` | 重贴群帮助 | 真人 | 群主不用 |
+| `/exit` | 优雅退出会话（最多等 20 秒）并解散群 | 仅群主 | 不用 |
+| `@机器人 2` / `@机器人 <任务>` | 卡菜单时选第 N 项；否则作为任务打进终端 | 真人（机器人可派文字任务） | 要 @ |
+
+### 2.4 三级消息卡片、菜单与送达确认
+
+| 级别 | 样式 | @ 规则 | 场景 |
+|---|---|---|---|
+| 🔴 要你处理（action） | 红色卡片「🔴 要你处理 · `<会话>`」 | @ 群主（及非群主派活人） | 等选菜单、会话消失、报错、回复以「需要你：」开头 |
+| 🟢 结果（result） | 绿色卡片「🟢 结果 · `<会话>`」 | 不 @ 群主，只 @ 派活同事 | 一轮最终回复 |
+| ⚪ 记录（record） | 无标题灰色小字卡（5 分钟内连续记录最多合并 8 行） | 不 @ | 派活转贴、系统提示、进度 |
+| 直接回答（reply） | 普通 markdown 文本 | 可 @ | 对 `/status` 等即时命令的回复 |
+
+- 单卡正文上限 8000 字，超出部分以纯文本续发。
+- 若本轮 `notify.py` 已发过同内容，桥先按相似度（≥ 0.85）去重，拿不准时调用无状态 `claude-haiku-5-5` 判定，避免重复刷屏。
+- **送达确认**：文字任务打进终端后 8 秒内在会话记录中看到才给原消息加 OK 表情，未看到会发警告提示你先发 `/screen` 确认。按键类立刻加 OK。
+- **自动信任文件夹**：仅对 `spawn_session.py` 30 分钟内新开的会话、目录一致且屏幕确认为信任对话框时自动选「Yes, I trust this folder」，其他菜单一律贴红卡等你选。
+
+### 2.5 `/model` 与 `/effort` 取值及重开机制
+
+禁止转发 Claude Code 自己的 `/model` 和 `/effort`（因为 Claude Code 2.1.330 会写入 `~/.claude/settings.json` 污染全局默认值）。桥的 `/model`、`/effort` 会等会话空闲后用原会话号安全退出并重开，下一轮跑完自动核实实际使用的模型。
+
+| 种类 | 别名 → 模型 ID | 允许完整 ID 正则 | effort 取值 |
+|---|---|---|---|
+| `claude` | `opus→claude-opus-5-5`、`fable→claude-fable-5-2`、`sonnet→claude-sonnet-5-5`、`haiku→claude-haiku-5-5` | `^claude-[a-z]+(?:-\d+){1,3}(?:\[1m\])?$` | `low medium high xhigh max` |
+| `codex` | `astra→gpt-6.2-astra`、`sol→gpt-6.2-sol`、`terra→gpt-6.1-terra`、`luna→gpt-6-luna` | `^gpt-[a-z0-9][a-z0-9.\-]{0,40}$` | `low medium high xhigh max ultra` |
+| `agy` | `neon→gemini-4-neon`、`carbon→gemini-4-carbon`、`argon→gemini-4-argon`、`hydrogen→gemini-4-hydrogen`、`flash→gemini-3.8-flash` | `^gemini-[a-z0-9][a-z0-9.\-]{0,40}$`（尾部 `-low/-medium/-high/-xhigh` 拆为 effort） | neon、hydrogen：`low medium high xhigh`；carbon、argon、flash：`low medium high` |
+
+重开拒绝条件：输入框有草稿（`draft_in_input_box`）、Claude 有后台任务（排队 30 秒重试）、窗格里不是从 shell 启动（`no_shell_in_pane`）、命令行不可读或含未知参数。
+
+### 2.6 会话消失、Mac 重启接回与消息补收补发
+
+- **消失与解散**：会话丢失超过 90 秒贴红卡，30 分钟未恢复则解散群，并私信最后结论、工作文档链接和 `cd <cwd> && claude --resume <sid>` 恢复命令。重开中（120 秒）、退出中（60 秒）和远端主机离线不计为消失。
+- **Mac 重启自动接回**：每次开机执行一次（首次运行只记录开机时间，从下次重启起生效；开机超过 12 小时后才启动桥不接回）。满足条件的本机 active 会话自动在 herdr 新标签页以原会话号接回，并群内通知加私信汇总。
+- **补收与补发**：启动时、每 5 分钟、或睡眠唤醒（墙钟与单调时钟差 > 120 秒）时补收漏掉的消息（每次最多拉第一页 50 条；私信补收需先收到过至少一条实时私信以记录 `p2p_chat_id`）。发送失败的消息进入 `router/outbox.json`（最多 500 条），每 15 秒按 brand 探测对应开放平台（飞书 `open.feishu.cn`，Lark `open.larksuite.com`）可达后按序补发。
+
+---
+
+## 3. 图片、文件与语音限制
+
+| 限制项 | 规则 |
+|---|---|
+| 单个文件 | ≤ 100 MB（飞书机器人上限） |
+| 单张图片 | 远端主机自下载强制 ≤ 10 MB；本机下载不查大小 |
+| Mac 前台转交服务器的副本 | 图片和文件均 ≤ 10 MB |
+| 每条附件数量 | 最多 9 个 |
+| 本地保留期 | 7 天（每次下载自动清理 7 天前目录） |
+| 拒收扩展名 | `exe msi msp dll scr com cpl sys drv bat cmd ps1 psm1 vbs vbe jse wsf wsh hta lnk app dmg pkg mpkg deb rpm apk aab ipa appimage snap so dylib jar` |
+| 拒收视频 | 飞书视频消息，以及 `mp4 mov mkv webm avi wmv flv m4v mpg mpeg 3gp rmvb rm f4v` |
+| 二进制魔数拦截 | 文件头为 `MZ`、ELF、Mach-O 的文件一律拒收，不看扩展名 |
+
+---
+
+## 4. 会话工具命令参考
+
+所有 `router/*.py` 脚本一律通过 `.venv/bin/python router/xxx.py` 或 `python3 router/xxx.py` 运行，不依赖文件执行位。
+
+### 4.1 `ask.py`（跨会话派活与退出）
+
+```
+python3 router/ask.py [-h] [--from SENDER] --to TO [--info] [--frontdesk]
+                      [--quote QUOTE] [--file IMAGE] [--exit] [--wait WAIT]
+                      [text]
+  python3 router/ask.py --from A --to B "任务"          post 【来自 A】… in B's group and type it into B's terminal
+  python3 router/ask.py --from A --to B --info "通知"   only post it in B's group
+  python3 router/ask.py --frontdesk --to B --quote "用户原话" "派活说明"
+  python3 router/ask.py --frontdesk --exit --to B --quote "用户原话"
+  --frontdesk           前台派活：群里先贴用户原话
+  --quote QUOTE         用户原话（原文，不要改写）；配合 --frontdesk
+  --file, --image IMAGE 附件（可多次，最多 9 个）：桥下载到 router/inbox 里的图片或文件，或前台私信里收到的 lark-file:<消息 id>
+  --exit                前台专用：照群里 /exit 的流程退出并解散群，不往会话里打任何任务
+  --wait WAIT
+```
+
+按进程树核验调用者身份：`--from` 只能写自己；`--frontdesk` 在进程树里找得到调用它的 Claude/agent 会话时，要求其工作目录必须是 `config.WORKDIR`（因此在 Claude Code 等 agent 里直接跑会被拒「--frontdesk 只能由 Lark 前台调用」，人在普通终端里跑不会被拒）。输出单行 JSON `{"ok", "request", "outcome"}`。
+
+### 4.2 `spawn_session.py`（新开会话）
+
+```
+python3 router/spawn_session.py [-h] --title TITLE --task TASK [--name NAME]
+                                [--cwd CWD] [--quote QUOTE]
+                                [--kind {claude,codex,agy}] [--host HOST]
+                                [--model MODEL] [--effort EFFORT]
+  --quote QUOTE         用户原话（原文），群里会先贴这一段
+  --kind {claude,codex,agy}  会话种类，默认 claude
+  --host HOST           开在指定主机的 herdr 里（默认本机）
+  --model MODEL         模型；默认 claude-opus-5-5 / gpt-6.2-astra / gemini-4-neon（见 config.py）
+  --effort EFFORT       推理强度；默认 xhigh（codex 可选 low..ultra，agy 的 Neon 可选 low..xhigh）
+```
+
+`--name` 匹配 `[a-z][a-z0-9_-]{0,31}`（默认 `s<月日>-<时分秒>`）。在服务器上运行必须加 `--host`。herdr 未就绪或失败时退出码 3 并提示 `fallback: "<CODE_DIR>/router/spawn_worker.py"`。
+
+### 4.3 `spawn_worker.py`（无 herdr 时的后台 worker）
+
+```
+python3 router/spawn_worker.py [-h] [--name NAME] [--task TASK] [--model MODEL]
+                               [--effort EFFORT] [--list]
+  --model MODEL    模型，默认 config.NEW_SESSION_MODEL
+  --effort EFFORT  推理强度 low/medium/high/xhigh/max，默认 config.NEW_SESSION_EFFORT
+```
+
+后台在 `WORKDIR` 运行无头 Claude，完成后通过 `python3 router/notify.py --from <name> --dm` 私信回传结果。同名再次调用会续接同一个 worker。
+
+### 4.4 `notify.py`（会话主动发消息）
+
+```
+python3 router/notify.py [-h] --from SENDER [--file FILE] [--dm] [--progress] [text]
+  --from SENDER  your session name, e.g. proj-a
+  --dm           always send as a private message
+  --progress     中途进度：群里显示成灰色「记录」小字，连着的几条合成一条
+```
+
+有群发群，无群或加 `--dm` 发私信；正文以「需要你：」开头发红卡并 @ 你，`--progress` 发灰卡，其余发绿卡。
+
+### 4.5 `workdoc.py`（工作文档与置顶卡片）
+
+```
+  python3 router/workdoc.py init  --session S --spec spec.json        create doc, send + pin card, rename group
+  python3 router/workdoc.py card  --session S [--goal ..] [--summary ..] [--status 进行中|等你拍板|暂停|完成] [--title ..] [--origin ..]
+  python3 router/workdoc.py task add --session S "子任务"            | task done|undo|rm --session S N
+  python3 router/workdoc.py quote --session S "原话" --source "谁，日期"
+  python3 router/workdoc.py link  --session S "标题" URL | ref --session S "说明或路径" | attach --session S FILE
+  python3 router/workdoc.py table --session S --name N --file F (csv/tsv/json/md) | chart --session S --name N --mermaid F
+  python3 router/workdoc.py image --session S --name N --file F | drop --session S --name N
+  python3 router/workdoc.py show  --session S
+```
+
+`--session` 必须为调用者自身会话名。建文档失败时自动降级为只维护群置顶卡片（颜色：进行中 blue、等你拍板 orange、暂停 grey、完成 green）。
+
+### 4.6 `fetch_file.py`（下载私信文件引用）
+
+```
+python3 router/fetch_file.py [-h] ref [ref ...]
+    python3 router/fetch_file.py lark-file:om_xxx [lark-file:om_yyy ...]
+```
+
+仅在需要于 Mac 本机阅读内容时调用；派给远端会话直接把 `lark-file:` 引用传给 `ask.py --file`。post 中的第 n 个文件记作 `lark-file:<消息 id>:<n>`。
+
+### 4.7 `testdirs.py`（测试会话临时目录）
+
+```
+python3 router/testdirs.py [-h] {make,cleanup,forget} ...
+    python3 router/testdirs.py make lark-file-test               -> {"ok": true, "path": "/private/tmp/lark-bridge-tests-<uid>/..."}
+    python3 router/testdirs.py make lark-test --host host-b
+    python3 router/testdirs.py cleanup <path> [--host host-b]   (normally automatic: groups.GroupManager.finalize)
+    python3 router/testdirs.py forget <path>... [--host host-b] drop ~/.claude.json entries of folders that are gone
+```
+
+测试目录位于 `/tmp/lark-bridge-tests-<uid>/`，该目录会话的红卡自动降级为灰色记录且不 @，群结束时自动清理目录、会话记录、`~/.claude.json` 条目及 herdr 标签页。
+
+### 4.8 其他辅助工具
+
+- `python3 router/quota.py`：查看本机 Claude、Codex、Gemini（agy）每周剩余额度，输出与手机 `/quota` 一致。
+- `python3 router/group_style.py {backfill [--dry-run], tags}`：批量补设群头像和标签，查看标签名。
+- `python3 router/service.py {start, stop, status, restart-when-idle, run}`：管理 Mac 桥进程；`restart-when-idle` 等待连续 30 秒无工作子进程（最多 4 小时）后重启。
+- `python3 router/inject.py {enable --hours N, disable, send ...}`：默认关闭的测试注入口（最多开启 4 小时），注入事件走真实群路由规则，不进前台私信。
+- `python3 router/remote.py probe [host …]` / `python3 router/remote.py trial --hours 26 [host …]`：只读探查远端可发现的会话。

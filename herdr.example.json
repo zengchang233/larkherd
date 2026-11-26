@@ -1,0 +1,7 @@
+{
+  "executable": "herdr",
+  "session": "lark",
+  "allowed_workspace_ids": ["w1"],
+  "spawn_workspace_id": "w1",
+  "spawn_cwd": "<HOME>/work"
+}

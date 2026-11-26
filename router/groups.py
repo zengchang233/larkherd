@@ -1,0 +1,2289 @@
+"""Second layer: one Lark group per Claude Code session.
+
+GroupManager is driven by bridge.py threads:
+  sync()       every 60 s (or at once when spawn_session touches sync.now): herdr agents in allowlisted workspaces ->
+               foreground claude PID -> ~/.claude/sessions/<pid>.json -> name / sessionId / cwd -> transcript.
+               Registered sessions get a private group (owner = you, bot = manager, uuid against duplicates).
+  handle()     a group message event: rules.decide(), then type into the terminal (identity re-checked first),
+               keys/menu input for humans only, OK reaction once the prompt shows up in the transcript.
+  tail()       every 2 s: new transcript lines -> finished turn -> reply posted back (redacted, labelled by origin);
+               blocked menus are posted once.
+  asks()       asks/ requests from ask.py / spawn_session.py: posted in the target's group, typed into its terminal.
+Nothing here ever types into a pane that is not the same bound Claude session in an allowlisted workspace.
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Callable, Dict, Optional
+
+import attachments
+import levels
+import remote_agent
+import testdirs
+import common
+import registry
+import rules
+import transcript
+from herdr_adapter import AdapterError
+
+HERE = common.HERE
+STORE = HERE / "groups.json"
+ASKS = HERE / "asks"
+SYNC_FLAG = HERE / "sync.now"
+RESTART_GRACE = 120   # /model, /effort: a session being relaunched is not "missing" for this long
+EXIT_GRACE = 60       # while /exit waits (up to 20 s) for the process to go, a gone session is not "vanished"
+RESUME_WINDOW = 12 * 3600  # after the Mac or herdr restarted, sessions are resumed only if the bridge is up within this
+SPAWNED = HERE / "spawned.json"   # sessions spawn_session.py opened: name -> {"cwd", "at"} (auto folder trust)
+AUTO_TRUST_WINDOW = 30 * 60
+REPLY_LIMIT = 14000
+MISSING_GRACE = 30 * 60
+MISSING_QUIET = 90    # a session back within this long (moved from tmux to herdr, restarted by hand) is not announced
+RESUME_TOLERANCE = 5  # a group marked missing at most this long before the restart was still running then
+RESUME_LIMIT, RESUME_LIMIT_WINDOW = 2, 30 * 60  # automatic resumes (one per restart, not per session) in this window
+DOWN_ALERT_AFTER, DOWN_ALERT_FAILS = 180, 3  # herdr unreachable this long AND this many syncs in a row: tell the owner
+HERDR_JOB = "local.lark-cc-bridge.herdr"  # autostart.HERDR_LABEL
+SYNC_EVERY = 60
+
+GROUP_HELP = (
+    "这个群对应一个 Claude Code 会话。\n"
+    "· @机器人 加内容：打进它的终端执行（谁 @ 都算；不是群主发的会注明来源）\n"
+    "· 它卡在选项上：@机器人 数字 选第几项；/type 内容 填自定义答案；/esc 取消\n"
+    "· /status 状态、模型、会话号和屏幕最后 12 行；/screen 整屏\n"
+    "· /esc 中断  /enter 回车  /keys Down Enter 按键\n"
+    "· /compact、/clear 原样交给 Claude Code；//status、//help 发它自己的 /status、/help\n"
+    "· /bots on|off 开关机器人派活（仅群主）  /exit 结束会话并解散群（仅群主）\n"
+    "· /model 名字、/effort 级别：换这个会话的模型和推理强度（仅群主；用同一个会话号重开，上下文不丢）；不带参数看当前\n"
+    "· 发图片或文件：群主先发，再 @机器人 说要做什么，10 分钟内的下一条会带上（文件最大 100MB；"
+    "不收可执行程序和安装包，暂不支持视频）\n"
+    "群主发斜杠命令不用 @。\n"
+    "消息分三级：🔴 要你处理（红色卡片，会 @ 你：等你选、卡住、要你动手）；🟢 结果（绿色卡片，一轮做完的结论，不 @）；"
+    "⚪ 记录（灰色小字，派活转贴、系统提示、中途进度，连着的会合成一条，长原文点「展开全文」看）。\n"
+)
+
+
+KIND_LABEL = {"claude": "Claude Code", "codex": "Codex", "agy": "agy（Antigravity）"}
+KIND_HELP = (
+    "这个群对应一个 {label} 会话（本机 herdr 里）。\n"
+    "· @机器人 加内容：打进它的终端执行（谁 @ 都算；不是群主发的会注明来源）\n"
+    "· 它卡在选项上：@机器人 数字 选第几项；/type 内容 填自定义答案；/esc 取消\n"
+    "· /status 状态、模型、会话号和屏幕最后 12 行；/screen 整屏\n"
+    "· /esc 中断  /enter 回车  /keys Down Enter 按键\n"
+    "· //命令 原样发给 {label}（如 //status、//compact）\n"
+    "· /bots on|off 开关机器人派活（仅群主）  /exit 结束会话并解散群（仅群主）\n"
+    "· /model 名字、/effort 级别：换这个会话的模型和推理强度（仅群主；用同一个会话号重开，上下文不丢）；不带参数看可选项\n"
+    "· 发图片或文件：群主先发，再 @机器人 说要做什么，10 分钟内的下一条会带上（存到本机，路径写进任务里，由它自己去读；"
+    "文件最大 100MB，不收可执行程序和安装包，暂不支持视频）\n"
+    "群主发斜杠命令不用 @。\n"
+    "消息分三级：🔴 要你处理（红色卡片，会 @ 你）；🟢 结果（绿色卡片，一轮做完的结论）；⚪ 记录（灰色小字）。\n"
+)
+# A remote session started straight in an ssh window (neither herdr nor tmux): the bridge can read its transcript but
+# can never type into it, and it dies with the ssh connection.
+BARE_WARNING = (
+    "⚠️ 这个会话直接开在 ssh 窗口里：窗口一断它就会退出，群里也没法下指令。\n"
+    "在手机上就能搬：在这个群里发 /move-herdr（不用 @）。桥会等它这一轮做完，在 {host} 上结束 ssh 窗口里的这个会话，"
+    "确认它已经退出，再在 {host} 的 herdr 里用原会话号接回（原来的 --model、--effort 等参数照带），还是这个群。"
+    "搬好后发 /input on 就能在群里派活。\n"
+    "备选（在电脑上）：在原来的 ssh 窗口里等这一轮做完、对它 /exit；在 Mac 上运行 herdr --remote {host} --session {host}，"
+    "新开标签页，cd {cwd}，运行 {resume}（原来的 -n、--model、--effort 一起带上）。"
+)
+BARE_REFUSAL = ("这个会话直接开在 ssh 窗口里（不在 herdr，也不在 tmux），桥没法往里打字，/input on 也开不了。"
+                "在群里发 /move-herdr，桥会把它搬到 herdr（用原会话号接回，还是这个群）；搬好后再发 /input on。")
+
+
+def _sid_resolver(pid):
+    """Native identity of the foreground claude: its sessionId, or a provisional pid identity while it still sits
+    on a startup dialog (no session file yet). The adapter re-checks it before every read and keystroke."""
+    info = transcript.session_file(pid)
+    return ("id", info["sessionId"]) if info else ("pid", str(pid))
+
+
+NOTE_LIMIT = 200    # front desk's own note shown in the group after the user's words
+NOTICE_LIMIT = 600  # a front desk task without the user's words
+
+
+def _short(text: str, limit: int) -> str:
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= limit else flat[:limit] + "…（全文已送进会话）"
+
+
+def frontdesk_notice(text: str, quote: str = None) -> str:
+    """Group post for a front desk task: the user's own words first, the front desk's note short and after."""
+    if quote:
+        lines = ["↪ Lark 前台派来", f"用户原话：「{quote}」"]
+        note = (text or "").replace(quote, "（同上）") if quote in (text or "") else (text or "")
+        if note.strip():
+            lines.append("前台补充：" + _short(note, NOTE_LIMIT))
+        return "\n".join(lines)
+    if len(text or "") > NOTICE_LIMIT:
+        return "↪ Lark 前台派来：\n" + _short(text, NOTICE_LIMIT)
+    return f"↪ Lark 前台派来：\n{text}"
+
+
+def _first_line(text: str, limit: int = 60) -> str:
+    """One line for a summary: the first sentence or line, cut at `limit` characters."""
+    flat = " ".join((text or "").split())
+    m = re.match(r"^(.+?[。！？!?；;]|.+?$)", flat)
+    first = m.group(1) if m else flat
+    return first if len(first) <= limit else first[:limit] + "…"
+
+
+def frontdesk_summary(text: str, quote: str = None):
+    """(one line, full text or None) for a front desk dispatch: the group shows the user's words and the task in
+    one line; everything else goes in the collapsed panel."""
+    note = (text or "").replace(quote, "（同上）") if quote and quote in (text or "") else (text or "")
+    if quote:
+        line = f"前台派活：「{_first_line(quote, 80)}」"
+        task = _first_line(note.replace("（同上）", ""), 50) if note.strip() else ""
+        full = f"用户原话：「{quote}」" + (f"\n\n前台补充：{note}" if note.strip() else "")
+    else:
+        line, task = f"前台派活：{_first_line(note, 80)}", ""
+        full = note
+    line += f" · {task}" if task and task not in line else ""
+    return line, (full if len(full) > len(line) + 10 else None)
+
+
+def frontdesk_body(text: str, quote: str = None) -> str:
+    """What gets typed into the session: the user's words (if not already quoted) plus the full note."""
+    if not quote or quote in (text or ""):
+        return text
+    return f"Lark 前台转达用户原话：「{quote}」\n\n{text}"
+
+
+def menu_from_screen(screen: str) -> str:
+    """From the separator above option 1 down to the bottom."""
+    lines = screen.rstrip().splitlines()
+    first = None
+    for i, line in enumerate(lines):
+        if re.match(r"^\s*(?:[❯>›]\s*)?1[.)]\s", line):
+            first = i
+    if first is None:
+        return "\n".join(lines[-15:])
+    start = 0
+    for j in range(first, -1, -1):
+        if re.match(r"^\s*[─━═\-╭╰┌└]{6,}", lines[j]):
+            start = j
+            break
+    return "\n".join(lines[start:])
+
+
+def menu_options(screen: str):
+    """(numbered, cursor_index, option_count) of the menu at the bottom of the screen, or None.
+
+    Claude Code dialogs such as folder trust list unnumbered options with a ❯ cursor; numbered menus accept the digit.
+    """
+    lines = [l for l in screen.rstrip().splitlines() if l.strip()]
+    cursor = [i for i, l in enumerate(lines) if re.match(r"^\s*[❯›>]\s+\S", l)]
+    if not cursor:
+        return None
+    c = cursor[-1]
+    indent = len(lines[c]) - len(lines[c].lstrip())
+    if re.match(r"^\s*[❯›>]\s+\d+[.)]\s", lines[c]):
+        return (True, None, None)
+    start = c
+    while start > 0 and re.match(r"^\s{%d,}\S" % (indent + 1), lines[start - 1]) and not re.match(r"^\s*[─━═]", lines[start - 1]):
+        start -= 1
+    end = c
+    while end + 1 < len(lines) and re.match(r"^\s{%d,}\S" % (indent + 1), lines[end + 1]) and \
+            not re.search(r"Enter to confirm|Esc to cancel|enter Confirm|↑/↓ Navigate", lines[end + 1]):
+        end += 1
+    return (False, c - start, end - start + 1)
+
+
+_NUMBERED = re.compile(r"^\s*(?:[❯›>]\s*)?(\d+)[.)]\s+(.+?)\s*$")
+
+
+def menu_labels(screen: str):
+    """Texts of the options of the menu at the bottom of the screen, in order ([] if there is none)."""
+    opts = menu_options(screen)
+    if not opts:
+        return []
+    if opts[0]:
+        out = []
+        for line in menu_from_screen(screen).splitlines():
+            m = _NUMBERED.match(line)
+            if m and int(m.group(1)) == len(out) + 1:
+                out.append(m.group(2))
+        return out
+    lines = [l for l in screen.rstrip().splitlines() if l.strip()]
+    c = [i for i, l in enumerate(lines) if re.match(r"^\s*[❯›>]\s+\S", l)][-1]
+    _, cursor, count = opts
+    return [re.sub(r"^\s*[❯›>]?\s*", "", l).strip() for l in lines[c - cursor:c - cursor + count]]
+
+
+_YES = {"yes", "y", "ok", "okay", "sure", "是", "是的", "好", "好的", "行", "可以", "同意", "确认", "确定", "信任", "对"}
+_NO = {"no", "n", "否", "不", "不要", "不行", "取消", "拒绝", "退出"}
+_FILLER = re.compile(r"[\s,，。.!！?？~～、:：]+|请|帮我|麻烦|就|选择|选|第|项|个|号|吧|呗|啊|呀|了|的|一下|这个|那个|"
+                     r"option|choose|select|pick")
+
+
+def menu_answer(text: str, labels) -> Optional[str]:
+    """A reply in words -> which option (1-based, as a string), or None when it is not clear.
+    "选第二项yes", "第二个", "2 yes", "yes" / "信任" (the first option starting with Yes), "no", or an option's own
+    text. A number and a yes/no that disagree ("选第一项yes" when 1 is "No, exit") count as unclear."""
+    t = (text or "").strip().lower()
+    if not t or not labels:
+        return None
+    for i, label in enumerate(labels, 1):
+        if t.strip(" 。.!！") in (label.lower(), "选" + label.lower()):
+            return str(i)
+    digits = re.findall(r"[1-9]|[一二两三四五六七八九]", t)
+    if len(set(digits)) > 1:
+        return None
+    digit = rules.CN_DIGITS.get(digits[0], digits[0]) if digits else None
+    rest = _FILLER.sub("", t.replace(digits[0], "", 1) if digits else t)
+    want = "yes" if rest in _YES else "no" if rest in _NO else None if not rest else "?"
+    if want == "?":
+        return None
+    if digit:
+        if not 1 <= int(digit) <= len(labels):
+            return None
+        if want and not labels[int(digit) - 1].lower().startswith(want):
+            return None
+        return digit
+    if want:
+        hits = [i for i, label in enumerate(labels, 1) if label.lower().startswith(want)]
+        return str(hits[0]) if hits else None
+    return None
+
+
+def trust_dialog_folder(screen: str, folder: str) -> bool:
+    """Is this Claude Code's (or agy's, same wording) folder-trust dialog, for exactly this folder?"""
+    flat = re.sub(r"\s+", "", screen or "")
+    if "Yes,Itrustthisfolder" not in flat:
+        return False
+    home = str(Path.home())
+    for shown in {folder, os.path.realpath(folder)}:
+        for form in {shown, shown.replace(home, "~", 1)}:
+            # Claude Code goes on with "Quick safety check", agy with "Do you trust the contents of this project?"
+            if re.search(r"Accessingworkspace:" + re.escape(re.sub(r"\s+", "", form)) + r"(?=Q|Doyoutrust|$)", flat):
+                return True
+    return False
+
+
+def choice_keys(screen: str, digit: str):
+    """Keys that pick option `digit` on this screen: the digit itself, or arrows + Enter for unnumbered menus."""
+    opts = menu_options(screen)
+    if not opts or opts[0]:
+        return [digit]
+    _, cursor, count = opts
+    target = int(digit) - 1
+    if target >= count:
+        return None
+    step = "down" if target > cursor else "up"
+    return [step] * abs(target - cursor) + ["enter"]
+
+
+def history_to_event(item: dict) -> dict:
+    """GET /im/v1/messages item -> the compact event shape lark-cli consume emits (for catch-up)."""
+    try:
+        body = json.loads((item.get("body") or {}).get("content") or "{}")
+    except ValueError:
+        body = {}
+    mtype = item.get("msg_type")
+    text = ""
+    if mtype == "text":
+        text = body.get("text") or ""
+    elif mtype == "post":
+        parts = [body.get("title") or ""]
+        for para in body.get("content") or []:
+            for e in para or []:
+                if e.get("tag") == "at":
+                    parts.append(f"@{e.get('user_name') or ''}")
+                elif e.get("text"):
+                    parts.append(e["text"])
+        text = " ".join(p for p in parts if p)
+    sender = item.get("sender") or {}
+    mentions = []
+    for m in item.get("mentions") or []:
+        mid = m.get("id")
+        if isinstance(mid, dict):
+            mid = mid.get("open_id")
+        mentions.append({"id": mid, "key": m.get("key"), "name": m.get("name")})
+    return {"message_id": item.get("message_id"), "chat_id": item.get("chat_id"), "chat_type": "group",
+            "message_type": mtype, "content": text, "mentions": mentions,
+            "sender_id": sender.get("id"), "sender_type": "user" if sender.get("sender_type") == "user" else "bot",
+            "create_time": item.get("create_time"), "deleted": bool(item.get("deleted"))}
+
+
+class GroupManager:
+    def __init__(self, adapter, *, owner: str = common.USER_OPEN_ID, bot_name: str = "",
+                 send: Callable = common.send, api: Callable = common.api, lark: Callable = common.lark,
+                 clock: Callable = time.time, sleep: Callable = time.sleep, transcribe: Optional[Callable] = None,
+                 store: Path = STORE, asks_dir: Path = ASKS, registry_path: Path = None,
+                 session_file: Callable = transcript.session_file, projects_root: Path = transcript.PROJECTS,
+                 log: Callable = common.log, images: Callable = None, send_card: Callable = None,
+                 patch_card: Callable = None):
+        self.adapter, self.owner, self.bot_name = adapter, owner, bot_name
+        self.send, self.api, self.lark, self.clock, self.sleep = send, api, lark, clock, sleep
+        self.transcribe, self.store, self.asks_dir = transcribe, Path(store), Path(asks_dir)
+        self.registry_path, self.session_file, self.projects_root, self.log = (
+            Path(registry_path or registry.PATH), session_file, Path(projects_root), log)
+        self.images = images or attachments.images_of  # message id -> local paths of its pictures
+        self.image_refs = attachments.image_refs        # message id -> references a remote host fetches itself
+        self.file_ref = attachments.file_ref            # message id -> its file as a reference (nothing downloaded)
+        self.post_files = attachments.post_file_refs    # message id -> (files inside a post, refused), nothing downloaded
+        self.download_file = attachments.download_file  # reference -> downloaded into router/inbox (local sessions)
+        self.cleanup_test = testdirs.cleanup             # (folder, host) -> removes a finished test session's folder
+        self.close_tab = testdirs.close_herdr_tab        # pane id -> closes the herdr tab a test session leaves
+        self.background = lambda fn: threading.Thread(target=fn, daemon=True).start()
+        self.style = None  # group_style.Style (avatar and Lark tags); set by bridge.py / server_bridge.py
+        self.pending_images: Dict[str, tuple] = {}       # chat id -> (paths, when): the owner's, for the next task
+        self.lock = threading.RLock()
+        # message levels (levels.py): cards when a card sender is given (bridge.py), plain text otherwise
+        self.poster = levels.Poster(send, send_card, patch_card, owner=owner, root=self.store.parent / "grouplog",
+                                    clock=clock, log=log)
+        self.repeats = levels.repeats  # (notes, reply) -> the final reply only repeats this turn's notify.py posts
+        data = common.read_json(self.store, {})
+        self.groups: Dict[str, dict] = data.get("groups", {})
+        self.bot_open_id = data.get("bot_open_id", "")
+        self.limiter = rules.BotLimiter(clock=clock)
+        self.limiter.load(data.get("limiter"))
+        self.resumed_boot = data.get("resumed_boot")   # boot time whose sessions were resumed (None: never ran)
+        self.resumed_herdr = data.get("resumed_herdr")  # herdr server fingerprint already handled (None: never ran)
+        self.resume_history = list(data.get("resume_history") or [])  # when automatic resumes started
+        self.down_since, self.down_fails, self.down_alerted = None, 0, False  # local herdr unreachable
+        self.up_note = None  # "herdr is back" for the owner, sent alone or with the resume list
+        self.boot_time = boot_time
+        self.sid_running = session_running
+        self.bindings = {}
+        self.tails: Dict[str, transcript.Tail] = {}
+        self.trackers: Dict[str, transcript.TurnTracker] = {}
+        self.members_cache: Dict[str, tuple] = {}
+        self.last_create = 0.0
+        self.last_sync = 0.0
+        self.warned = set()
+
+    # ------------------------------------------------------------ persistence
+    def save(self):
+        with self.lock:
+            for key, tail in self.tails.items():
+                if key in self.groups:
+                    self.groups[key]["offset"] = tail.offset
+                    if getattr(tail, "fgen", None):
+                        self.groups[key]["fgen"] = tail.fgen
+            common.write_json(self.store, {"groups": self.groups, "bot_open_id": self.bot_open_id,
+                                           "limiter": self.limiter.state(), "resumed_boot": self.resumed_boot,
+                                           "resumed_herdr": self.resumed_herdr,
+                                           "resume_history": self.resume_history})
+
+    def active(self):
+        return {k: g for k, g in self.groups.items() if g.get("status") == "active" and g.get("chat_id")}
+
+    def by_chat(self, chat_id: str):
+        for key, g in self.groups.items():
+            if g.get("chat_id") == chat_id and g.get("status") in ("active", "paused"):
+                return key, g
+        return None, None
+
+    def by_name(self, name: str):
+        hits = [(k, g) for k, g in self.groups.items() if g.get("status") != "closed"
+                and (g.get("name") == name or k == name)]
+        return hits[0] if len(hits) == 1 else (None, None)
+
+    # ------------------------------------------------------------ discovery
+    def discover(self):
+        """[(key, record)] of live Claude agents in allowlisted workspaces with verified identity."""
+        found = []
+        for agent in self.adapter.list_agents():
+            pane = agent.get("pane_id")
+            try:
+                binding = self.adapter.bind(pane)
+            except AdapterError as exc:
+                if (pane, exc.code) not in self.warned:
+                    self.warned.add((pane, exc.code))
+                    self.log(f"skip pane {pane}: {exc.code}")
+                continue
+            kind = agent.get("agent") or getattr(binding, "kind", "claude") or "claude"
+            # Remote sessions carry their own session info: a remote pid means nothing in the local sessions dir.
+            if agent.get("remote") or kind == "claude":
+                info = agent.get("session_info") or (self.session_file(binding.pid) if not agent.get("remote")
+                                                     else {}) or {}
+            else:  # local codex / agy: their own lock files name the session (remote_agent.native_session)
+                info = (self.adapter.native_info(kind, binding.pid, agent.get("cwd"))
+                        if binding.native_session_kind == "id" else None) or {}
+                info = dict(info, cwd=agent.get("cwd") or "")
+            sid = info.get("sessionId") or (binding.native_session_value if binding.native_session_kind == "id"
+                                            else "")
+            if binding.native_session_kind == "pid" and not info.get("sessionId"):
+                self.last_sync = min(self.last_sync, self.clock() - SYNC_EVERY + 5)  # re-check soon
+            cwd = info.get("cwd") or ""
+            name = info.get("name") or agent.get("name") or (f"{kind}-{sid[:8]}" if sid and kind != "claude"
+                                                             else f"claude-{sid[:6]}" if sid else "")
+            if not name:
+                if (pane, "unnamed") not in self.warned:  # a codex / agy without a name or a session yet: wait
+                    self.warned.add((pane, "unnamed"))
+                    self.log(f"skip pane {pane}: {kind} has no name and no session yet")
+                continue
+            key = f"{binding.workspace_id}/{name}"
+            if kind == "claude":
+                path = agent.get("transcript") or (str(transcript.transcript_path(cwd, sid, self.projects_root))
+                                                   if cwd and sid else "")
+            else:
+                path = agent.get("transcript") or info.get("transcript") or ""
+                if not path:  # codex / agy write it from the first prompt on: look again soon, not in a minute
+                    self.last_sync = min(self.last_sync, self.clock() - SYNC_EVERY + 10)
+            found.append((key, {"name": name, "workspace_id": binding.workspace_id, "pane_id": binding.pane_id,
+                                "pid": binding.pid, "session_id": sid, "cwd": cwd, "kind": kind,
+                                "agent_status": agent.get("agent_status"), "remote": bool(agent.get("remote")),
+                                "bare": bool(agent.get("bare")), "transcript": path}, binding))
+        return found
+
+    def sync(self, force: bool = False) -> None:
+        now = self.clock()
+        if SYNC_FLAG.exists():
+            force = True
+            try:
+                SYNC_FLAG.unlink()
+            except OSError:
+                pass
+        if not force and now - self.last_sync < SYNC_EVERY:
+            return
+        self.last_sync = now
+        # Read before discover(): if herdr restarts in between, this sync sees the old server and the next one the
+        # new fingerprint, so no restart is recorded without its sessions being looked at.
+        fingerprint = getattr(self.adapter, "server_fingerprint", None)
+        fp = fingerprint() if fingerprint else None
+        try:
+            found = self.discover()
+        except AdapterError as exc:
+            self.log(f"sync failed: {exc.code}")
+            self._herdr_failed(now, exc.code)
+            return
+        self._herdr_back(now)
+        seen = set()
+        names = {}
+        for key, rec, _ in found:
+            names.setdefault(rec["name"], []).append(key)
+        with self.lock:
+            for key, rec, binding in found:
+                seen.add(key)
+                g = self.groups.get(key)
+                if g and g.get("status") == "closed":
+                    g = None  # reopened after its group was dissolved: start a fresh group
+                if g is None and rec["session_id"]:
+                    old = next((k for k, v in self.groups.items() if k != key and v.get("status") == "active"
+                                and v.get("session_id") == rec["session_id"]), None)
+                    if old:  # same session, new name (/rename): keep its group instead of orphaning it
+                        g = self._renamed(old, key, rec)
+                if g is None:
+                    if not registry.find(rec["name"], rec["workspace_id"], self.registry_path):
+                        if rec.get("kind", "claude") == "claude" or rec.get("remote"):
+                            continue  # allowlisted workspace AND registered, or no group
+                        # codex / agy in an allowlisted workspace register themselves and get a group
+                        registry.upsert(rec["name"], rec["cwd"], os.path.basename((rec["cwd"] or "").rstrip("/"))
+                                        or f"{rec['kind']} 会话", path=self.registry_path)
+                        self.log(f"{key}: {rec['kind']} session registered automatically")
+                    if len(names[rec["name"]]) > 1 and not registry.find(f"{rec['workspace_id']}/{rec['name']}",
+                                                                         "", self.registry_path):
+                        self.log(f"ambiguous session name {rec['name']} in {names[rec['name']]}; not grouping")
+                        continue
+                    g = dict(rec, status="pending", created=int(now))
+                    self.groups[key] = g
+                self._rebind(key, g, rec, binding)
+                if g.get("status") == "pending" and now - self.last_create >= 30:
+                    self._create_group(key, g)
+            self._resume_after_restart(seen, now, fp)
+            if self.up_note:
+                self.send(self.up_note, user_id=self.owner)
+                self.up_note = None
+            unknown = getattr(self.adapter, "unknown_hosts", lambda: set())()
+            for key, g in list(self.groups.items()):
+                if g.get("status") != "active" or key in seen:
+                    continue
+                if g.get("remote") and g.get("workspace_id") in unknown:
+                    continue  # offline is not gone: keep the group, the connection notice says what is going on
+                if g.get("restarting") and now - g["restarting"] < RESTART_GRACE:
+                    continue  # /model or /effort is relaunching it
+                if g.get("exiting") and now - g["exiting"] < EXIT_GRACE:
+                    continue  # /exit is under way: exit() says how it ended (seen for a remote session)
+                if not g.get("missing_since"):
+                    g["missing_since"] = int(now)
+                elif not g.get("missing_told") and now - g["missing_since"] >= MISSING_QUIET:
+                    g["missing_told"] = int(now)
+                    self._post(g, "⚠️ 找不到这个会话了（终端关了或进程退出）。30 分钟内它回来会自动接上，否则解散这个群。", level=levels.ACTION)
+                if now - g["missing_since"] > MISSING_GRACE:
+                    self.finalize(key, "会话消失超过 30 分钟")
+            self.save()
+
+    def _renamed(self, old_key, key, rec):
+        g = self.groups.pop(old_key)
+        old_name, new_name = g.get("name") or old_key.split("/", 1)[-1], rec["name"]
+        for table in (self.tails, self.trackers, self.bindings):
+            if old_key in table:
+                table[key] = table.pop(old_key)
+        self.groups[key] = g
+        g["name"] = new_name
+        line = registry.find(old_name, g.get("workspace_id") or "", self.registry_path) or {}
+        suffix = (g.get("group_name") or "").split(" · ", 1)[1] if " · " in (g.get("group_name") or "") else ""
+        title = line.get("doing") or suffix  # the registry's task name wins, as when the group was created
+        registry.upsert(new_name, line.get("dir") or g.get("cwd") or "", line.get("doing") or title,
+                        path=self.registry_path)
+        registry.upsert(old_name, line.get("dir") or g.get("cwd") or "", f"已改名为 {new_name}", path=self.registry_path)
+        state_dir = HERE / "workdocs"
+        old_state, new_state = (state_dir / (re.sub(r"[^\w.-]", "_", n) + ".json") for n in (old_name, new_name))
+        if old_state.exists() and not new_state.exists():
+            old_state.rename(new_state)
+        name = f"{new_name} · {title}"[:60] if title else new_name[:60]
+        ok, _, err = self.api("PUT", f"/open-apis/im/v1/chats/{g['chat_id']}", data={"name": name})
+        if ok:
+            g["group_name"] = name
+        self.log(f"{old_key} renamed to {key}; group kept" + ("" if ok else f" (group name not changed: {err})"))
+        self._post(g, f"会话改名为 {new_name}，这个群继续使用。", level=levels.RECORD)
+        return g
+
+    def _rebind(self, key, g, rec, binding):
+        changed_session = g.get("session_id") and rec["session_id"] and g["session_id"] != rec["session_id"]
+        if g.get("missing_told") and g.get("status") == "active":
+            self._post(g, "✅ 会话回来了，继续转发。", level=levels.RECORD)
+        g.pop("missing_since", None)
+        g.pop("missing_told", None)
+        if g.get("restarting") and rec.get("pid") != g.get("pid"):
+            g.pop("restarting", None)
+        argv_of = getattr(self.adapter, "argv_of", None)
+        if argv_of and not rec.get("remote") and g.get("argv_pid") != rec.get("pid"):
+            argv = argv_of(rec["pid"])  # kept so that after a Mac restart it starts again the same way
+            if argv:
+                g["start_argv"], g["argv_pid"] = argv, rec["pid"]
+        g.update({k: rec[k] for k in ("pane_id", "pid", "workspace_id", "agent_status")})
+        g["kind"] = rec.get("kind") or g.get("kind") or "claude"
+        if rec.get("remote"):
+            g["remote"] = True
+        if g.get("bare") and not rec.get("bare") and g.get("status") == "active":
+            if not g.pop("moved", None):
+                self._post(g, "✅ 这个会话已经不在裸 ssh 窗口里了（搬进了 herdr 或 tmux），群照常用；要派活请发 /input on。",
+                           level=levels.RECORD)
+            g.pop("bare_told", None)
+            g.pop("restarting", None)
+        g["bare"] = bool(rec.get("bare"))
+        self.bindings[key] = binding
+        if changed_session or not g.get("transcript") or key not in self.tails:
+            if changed_session:
+                self.log(f"{key}: session id changed (/clear?), following new transcript")
+            g["session_id"], g["cwd"], g["transcript"] = rec["session_id"], rec["cwd"], rec["transcript"]
+            if g["transcript"]:
+                offset = None if changed_session else g.get("offset")
+                if g["transcript"].startswith("remote:"):
+                    fgen = None if changed_session else g.get("fgen")
+                    self.tails[key] = self.adapter.open_tail(g, offset, fgen if offset is not None else None)
+                else:
+                    if offset is None and g.get("kind") in ("codex", "agy"):
+                        offset = fresh_offset(g["transcript"], g.get("created"))
+                    self.tails[key] = transcript.Tail(Path(g["transcript"]), offset)
+                self.trackers[key] = transcript.tracker_for(g.get("kind"))
+
+    def _create_group(self, key, g):
+        self.last_create = self.clock()
+        title = g.get("title") or (registry.find(g["name"], g["workspace_id"], self.registry_path) or {}).get(
+            "doing") or ""
+        shown = f"{g['workspace_id']}/{g['name']}" if g.get("remote") else g["name"]
+        kind = g.get("kind") or "claude"
+        if kind != "claude":
+            shown += f"（{kind}）"  # the group name says which agent it is
+        name = f"{shown} · {title}" if title else shown
+        seed = uuid.uuid5(uuid.NAMESPACE_URL, f"lark-cc-bridge:{key}:{g.get('session_id')}").hex
+        ok, data, err = self.api("POST", "/open-apis/im/v1/chats",
+                                 params={"uuid": seed[:50], "set_bot_manager": True, "user_id_type": "open_id"},
+                                 data={"name": name[:60], "owner_id": self.owner, "user_id_list": [self.owner],
+                                       "chat_mode": "group", "chat_type": "private",
+                                       "description": f"{KIND_LABEL.get(kind, kind)} 会话 {g['name']}"[:100]})
+        if not ok or not (data or {}).get("chat_id"):
+            self.log(f"create group for {key} failed: {err}")
+            return
+        g.update(chat_id=data["chat_id"], status="active", group_name=name[:60])
+        self.log(f"group {data['chat_id']} for {key}")
+        if self.style:
+            self.style.on_created(key, g)  # agent icon as avatar, kind and place tags; background, best-effort
+        self._post(g, self._help(g))
+        self._learn_bot_id(g["chat_id"])
+        self._bare_notice(g)
+
+    def _bare_notice(self, g):
+        """Once per group: a remote session in a bare ssh window gets the red warning and the way to move it."""
+        if not g.get("bare") or g.get("bare_told") or not g.get("chat_id"):
+            return
+        g["bare_told"] = int(self.clock())
+        kind = g.get("kind") or "claude"
+        sid = g.get("session_id") or "会话号"
+        self._post(g, BARE_WARNING.format(host=g.get("workspace_id"), cwd=g.get("cwd") or "~", sid=sid,
+                                          resume=remote_agent.kind_resume_command(kind, sid)), level=levels.ACTION)
+
+    def _help(self, g):
+        kind = g.get("kind") or "claude"
+        if g.get("remote"):
+            import remote_backend
+            text = remote_backend.REMOTE_HELP.format(host=g.get("workspace_id"))
+            text = text.replace("Claude Code", KIND_LABEL.get(kind, kind)) if kind != "claude" else text
+            if g.get("bare"):
+                text = text.replace("（herdr 或 tmux 里）", "（直接开在 ssh 窗口里）") + (
+                    "\n\n它直接开在 ssh 窗口里，群里没法往里打字。发 /move-herdr（不用 @，手机上就行），"
+                    "桥会等这一轮做完，把它搬到服务器的 herdr，还是这个群。")
+            return text
+        return GROUP_HELP if kind == "claude" else KIND_HELP.format(label=KIND_LABEL.get(kind, kind))
+
+    def _learn_bot_id(self, chat_id):
+        if self.bot_open_id:
+            return
+        ok, payload, _ = self.lark(["im", "+chat-members-list", "--as", "bot", "--chat-id", chat_id,
+                                    "--member-types", "bot"])
+        bots = (((payload or {}).get("data") or {}).get("bots")) or []
+        ids = [b.get("member_id") or b.get("open_id") or b.get("bot_id") for b in bots if isinstance(b, dict)]
+        ids = [i for i in ids if isinstance(i, str) and i.startswith("ou_")]
+        if ok and len(ids) == 1:
+            self.bot_open_id = ids[0]
+
+    def humans(self, chat_id) -> tuple:
+        """(count, {open_id: name}) for users in the group, cached 5 min."""
+        hit = self.members_cache.get(chat_id)
+        if hit and self.clock() - hit[0] < 300:
+            return hit[1], hit[2]
+        ok, payload, _ = self.lark(["im", "+chat-members-list", "--as", "bot", "--chat-id", chat_id,
+                                    "--member-types", "user"])
+        users = (((payload or {}).get("data") or {}).get("users")) or []
+        names = {u.get("member_id"): u.get("name") for u in users if isinstance(u, dict)}
+        count = len(names) if ok else 1
+        self.members_cache[chat_id] = (self.clock(), count, names)
+        return count, names
+
+    # ------------------------------------------------------------ posting
+    def _post(self, g, text, mention=None, level=None, note="", full=None, summary=None):
+        """level: levels.ACTION / RESULT / RECORD; None is a plain reply to what the user just sent (levels.py)."""
+        if not g.get("chat_id"):
+            return []
+        if self._is_test(g) and level == levels.ACTION:
+            level, mention = levels.RECORD, None  # a test session: never "要你处理", never @ the user
+        session = (g.get("group_name") or g.get("name") or "").split(" · ")[0]
+        return self.poster.post(g["chat_id"], level or levels.REPLY, text, session=session, mention=mention,
+                                note=note, full=full, summary=summary)
+
+    @staticmethod
+    def _is_test(g) -> bool:
+        """Sessions in the test folders testdirs.py makes (/tmp/lark-bridge-tests-<uid>/, here or on a host)."""
+        return bool(g.get("cwd")) and testdirs.is_test_path(g["cwd"], bool(g.get("remote")))
+
+    def _react(self, message_id, emoji="OK"):
+        if message_id:
+            self.api("POST", f"/open-apis/im/v1/messages/{message_id}/reactions",
+                     data={"reaction_type": {"emoji_type": emoji}})
+
+    def screen(self, key, lines=45) -> str:
+        binding = self.bindings.get(key)
+        if not binding:
+            raise AdapterError("not_bound")
+        return common.redact(self.adapter.read(binding, lines))
+
+    # ------------------------------------------------------------ incoming group messages
+    def handle(self, ev: dict, caught_up: str = "") -> bool:
+        """True if the event belongs to one of our groups (handled or deliberately ignored)."""
+        key, g = self.by_chat(ev.get("chat_id"))
+        if not g:
+            return False
+        if g.get("status") != "active":
+            return True
+        if ev.get("sender_id") != self.bot_open_id:
+            self.poster.reset(g["chat_id"])  # someone spoke: the next record line starts a new card
+        humans, names = self.humans(g["chat_id"])
+        d = rules.decide(ev, owner=self.owner, bot_open_id=self.bot_open_id, bot_name=self.bot_name,
+                         humans_in_group=humans)
+        if d.kind == "ignore":
+            self.log(f"group {key}: ignored ({d.reason})")
+            return True
+        self.log(f"group {key}: {d.kind} {d.command} from {'owner' if d.owner else 'human' if d.human else 'bot'}")
+        prefix = caught_up
+        if d.kind == "reject":
+            self._post(g, prefix + d.reason)
+            return True
+        binding = self.bindings.get(key)
+        files = None  # pictures going to a remote host with this task
+        try:
+            if d.kind == "voice":
+                if not self.transcribe:
+                    self._post(g, "语音转写没有配置，请发文字。")
+                    return True
+                heard = self.transcribe(ev.get("message_id"))
+                if not heard:
+                    self._post(g, "这条语音没听出内容，请再说一次或改发文字。")
+                    return True
+                self._post(g, f"听到的是：「{heard}」")
+                d = rules.Decision("task", text=heard, human=True, owner=True, mention_back=ev.get("sender_id"))
+            gone = (d.kind == "command" and d.command == "exit" and g.get("missing_told") and not caught_up
+                    and key not in self.bindings and d.owner)  # nothing is written: the group is just closed
+            if g.get("remote") and not gone:
+                refusal = self._remote_gate(g, d, caught_up)
+                if refusal:
+                    self._post(g, prefix + refusal)
+                    return True
+            if d.kind == "image":
+                self._on_image(g, ev, prefix)
+                return True
+            if d.kind == "file":
+                self._on_file(g, ev, prefix)
+                return True
+            if d.kind == "command":
+                return self._command(key, g, binding, d, ev, prefix) or True
+            if not binding and g.get("restarting") and self.clock() - g["restarting"] < RESTART_GRACE:
+                self._post(g, prefix + self._wait_text(g, "会话正在重开（切换模型或推理强度），这条没有打进去，过十几秒再发。"))
+                return True
+            if not binding:  # e.g. the session just left a startup dialog and got its real id: look again now
+                self.sync(force=True)
+                binding = self.bindings.get(key)
+            if not binding:
+                self._post(g, prefix + self._wait_text(g, "会话暂时没有绑定到终端（可能刚换了 pane），稍后再发。"))
+                return True
+            status = self.adapter.status(binding)
+            if d.kind == "keys" and d.command == "choose" and status != "blocked":
+                d = rules.Decision("task", text=d.text or d.keys[0], human=d.human, owner=d.owner,
+                                   mention_back=d.mention_back)  # no menu on screen: "2" is just an answer
+            if d.kind == "keys":
+                if d.command == "choose":
+                    self._choose(key, g, binding, d.keys[0], d, ev, prefix)
+                    return True
+                self.adapter.send_keys(binding, d.keys, human=d.human)
+                self._react(ev.get("message_id"))
+                return True
+            if d.kind == "type":
+                self._type_in_menu(key, g, binding, d, ev)
+                return True
+            # task
+            if not d.human:
+                verdict = self.limiter.check(g["chat_id"])
+                if verdict in ("paused", "disabled"):
+                    self.log(f"bot task dropped in {key}: {verdict}")
+                    return True
+                if verdict == "paused_now":
+                    self._post(g, "机器人 10 分钟内派活超过 8 次，暂停 30 分钟。群主发 /bots on 可提前恢复。", level=levels.RECORD)
+                    self.send(f"【{g['name']}】群里机器人派活过于频繁，已暂停 30 分钟。", user_id=self.owner)
+                    self.save()
+                    return True
+            if status == "blocked":
+                screen = self.adapter.read(binding, 45)
+                labels = menu_labels(screen)
+                digit = menu_answer(d.text, labels) if d.human else None
+                if digit:
+                    self._choose(key, g, binding, digit, d, ev, prefix, screen=screen)
+                elif labels:
+                    listing = "  ".join(f"{i}. {label}" for i, label in enumerate(labels, 1))
+                    self._post(g, f"{prefix}它停在选项上，没看懂要选哪一项，这条没有打进去。请回「@机器人 数字」：{listing}")
+                else:
+                    self._post_menu(key, g, force=True)
+                return True
+            text = d.text
+            if not d.owner:
+                who = names.get(ev.get("sender_id")) or ("机器人" if not d.human else "同事")
+                text = f"【来自 {who}】{text}"
+            text, files = self._with_images(g, ev, d, text, prefix)
+            self._deliver(key, g, binding, text, origin="group", mention=d.mention_back,
+                          message_id=ev.get("message_id"), busy=(status == "working"), notice=prefix, files=files)
+        except AdapterError as exc:
+            if exc.code == "model_command_refused":
+                self._post(g, prefix + "换模型或推理强度请直接发 /model、/effort（不用 @，仅群主）。")
+                return True
+            if g.get("remote"):
+                kept = ""
+                if files and (exc.code.startswith("remote_not_sent:") or exc.code == "remote_unavailable"):
+                    self.pending_images[g["chat_id"]] = (files, self.clock())  # nothing went out: keep them
+                    kept = f"附件还留着，{attachments.GROUP_WAIT // 60} 分钟内下一条 @机器人 会带上。"
+                self._post(g, prefix + remote_error_text(exc.code) + kept)
+                return True
+            self._post(g, prefix + self._wait_text(
+                g, f"没有发进去（{exc.code}）。终端里的会话可能变了，我会在下次同步时重新核对。"))
+            self.bindings.pop(key, None)
+        return True
+
+    def _deliver(self, key, g, binding, text, *, origin, mention=None, message_id=None, busy=False, notice="",
+                 label="", files=None, who="群主"):
+        text = rules.shell_safe(text)
+        if (text.strip().split(None, 1) or [""])[0].lower() in ("/model", "/effort"):
+            raise AdapterError("model_command_refused")  # Claude Code's own: it would change every new session too
+        tail = self.tails.get(key)
+        start = tail.offset if tail else None
+        # files: local pictures for a remote host (they travel with the prompt); local sessions get paths in the text
+        result = self.adapter.prompt(binding, text, files=files, who=who) if files else self.adapter.prompt(binding, text)
+        g.setdefault("pending", []).append({"probe": " ".join(text.split())[:60], "origin": origin,
+                                            "mention": mention, "label": label, "at": int(self.clock())})
+        g["pending"] = g["pending"][-20:]
+        self.save()
+        if busy:
+            self._post(g, notice + "会话正忙，这条会插进当前这一轮。")
+        if g.get("remote"):  # the remote agent already looked for it in the transcript (8 s)
+            if isinstance(result, dict) and result.get("delivered"):
+                if message_id:
+                    self._react(message_id)
+            else:
+                self._post(g, "⚠️ 已经打进去并按了回车，但 8 秒内没在会话记录里看到这条。发 /screen 看一下再决定，"
+                              "别急着重发。")
+            return
+        if g.get("transcript") and start is not None:
+            threading.Thread(target=self._confirm, args=(g, Path(g["transcript"]), start, text, message_id),
+                             daemon=True).start()
+
+    def _confirm(self, g, path, start, text, message_id, wait=8.0):
+        probe_tail = transcript.Tail(path, start)
+        seen = []
+        deadline = self.clock() + wait
+        while True:
+            seen += probe_tail.read()
+            if transcript.delivered_kind(g.get("kind"), seen, text):
+                if message_id:
+                    self._react(message_id)
+                return True
+            if self.clock() >= deadline:
+                self._post(g, "⚠️ 8 秒内会话记录里没看到这条，可能没送达。发 /screen 看一下再决定是否重发。")
+                return False
+            self.sleep(1)
+
+    def _type_in_menu(self, key, g, binding, d, ev):
+        screen = self.adapter.read(binding, 45)
+        m = re.search(r"(\d)[.)]\s*Type something", screen)
+        if self.adapter.status(binding) == "blocked" and m:
+            self.adapter.send_keys(binding, [m.group(1)], human=d.human)
+            self.sleep(0.6)
+        self.adapter.type_text(binding, d.text, human=d.human)
+        self._react(ev.get("message_id"))
+
+    def _command(self, key, g, binding, d, ev, prefix):
+        cmd = d.command
+        if cmd == "help":
+            self._post(g, self._help(g))
+            return
+        if cmd == "bots":
+            self.limiter.set(g["chat_id"], d.arg == "on")
+            self.save()
+            self._post(g, "已开启机器人派活。" if d.arg == "on" else "已关闭机器人派活。")
+            return
+        if cmd == "input":
+            if not g.get("remote"):
+                self._post(g, "/input 只用于远端会话的群。")
+                return
+            if g.get("bare") and d.arg == "on":
+                self._post(g, prefix + BARE_REFUSAL, level=levels.ACTION)
+                return
+            g["remote_input"] = d.arg == "on"
+            self.save()
+            self._post(g, prefix + (f"已开放：你（群主）@机器人 的消息会打进 {g.get('workspace_id')} 上的终端。"
+                                    "其他人、其他机器人、其他会话派的活仍然不进。/input off 可以关掉。"
+                                    if g["remote_input"] else "已关闭，回到只出不进。"))
+            return
+        if cmd == "discard":
+            if not g.get("remote"):
+                self._post(g, "/discard 只用于远端会话的群。")
+                return
+            if not binding:
+                self._post(g, prefix + self._wait_text(g, "会话暂时没有绑定到终端，稍后再试。"))
+                return
+            try:
+                res = self.adapter.clear_draft(binding)
+                self._post(g, prefix + f"已清掉输入框里的草稿：「{res.get('dropped') or ''}」。现在可以重新发了。")
+            except AdapterError as exc:
+                reason = exc.code.split(":", 1)[-1]
+                self._post(g, prefix + ("输入框是空的，不用清。" if reason == "no_draft" else remote_error_text(exc.code)))
+            return
+        if cmd in ("model", "effort"):
+            self._switch_request(key, g, binding, cmd, d.arg, prefix)
+            return
+        if cmd == "move-herdr":
+            self._move_request(key, g, binding, prefix)
+            return
+        if cmd == "exit" and not binding and g.get("missing_told"):
+            # the session is already gone (the red "找不到这个会话了" was posted): nothing left to stop, so /exit just
+            # closes the group now instead of after the 30-minute wait
+            self._post(g, prefix + "会话已经不在了，现在解散这个群。")
+            self.finalize(key, "群里 /exit（会话已经消失）")
+            return
+        if not binding:
+            self._post(g, prefix + self._wait_text(g, "会话暂时没有绑定到终端，稍后再试。"))
+            return
+        if cmd in ("status", "screen") and g.get("bare"):
+            self._post(g, prefix + f"状态：直接开在 ssh 窗口里（{g.get('workspace_id')}），看不到它的屏幕。"
+                       + (f"\n会话号：{g['session_id']}" if g.get("session_id") else "")
+                       + "\n回复照样会贴进来；要在群里操作，请按红色提示把它搬到 herdr。")
+            return
+        if cmd in ("status", "screen"):
+            status = self.adapter.status(binding)
+            lines = 12 if cmd == "status" else 45
+            body = self.screen(key, lines)
+            model = f"\n模型：{self._model_now(g)}" if cmd == "status" else ""
+            if cmd == "status" and g.get("session_id"):  # what `claude --resume` needs (moving tmux -> herdr, ...)
+                model += f"\n会话号：{g['session_id']}"
+            self._post(g, f"{prefix}状态：{status}{model}\n```\n{body[-6000:]}\n```")
+            return
+        if cmd == "exit":
+            self.exit(key, g, binding)
+            return
+        if cmd.startswith("passthrough:"):
+            if self.adapter.status(binding) == "blocked":
+                self._post_menu(key, g, force=True)
+                return
+            slash = d.arg if d.arg.startswith("/") else "/" + d.arg
+            self._deliver(key, g, binding, slash.strip(), origin="group", mention=ev.get("sender_id"),
+                          message_id=ev.get("message_id"))
+
+    # ------------------------------------------------------------ /model and /effort
+    def _note_model(self, g, entry, when):
+        """Model and effort each turn really ran on (Claude: every assistant entry; codex: turn_context; agy: the
+        model id of each planner step, e.g. gemini-4-neon-xhigh)."""
+        kind = g.get("kind") or "claude"
+        if kind == "claude":
+            msg = entry.get("message") if isinstance(entry, dict) else None
+            model = msg.get("model") if isinstance(msg, dict) else None
+            if entry.get("type") != "assistant" or not isinstance(model, str) or model.startswith("<"):
+                return
+            effort = entry.get("effort")
+        else:
+            seen = remote_agent.kind_model_of(kind, entry) if isinstance(entry, dict) else None
+            if not seen or not seen[0]:
+                return
+            model, effort = seen
+        g["model_seen"], g["effort_seen"] = model, effort or g.get("effort_seen")
+        exp = g.get("switch_expect")
+        if exp and (when is None or when >= exp["at"]):
+            g.pop("switch_expect", None)
+            got = f"{remote_agent.kind_model_label(kind, model)} + {effort or '?'}"
+            want = (exp.get("model") in (None, model)) and (exp.get("effort") in (None, effort))
+            if want:
+                self._post(g, f"✅ 核实：这一轮实际用的是 {got}。", level=levels.RECORD)
+            else:
+                self._post(g, f"⚠️ 核实：这一轮实际用的是 {got}，和要切的 "
+                              f"{self._combo(exp.get('model'), exp.get('effort'), kind)} "
+                              "不一样。发 /model 看一下，需要的话再切一次。", level=levels.ACTION)
+
+    @staticmethod
+    def _combo(model, effort, kind="claude"):
+        return f"{remote_agent.kind_model_label(kind, model) if model else '原模型'} + {effort or '原强度'}"
+
+    def _model_now(self, g):
+        kind = g.get("kind") or "claude"
+        if not g.get("model_seen") and not g.get("remote"):
+            _, model, effort = transcript_state(g.get("transcript"), kind=kind)
+            if model:
+                g["model_seen"], g["effort_seen"] = model, effort
+        if not g.get("model_seen"):
+            return "还没跑过一轮，看不到实际用的模型"
+        return (f"{remote_agent.kind_model_label(kind, g['model_seen'])} + {g.get('effort_seen') or '?'}"
+                "（最近一轮的会话记录）")
+
+    SWITCH_OPTIONS = ("切模型：/model 名字，可选 opus（Opus 5.5）、fable（Fable 5.2）、sonnet（Sonnet 5.5）、"
+                      "haiku（Haiku 5.5），或完整的模型 id（如 claude-opus-5-5）\n"
+                      "切推理强度：/effort 级别，可选 low、medium、high、xhigh、max\n"
+                      "切换会用同一个会话号重开这个会话：上下文和群都不变，只影响这个会话，不改其他会话的默认值。")
+    KIND_SWITCH_OPTIONS = {
+        "codex": ("切模型：/model 名字，可选 astra（gpt-6.2-astra）、sol（gpt-6.2-sol）、terra（gpt-6.1-terra）、"
+                  "luna（gpt-6-luna），或完整的模型 id（如 gpt-6-astra）\n"
+                  "切推理强度：/effort 级别，可选 low、medium、high、xhigh、max、ultra\n"
+                  "切换会用同一个会话号重开（codex resume，带 -m 和 -c model_reasoning_effort）：上下文和群都不变，"
+                  "不改 ~/.codex/config.toml。"),
+        "agy": ("切模型：/model 名字，可选 neon（gemini-4-neon）、hydrogen、carbon、argon（gemini-4-…）、"
+                "flash（gemini-3.8-flash），或完整的模型 id\n"
+                "切推理强度：/effort 级别，Neon 和 Hydrogen 可选 low、medium、high、xhigh；Carbon、Argon、Flash 只到 high\n"
+                "切换会用同一个会话号重开（agy --conversation，带 --model 和 --effort）：上下文和群都不变，不改 agy 的全局设置。"),
+    }
+
+    def _switch_options(self, g):
+        return self.KIND_SWITCH_OPTIONS.get(g.get("kind") or "claude", self.SWITCH_OPTIONS)
+
+    def _switch_request(self, key, g, binding, cmd, arg, prefix=""):
+        arg = (arg or "").strip()
+        kind = g.get("kind") or "claude"
+        if not arg:
+            pending = g.get("switch_pending")
+            wait = (f"\n排队中：等它空闲后切到 {self._combo(pending.get('model'), pending.get('effort'), kind)}。"
+                    if pending else "")
+            self._post(g, f"{prefix}现在：{self._model_now(g)}。{wait}\n{self._switch_options(g)}")
+            return
+        model, effort = g.get("model_seen"), g.get("effort_seen")
+        if g.get("switch_pending"):
+            model, effort = g["switch_pending"].get("model") or model, g["switch_pending"].get("effort") or effort
+        if cmd == "model":
+            model = remote_agent.kind_resolve_model(kind, arg)
+            if not model:
+                self._post(g, f"{prefix}不认识的模型「{arg[:40]}」。\n{self._switch_options(g)}")
+                return
+        else:
+            allowed = remote_agent.kind_efforts(kind, model)
+            if arg.lower() not in allowed:
+                self._post(g, f"{prefix}推理强度只能是 {'、'.join(allowed)}，「{arg[:40]}」不行。")
+                return
+            effort = arg.lower()
+        if kind != "claude" and effort and effort not in remote_agent.kind_efforts(kind, model):
+            self._post(g, f"{prefix}{model} 没有 {effort} 档（只有 {'、'.join(remote_agent.kind_efforts(kind, model))}），"
+                          "请同时换推理强度。")
+            return
+        if g.get("switch_pending"):  # a newer request joins the queued one (what it does not mention is kept)
+            pass
+        elif (model, effort) == (g.get("model_seen"), g.get("effort_seen")):
+            self._post(g, f"{prefix}已经是 {self._combo(model, effort, kind)} 了，不用切。")
+            return
+        if not binding or not g.get("session_id"):
+            self._post(g, prefix + self._wait_text(g, "会话暂时没有绑定到终端，或者还没有会话号（停在启动确认界面），稍后再试。"))
+            return
+        g["switch_pending"] = {"model": model, "effort": effort, "at": int(self.clock())}
+        status = self.adapter.status(binding)
+        if status not in ("idle", "done"):
+            self.save()
+            busy = "在干活" if status == "working" else "停在选项上" if status == "blocked" else f"是「{status}」"
+            self._post(g, f"{prefix}会话现在{busy}。切换要重开会话，等它空闲了我再切到 {self._combo(model, effort, kind)}，"
+                          "切的时候会在这里说。")
+            return
+        self._start_switch(key, g, binding)
+
+    # ------------------------------------------------------------ /move-herdr (a bare ssh session -> herdr)
+    MOVE_RETRY = 20
+    MOVE_GIVE_UP = 3 * 3600   # a turn still going after this: give up, say so
+    MOVE_STUCK = 10 * 60      # a move that never reported back (bridge restarted in the middle)
+
+    def _move_request(self, key, g, binding, prefix=""):
+        if not g.get("remote"):
+            self._post(g, prefix + "/move-herdr 只用于服务器上直接开在 ssh 窗口里的会话。")
+            return
+        if not g.get("bare"):
+            self._post(g, prefix + "这个会话已经在 herdr 或 tmux 里了，不用搬。要派活请发 /input on。")
+            return
+        if not binding:
+            self._post(g, prefix + self._wait_text(g, "会话暂时没有绑定，稍后再试。"))
+            return
+        if g.get("move_pending"):
+            self._post(g, prefix + "已经在等它这一轮做完了，做完就搬，搬的时候会说。")
+            return
+        tracker = self.trackers.get(key)
+        busy = bool(getattr(tracker, "active", False))
+        g["move_pending"] = {"at": int(self.clock()), "retry_at": 0, "busy_told": busy}
+        self._post(g, prefix + ("⏳ 它这一轮还没做完，等这一轮做完再搬，搬的时候会说。" if busy else
+                                f"开始搬：在 {g.get('workspace_id')} 上结束 ssh 窗口里的这个会话，确认它退出后，"
+                                "在 herdr 里用原会话号接回。大约半分钟，期间先别发消息。"), level=levels.RECORD)
+        self.save()
+        if not busy:
+            self._start_move(key, g, binding)
+
+    def _move_tick(self, key, g, binding, tracker):
+        """Every tail pass while a /move-herdr waits: start it once the turn is over; never let it hang."""
+        req, now = g["move_pending"], self.clock()
+        if req.get("running"):
+            if now - req["running"] > self.MOVE_STUCK:
+                g.pop("move_pending", None)
+                g.pop("restarting", None)
+                self.save()
+                self._post(g, "⚠️ 搬的结果不确定（桥中途重启了）。请发 /status 看一下；还在 ssh 窗口里的话，再发一次 /move-herdr。",
+                           level=levels.ACTION)
+            return
+        if now - req.get("at", now) > self.MOVE_GIVE_UP:
+            g.pop("move_pending", None)
+            self.save()
+            self._post(g, "等了 3 小时，它这一轮还没做完，先不搬了，原来的会话没动。做完后再发一次 /move-herdr。",
+                       level=levels.ACTION)
+            return
+        if now >= req.get("retry_at", 0) and not getattr(tracker, "active", False):
+            self._start_move(key, g, binding)
+
+    def _start_move(self, key, g, binding):
+        req = g.get("move_pending") or {}
+        req["running"] = int(self.clock())
+        g["restarting"], g["restarting_reason"] = int(self.clock()), "move"  # gone for a moment on purpose
+        self.save()
+        self.background(lambda: self._do_move(key, g, binding))
+
+    def _do_move(self, key, g, binding):
+        try:
+            res = self.adapter.move_to_herdr(binding)
+        except AdapterError as exc:
+            reason = exc.code.split(":", 1)[1] if exc.code.startswith(("remote_not_sent:", "delivery_unknown:")) \
+                else exc.code
+            with self.lock:
+                req = g.get("move_pending") or {}
+                if reason == "busy" and self.clock() - req.get("at", 0) < self.MOVE_GIVE_UP:
+                    if not req.get("busy_told"):
+                        req["busy_told"] = True
+                        self._post(g, "⏳ 它这一轮还没做完，等这一轮做完再搬，搬的时候会说。", level=levels.RECORD)
+                    req.pop("running", None)
+                    req["retry_at"] = int(self.clock()) + self.MOVE_RETRY
+                    g.pop("restarting", None)
+                    self.save()
+                    return
+                g.pop("move_pending", None)
+                g.pop("restarting", None) if exc.code.startswith("remote_not_sent:") else None
+                self.save()
+            self.log(f"group {key}: /move-herdr failed: {exc.code}")
+            if exc.code.startswith("remote_not_sent:"):
+                self._post(g, f"⚠️ 没搬成，原来的会话没动（{self.MOVE_REASONS.get(reason.split(':')[0], reason)}）。",
+                           level=levels.ACTION)
+            else:
+                self._post(g, f"⚠️ 搬的结果不确定（{reason}）：ssh 窗口里的会话可能已经结束了。请发 /status 看一下；"
+                              f"要手动接回，在 {g.get('workspace_id')} 的 herdr 里运行："
+                              f"{remote_agent.kind_resume_command(g.get('kind') or 'claude', g.get('session_id') or '会话号')}",
+                           level=levels.ACTION)
+            return
+        with self.lock:
+            g.pop("move_pending", None)
+            g["moved"] = int(self.clock())
+            self.bindings.pop(key, None)
+            self.last_sync = 0
+            try:
+                SYNC_FLAG.touch()
+            except OSError:
+                pass
+            self.save()
+        self.log(f"group {key}: moved to herdr ({res.get('pane')}): {res.get('command')}")
+        how = "用原会话号接回了" if res.get("resumed") else "它还没跑过一轮，没有可接回的记录，按原来的参数新开了一个同名会话"
+        self._post(g, f"✅ 已搬到 {g.get('workspace_id')} 的 herdr（窗格 {res.get('pane')}）：ssh 窗口里的旧进程已经结束，"
+                      f"{how}。还是这个群；要在群里派活，发 /input on。", level=levels.RECORD)
+
+    MOVE_REASONS = {
+        "session_not_found": "服务器上找不到这个会话了",
+        "not_bare": "它已经不在裸 ssh 窗口里了",
+        "identity_changed": "会话的进程变了",
+        "cmdline_unreadable": "读不到它的启动参数",
+        "unknown_start_flag": "它的启动参数里有带不过去的选项，为免丢东西没有搬",
+        "no_folder_or_herdr": "服务器上的目录不在了，或者没有 herdr",
+        "herdr": "服务器上的 herdr 没响应",
+        "not_ours": "那个进程不是你的",
+    }
+
+    RELAUNCH_REASONS = {
+        "draft_in_input_box": "输入框里有没发出去的草稿，重开会丢掉它",
+        "background_work": "它有后台任务在跑，退出会把它们停掉",
+        "no_shell_in_pane": "这个会话是 tmux 直接起的 claude（窗格里没有外层 shell），退出后窗格会关，没法自动重开",
+        "cmdline_unreadable": "读不到它原来的启动参数",
+        "exit_timeout": "发了 /exit 但 20 秒内没退出，请发 /screen 看一下",
+    }
+    # after /exit went through: the session is down until it is started again
+    AFTER_EXIT = {
+        "no_shell_after_exit": "退出后窗格里不是 shell，没有重开",
+        "relaunch_typing_failed": "退出后没能把启动命令打进窗格",
+        "not_seen_after_relaunch": "启动命令已经打进去，但 40 秒内没看到会话回来",
+        "relaunch_failed": "herdr 没能在原来的窗格里重新启动它",
+        "relaunch_unknown": "重新启动时 herdr 没有回应",
+    }
+
+    def _relaunch_error(self, code):
+        reason = code.split(":", 1)[1] if code.startswith(("remote_not_sent:", "delivery_unknown:")) else code
+        if reason.startswith("not_ready:"):
+            return "会话不在空闲状态"
+        if reason.startswith("unknown_start_flag:"):
+            return (f"它的启动参数里有 {reason.split(':', 1)[1]}，重开后带不上，为免丢东西没有重开；"
+                    "要切的话请在终端里自己重开")
+        return self.RELAUNCH_REASONS.get(reason) or (remote_error_text(code) if code.startswith("remote")
+                                                    else f"出错了（{code}）")
+
+    def _start_switch(self, key, g, binding):
+        req = g.pop("switch_pending", None)
+        if not req:
+            return
+        g["restarting"], g["restarting_reason"] = int(self.clock()), "switch"
+        self.save()
+        if not req.get("announced"):
+            self._post(g, f"🔄 切到 {self._combo(req.get('model'), req.get('effort'), g.get('kind') or 'claude')}："
+                          "现在用同一个会话号重开这个会话，"
+                          "上下文和群都不变，大约十几秒，期间先别发消息。", level=levels.RECORD)
+        name = str(g.get("name") or key.split("/", 1)[-1])
+        self.background(lambda: self._do_switch(key, g, binding, req, name, g["session_id"]))
+
+    def _do_switch(self, key, g, binding, req, name, sid):
+        try:
+            res = self.adapter.relaunch(binding, name=name, sid=sid, model=req.get("model"),
+                                        effort=req.get("effort"), human=True)
+        except AdapterError as exc:
+            reason = exc.code.split(":", 1)[1] if exc.code.startswith(("remote_not_sent:", "delivery_unknown:")) \
+                else exc.code
+            if reason == "background_work" and not g.get("switch_pending"):  # wait for it, keep the request
+                with self.lock:
+                    g.pop("restarting", None)
+                    g["switch_pending"] = dict(req, retry_at=int(self.clock()) + 30, announced=True)
+                    self.save()
+                if not req.get("announced"):
+                    self._post(g, "⏳ 它还有后台任务在跑（退出会把它们停掉），先不重开；等后台任务都跑完再切，切的时候会说。", level=levels.RECORD)
+                return
+            after_exit = reason.split(":", 1)[0] in self.AFTER_EXIT
+            with self.lock:
+                if not exc.code.startswith("delivery_unknown:") and not after_exit:
+                    g.pop("restarting", None)
+                self.save()
+            self.log(f"group {key}: relaunch for /model or /effort failed: {exc.code}")
+            if after_exit:
+                kind = g.get("kind") or "claude"
+                try:
+                    argv = g.get("start_argv") or ([kind, "-n", name] if kind == "claude" else [kind])
+                    cmd = " ".join([kind] + remote_agent.kind_relaunch_args(kind, argv, sid, req.get("model"),
+                                                                            req.get("effort")))
+                except ValueError:
+                    cmd = remote_agent.kind_resume_command(kind, sid)
+                self._post(g, f"⚠️ 会话已经退出，但{self.AFTER_EXIT[reason.split(':', 1)[0]]}（{reason}）。"
+                              f"请在它的终端里运行：\n{cmd}\n30 分钟内回来，这个群照常用。", level=levels.ACTION)
+            elif exc.code.startswith("delivery_unknown:"):
+                self._post(g, f"⚠️ 切换结果不确定：{self._relaunch_error(exc.code)}。请发 /screen 看一下。", level=levels.ACTION)
+            else:
+                self._post(g, f"⚠️ 没切成：{self._relaunch_error(exc.code)}。会话照旧在跑。")
+            return
+        with self.lock:
+            g["switch_expect"] = {"model": req.get("model"), "effort": req.get("effort"), "at": int(self.clock())}
+            self.bindings.pop(key, None)
+            self.last_sync = 0  # new process, same session id: rebind at once
+            try:
+                SYNC_FLAG.touch()
+            except OSError:
+                pass
+            self.save()
+        flags = " ".join(remote_agent.kind_effort_args(g.get("kind") or "claude", req.get("model"), req.get("effort")))
+        self.log(f"group {key}: relaunched with {flags}")
+        self._post(g, f"✅ 已重开（会话号不变，启动参数 {flags}）。下一轮跑完，我会按会话记录核实它实际用的模型。", level=levels.RECORD)
+
+    # ------------------------------------------------------------ local herdr down / back
+    def _herdr_failed(self, now, code):
+        """discover() failed: the local herdr server is not answering. Told to the owner once, when it has lasted
+        DOWN_ALERT_AFTER seconds AND DOWN_ALERT_FAILS syncs in a row (a single failure after waking up is not it)."""
+        if self.down_since is None:
+            self.down_since, self.down_fails = now, 0
+        self.down_fails += 1
+        if self.down_alerted or now - self.down_since < DOWN_ALERT_AFTER or self.down_fails < DOWN_ALERT_FAILS:
+            return
+        self.down_alerted = True
+        at = time.strftime("%H:%M", time.localtime(self.down_since))
+        self.log(f"herdr unreachable since {at} ({code}): owner told")
+        self.send(f"⚠️ 本机 herdr 服务从 {at} 起没在运行（{code}），本机会话的群都发不进去。"
+                  f"在 Mac 终端运行 launchctl kickstart gui/$(id -u)/{HERDR_JOB} 拉起它"
+                  f"（说找不到这个服务，就运行 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{HERDR_JOB}.plist）。"
+                  "它回来后桥会自动接回会话，结果私信你。如果是你主动停的，忽略这条。", user_id=self.owner)
+
+    def _herdr_back(self, now):
+        if self.down_since is None:
+            return
+        if self.down_alerted:
+            at = time.strftime("%H:%M", time.localtime(self.down_since))
+            self.up_note = f"✅ 本机 herdr 服务恢复了（从 {at} 起停了约 {max(1, int((now - self.down_since) // 60))} 分钟）。"
+        self.down_since, self.down_fails, self.down_alerted = None, 0, False
+
+    def _wait_text(self, g, default: str) -> str:
+        """What a local group hears when its message could not go in: herdr down, an automatic resume, or default."""
+        if not g.get("remote") and self.down_since is not None:
+            at = time.strftime("%H:%M", time.localtime(self.down_since))
+            return (f"本机 herdr 服务从 {at} 起没在运行，这条没有发进去；herdr 回来后桥通常会自动接回，"
+                    "接回结果会私信你。")
+        if (g.get("restarting") and g.get("restarting_reason") == "resume"
+                and self.clock() - g["restarting"] < RESTART_GRACE):
+            return "会话正在自动接回，请稍等半分钟再发。"
+        return default
+
+    # ------------------------------------------------------------ after the Mac or herdr restarted
+    def _restart_seen(self, fp):
+        """(when, reason) of a Mac or herdr restart not handled yet, else None; recorded either way. With the herdr
+        fingerprint (server_fingerprint) one rule covers both: a new server means its panes came back empty. Without
+        it (None: e.g. the socket could not be read) the Mac's boot time, as before. A fingerprint that turns None
+        and back to the same value is no restart. The first run of this feature only records."""
+        boot = self.boot_time()
+        rebooted = bool(boot) and (self.resumed_boot or 0) < boot
+        first_boot = self.resumed_boot is None
+        if boot and rebooted:
+            self.resumed_boot = boot
+        if fp:
+            value, born = fp
+            if self.resumed_herdr is None:
+                self.resumed_herdr = value
+                return None
+            if value == self.resumed_herdr:
+                return None
+            self.resumed_herdr = value
+            return (boot, "reboot") if rebooted else (born, "herdr")
+        if not rebooted or first_boot:
+            return None
+        return boot, "reboot"
+
+    def _resume_after_restart(self, seen, now, fp):
+        """Once per Mac or herdr restart: local sessions that were running then are started again with the same
+        session id (in their own old pane when herdr kept it idle, else a new tab), so their groups are not dissolved
+        30 minutes later. Skipped: sessions that had already exited (or ended with /exit), test sessions, folders that
+        are gone, sessions already missing before the restart, and any session id some process already holds again
+        (never two writers on one session). At most RESUME_LIMIT restarts are resumed in RESUME_LIMIT_WINDOW."""
+        hit = self._restart_seen(fp)
+        if not hit:
+            return
+        when, reason = hit
+        for key in list(self.bindings):  # old panes: herdr may have reused their ids for empty shells
+            if key not in seen and not (self.groups.get(key) or {}).get("remote"):
+                self.bindings.pop(key, None)
+        resume = getattr(self.adapter, "resume_session", None)
+        if not resume or not when or now - when > RESUME_WINDOW:
+            return
+        items = []
+        for key, g in self.groups.items():
+            if g.get("status") != "active" or key in seen or g.get("remote"):
+                continue
+            if g.get("missing_since") and g["missing_since"] < int(when) - RESUME_TOLERANCE:
+                continue  # already gone before the restart
+            cwd, sid = g.get("cwd"), g.get("session_id")
+            if not cwd or not sid or not os.path.isdir(cwd) or testdirs.is_test_path(cwd):
+                continue
+            kind = g.get("kind") or "claude"
+            state, model, effort = transcript_state(g.get("transcript"), kind=kind)
+            if state == "exited" or self._held(g, sid):
+                continue
+            args, dropped = resume_args(g, sid, model, effort)
+            items.append((key, g, args, dropped, state))
+        if not items:
+            return
+        what = restart_what(when, reason)
+        self.resume_history = [t for t in self.resume_history if now - t < RESUME_LIMIT_WINDOW]
+        if len(self.resume_history) >= RESUME_LIMIT:
+            names = "、".join(str(g.get("name") or key.split("/", 1)[-1]) for key, g, *_ in items)
+            self.log(f"{what}: not resuming {names} (already {len(self.resume_history)} automatic resumes "
+                     f"in {RESUME_LIMIT_WINDOW // 60} min)")
+            for key, g, *_ in items:
+                self._post(g, f"⚠️ {what}。半小时内已经自动接回过 {RESUME_LIMIT} 次，这次不再自动接回，免得反复重启。"
+                              f"可以在终端里接回：cd {g['cwd']} && "
+                              f"{remote_agent.kind_resume_command(g.get('kind') or 'claude', g['session_id'])}；"
+                              "30 分钟内接回，这个群就继续用。", level=levels.ACTION)
+            note, self.up_note = self.up_note, None
+            self.send("\n".join(([note] if note else []) + [
+                f"⚠️ {what}。半小时内已经自动接回过 {RESUME_LIMIT} 次，这次停了自动接回：{names}。"
+                "各自的群里写了手动接回的命令。herdr 可能在反复重启，先看看 ~/work/lark-cc-bridge/router/herdr-server.out。"]),
+                user_id=self.owner)
+            return
+        self.resume_history.append(int(now))
+        for key, g, *_ in items:
+            g["restarting"], g["restarting_reason"] = int(now), "resume"
+        self.save()  # before resuming: a crash half way must not get around the limit
+        note, self.up_note = self.up_note, None
+        self.log(f"{what}: resuming " + ", ".join(i[0] for i in items))
+        self.background(lambda: self._resume_all(items, when, reason, note))
+
+    def _resume_all(self, items, when, reason="reboot", note=None):
+        what = restart_what(when, reason)
+        done, failed, claimed = [], [], set()
+        for n, (key, g, args, dropped, state) in enumerate(items):
+            name = str(g.get("name") or key.split("/", 1)[-1])
+            line = registry.find(name, g.get("workspace_id") or "", self.registry_path) or {}
+            label = f"{name} · {line.get('doing')}" if line.get("doing") else name
+            with self.lock:
+                stamp = int(self.clock())
+                for _, other, *_ in items[n:]:  # the ones still waiting are not "missing" either
+                    other["restarting"], other["restarting_reason"] = stamp, "resume"
+            kind = g.get("kind") or "claude"
+            own = g.get("pane_id") if g.get("pane_id") and g.get("pane_id") not in claimed else None
+            extra = {"preferred_pane": own} if own else {}
+            try:
+                if self._held(g, g["session_id"]):
+                    raise AdapterError("already_running_elsewhere")
+                if kind == "claude":
+                    res = self.adapter.resume_session(g.get("workspace_id") or "", g["cwd"], name, args, label,
+                                                      **extra)
+                else:
+                    res = self.adapter.resume_session(g.get("workspace_id") or "", g["cwd"], name, args, label,
+                                                      kind=kind, **extra)
+            except AdapterError as exc:
+                with self.lock:
+                    g.pop("restarting", None)
+                failed.append(f"{name}（{exc.code}）")
+                self._post(g, f"⚠️ {what}，没能自动接回这个会话（{exc.code}）。可以在终端里接回："
+                              f"cd {g['cwd']} && {remote_agent.kind_resume_command(kind, g['session_id'])}；"
+                              "30 分钟内接回，这个群就继续用。", level=levels.ACTION)
+                continue
+            pane = (res or {}).get("pane") if isinstance(res, dict) else None
+            if pane:
+                claimed.add(pane)
+                with self.lock:
+                    g["pane_id"] = pane
+            done.append(name)
+            model = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--model", "-m")), None)
+            effort = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--effort"), None) or next(
+                (args[i + 1].split("=", 1)[1].strip('"') for i, a in enumerate(args[:-1])
+                 if a == "-c" and args[i + 1].startswith("model_reasoning_effort=")), None)
+            flags = model or effort
+            text = (f"🔁 {what}，桥已用原会话号在 herdr 里把这个会话接回来了"
+                    f"（{self._combo(model, effort, kind) if flags else '启动参数照旧'}），群照常用。")
+            if dropped:
+                text += f"原来的启动参数里有 {', '.join(dropped)}，这次没带上。"
+            if state == "interrupted":
+                text += "重启时它正在干活，那一轮被打断了；要它接着干，@机器人 continue。"
+            self._post(g, text, level=levels.RECORD)
+        self.last_sync = 0
+        try:
+            SYNC_FLAG.touch()
+        except OSError:
+            pass
+        lines = [note] if note else []
+        lines.append(f"{what}。桥自动用原会话号接回了 {len(done)} 个会话：{'、'.join(done) or '无'}。")
+        if failed:
+            lines.append(f"没接回：{'、'.join(failed)}，各自的群里写了手动接回的命令。")
+        lines.append("重启前已经退出的会话、测试会话不接。被打断的那一轮不会自动续跑，要接着干在各自的群里 @机器人 continue。")
+        self.send("\n".join(lines), user_id=self.owner)
+
+    def _choose(self, key, g, binding, digit, d, ev, prefix="", screen=None):
+        screen = screen if screen is not None else self.adapter.read(binding, 45)
+        keys = choice_keys(screen, digit)
+        if not keys:
+            self._post(g, f"{prefix}菜单里没有第 {digit} 项。")
+            return
+        labels = menu_labels(screen)
+        self.adapter.send_keys(binding, keys, human=d.human)
+        self._react(ev.get("message_id"))
+        label = labels[int(digit) - 1] if int(digit) <= len(labels) else ""
+        self._post(g, f"{prefix}已选第 {digit} 项" + (f"「{label}」" if label else "") + "。")
+        self.last_sync = 0  # leaving a startup dialog changes the session's identity: rebind at once
+
+    def _auto_trust(self, key, g, binding) -> bool:
+        """Folder trust for a session the bridge itself opened (spawn_session.py, at the user's request): answered
+        Yes once, only for that dialog, only for the very folder it was opened in, only within 30 minutes."""
+        if g.get("auto_trust_done"):
+            return False
+        # remote: spawn_session.py --host records "<host>/<name>" with the server's path (agy draws its
+        # question only after the host's own check at start has given up)
+        name = f"{g.get('workspace_id')}/{g.get('name')}" if g.get("remote") else (g.get("name") or "")
+        rec = (common.read_json(SPAWNED, {}) or {}).get(name)
+        if not isinstance(rec, dict) or not rec.get("cwd") or self.clock() - (rec.get("at") or 0) > AUTO_TRUST_WINDOW:
+            return False
+        if bool(rec.get("remote")) != bool(g.get("remote")):
+            return False
+        if g.get("remote") and g.get("cwd") != rec["cwd"]:
+            return False
+        if not g.get("remote") and g.get("cwd") and os.path.realpath(g["cwd"]) != os.path.realpath(rec["cwd"]):
+            return False
+        screen = self.adapter.read(binding, 45)
+        if not trust_dialog_folder(screen, rec["cwd"]):
+            return False
+        labels = menu_labels(screen)
+        idx = next((i for i, label in enumerate(labels, 1) if label.lower().startswith("yes, i trust")), None)
+        keys = choice_keys(screen, str(idx)) if idx else None
+        if not keys:
+            return False
+        try:
+            self.adapter.send_keys(binding, keys, human=True)
+        except AdapterError as exc:
+            self.log(f"auto folder trust failed in {key}: {exc.code}")
+            return False
+        g["auto_trust_done"] = int(self.clock())
+        self.last_sync = 0
+        self.log(f"group {key}: folder trust answered for the bridge-opened session ({rec['cwd']})")
+        self._post(g, f"✅ 这是按你的指令新开的会话，已替你选了「信任这个文件夹」（{rec['cwd']}），不用再选。", level=levels.RECORD)
+        return True
+
+    def _post_menu(self, key, g, force=False):
+        binding = self.bindings.get(key)
+        if not binding:
+            return
+        menu = menu_from_screen(self.screen(key, 45))
+        digest = hashlib.sha256(menu.encode()).hexdigest()[:16]
+        if not force and g.get("menu_hash") == digest:
+            return
+        g["menu_hash"] = digest
+        if g.get("remote") and not input_open(g):
+            self._post(g, f"⏸ 它在等你选：\n```\n{menu[-3000:]}\n```\n这个远端会话现在只出不进，请在终端里选"
+                          "（群主发 /input on 以后，可以在群里选）。", level=levels.ACTION)
+            return
+        self._post(g, f"⏸ 它在等你选：\n```\n{menu[-3000:]}\n```\n回复「@机器人 数字」选第几项（「选第二项」「yes」、"
+                      "选项原文也认得），「/type 内容」填自定义答案，「/esc」取消。卡在菜单上时其他消息先不发。", level=levels.ACTION)
+
+    # ------------------------------------------------------------ replies
+    def tail(self) -> None:
+        with self.lock:
+            for key, g in list(self.active().items()):
+                tail, tracker = self.tails.get(key), self.trackers.get(key)
+                # No transcript yet (still on a startup dialog such as folder trust): nothing to post, but the
+                # blocked-menu check below must still run, or the dialog never reaches the group.
+                floor = g.get("created")
+                for entry in (tail.read() if tail and tracker else []):
+                    when = transcript.entry_time(entry)
+                    if floor and when is not None and when < floor:
+                        # A forked or resumed session writes its whole copied history (original timestamps) into
+                        # a new transcript; nothing older than the group itself is ever posted.
+                        continue
+                    self._note_model(g, entry, when)
+                    turn = tracker.feed(entry)
+                    if turn:
+                        self._post_turn(key, g, turn)
+                binding = self.bindings.get(key)
+                if binding:
+                    try:
+                        status = self.adapter.status(binding)
+                    except AdapterError:
+                        self.bindings.pop(key, None)
+                        self.last_sync = 0  # identity changed (e.g. session created after a dialog): rebind now
+                        continue
+                    g["agent_status"] = status
+                    if tracker is not None and hasattr(tracker, "flush"):
+                        self._maybe_flush(key, g, tracker, status)
+                    if g.get("remote"):
+                        self._remote_notice(g, status)
+                    if status == "blocked" and not g.get("restarting"):
+                        if not self._auto_trust(key, g, binding):
+                            self._post_menu(key, g)
+                    elif status != "blocked":
+                        g.pop("menu_hash", None)
+                    if (g.get("switch_pending") and status in ("idle", "done") and not g.get("restarting")
+                            and self.clock() >= g["switch_pending"].get("retry_at", 0)):
+                        self._start_switch(key, g, binding)
+                    if g.get("move_pending"):
+                        self._move_tick(key, g, binding, tracker)
+                    if g.get("net_retry_pending") and g.get("remote"):
+                        g.pop("net_retry_pending", None)
+                        self._post(g, "上一轮因为连接错误中断。远端会话不会自动续跑，需要的话发「@机器人 continue」。", level=levels.ACTION)
+                    if g.get("net_retry_pending") and status in ("idle", "done") and common_net_ok():
+                        g.pop("net_retry_pending", None)
+                        try:
+                            self._deliver(key, g, binding, "continue", origin="netretry")
+                            self._post(g, "上一轮因为连接错误中断，网络已恢复，替它打了一次 continue。", level=levels.RECORD)
+                        except AdapterError as exc:
+                            self._post(g, f"上一轮因为连接错误中断，没有自动续跑（{exc.code}）。", level=levels.ACTION)
+            self.save()
+
+    FLUSH_AFTER = 20  # seconds herdr says idle before an open codex / agy turn is closed without an end line
+
+    def _maybe_flush(self, key, g, tracker, status):
+        if status not in ("idle", "done") or not tracker.active:
+            g.pop("idle_since", None)
+            return
+        g.setdefault("idle_since", int(self.clock()))
+        if self.clock() - g["idle_since"] >= self.FLUSH_AFTER:
+            g.pop("idle_since", None)
+            turn = tracker.flush()
+            if turn:
+                self.log(f"group {key}: turn closed on herdr's idle state (no end line in the transcript)")
+                self._post_turn(key, g, turn)
+
+    def _held(self, g, sid) -> bool:
+        """Some process already runs this session (never start a second writer)."""
+        kind = g.get("kind") or "claude"
+        if kind == "claude":
+            return self.sid_running(sid)
+        try:
+            return remote_agent.session_held(kind, sid, str(Path.home())) or session_running(sid)
+        except Exception:
+            return True
+
+    DOWN_GRACE = 90  # s a plain disconnect must last before the group hears of it (handovers, restarts)
+
+    def _remote_notice(self, g, status):
+        """Post once when a remote host has been offline for DOWN_GRACE (a refusal at once), once when it is back
+        (only if the drop was posted). The grace is counted by this process: a new leader starts its own count, so
+        a handover whose links come back within it posts nothing."""
+        refused = status.startswith("refused:")
+        down = status == "disconnected" or refused
+        since = self.__dict__.setdefault("_down_since", {})
+        key = g.get("chat_id") or id(g)
+        if down:
+            first = since.setdefault(key, self.clock())
+            if g.get("remote_down") != status and (refused or self.clock() - first >= self.DOWN_GRACE):
+                text = getattr(self.adapter, "notice", lambda *a: None)(status, g.get("workspace_id"))
+                if text:
+                    self._post(g, text, level=levels.ACTION if refused else levels.RECORD)
+                g["remote_down"] = status
+        else:
+            since.pop(key, None)
+            if g.get("remote_down"):
+                g.pop("remote_down", None)
+                self._post(g, "✅ 远端连上了，接着贴回复。", level=levels.RECORD)
+        tail = self.tails.get(self.key_of(g))
+        for note in getattr(tail, "notes", [])[:]:
+            self._post(g, "⚠️ " + note, level=levels.RECORD)
+            tail.notes.remove(note)
+
+    def key_of(self, g):
+        return next((k for k, v in self.groups.items() if v is g), None)
+
+    def _post_turn(self, key, g, turn: transcript.Turn):
+        pending = g.get("pending") or []
+        match = None
+        for p in pending:
+            if any(p["probe"] and p["probe"] in " ".join((pr or "").split()) for pr in turn.prompts):
+                match = p
+                break
+        if match:
+            pending.remove(match)
+        preview = " ".join((turn.prompt or "").split())
+        preview = _first_line(re.sub(r"^Lark 前台转达用户原话：", "", preview), 50)
+        label, mention = "", None
+        if match and match["origin"] == "group":
+            mention = match.get("mention")
+        elif match and match["origin"] in ("frontdesk", "ask"):
+            label = f"↪ {match.get('label') or '某会话'}发来：{preview}\n\n" if match["origin"] == "ask" else \
+                f"↪ Lark 前台派来：{preview}\n\n"
+        elif match and match["origin"] == "netretry":
+            label = "↪ 网络恢复后续上：\n\n"
+        elif turn.origin == "peer":
+            label = f"↪ 某会话发来：{preview}\n\n"
+        elif turn.prompt is not None:
+            label = f"↪ 终端输入：{preview}\n\n"
+        reply = turn.reply or "（这一轮没有文字回复）"
+        if len(reply) > REPLY_LIMIT:
+            reply = reply[:REPLY_LIMIT] + "\n\n……（太长已截断，完整内容在终端里）"
+        g["last_reply"] = reply[:4000]
+        note = label.strip()
+        if transcript.is_network_error(turn):
+            if g.get("net_retry_used"):
+                g.pop("net_retry_used", None)
+                self._post(g, reply + "\n\n续上以后又因连接错误中断，先停下，请看情况再发指令。", level=levels.ACTION,
+                           note=note)
+                return
+            g["net_retry_used"] = True
+            g["net_retry_pending"] = True
+            self._post(g, "连接错误，这一轮中断了：" + " ".join(reply.split())[:200], level=levels.RECORD)
+            return
+        g.pop("net_retry_used", None) if not turn.error else None
+        level = levels.ACTION if turn.error or levels.needs_user(reply) else levels.RESULT
+        notes = levels.notes_since(g["chat_id"], turn.started - 5, root=self.poster.root) \
+            if turn.started and level == levels.RESULT and g.get("chat_id") else []
+        if not notes:
+            self._post(g, reply, mention=mention, level=level, note=note)
+            return
+
+        def check():  # the session already said it with notify.py during this turn: post only if this adds anything
+            if self.repeats(notes, turn.reply or ""):
+                self.log(f"group {key}: final reply not posted, it repeats this turn's notify.py message")
+                return
+            self._post(g, reply, mention=mention, level=level, note=note)
+        self.background(check)
+
+    # ------------------------------------------------------------ cross-session asks
+    def asks(self) -> None:
+        if not self.asks_dir.is_dir():
+            return
+        for path in sorted(self.asks_dir.glob("*.json")):
+            req = common.read_json(path, None)
+            if not isinstance(req, dict):
+                path.rename(path.with_suffix(".bad"))
+                continue
+            before = dict(req)
+            if req.get("typing"):  # a bridge (an earlier leader) was typing it when it was lost: never type it again
+                _, g = self.by_name(req.get("to") or "")
+                if g:
+                    self._post(g, "⚠️ 上一个桥进程在把这条派活打进会话时中断了，送达未知；没有重发。请看一眼会话（/screen），"
+                                  "需要的话重新派。", level=levels.ACTION)
+                outcome = "unknown_delivery"
+            else:
+                self._typing_path = path
+                try:
+                    outcome = self._ask(req)
+                finally:
+                    self._typing_path = None
+            if outcome == "wait":
+                if req != before:
+                    common.write_json(path, req)  # remember what was already announced: never repost
+                continue
+            req["outcome"] = outcome
+            req["handled"] = int(self.clock())
+            done = self.asks_dir / "done"
+            done.mkdir(exist_ok=True)
+            common.write_json(done / path.name, req)
+            path.unlink()
+
+    def _mark_typing(self, req):
+        """Just before the text goes into a terminal: on disk, so a bridge lost in between reports 「送达未知」
+        instead of typing it a second time."""
+        path = getattr(self, "_typing_path", None)
+        if path is not None:
+            req["typing"] = True
+            common.write_json(path, req)
+
+    ASK_WAIT = 300          # target has no group / binding yet
+    ASK_BLOCKED_WAIT = 1800  # target sits on a menu (e.g. folder trust) waiting for the user
+
+    def _ask(self, req) -> str:
+        """Announce once in the target's group, then type it in as soon as the session can take input."""
+        if ((req.get("text") or "").strip().split(None, 1) or [""])[0].lower() in ("/model", "/effort"):
+            return "refused:model_switch_is_for_the_owner"  # only the owner, in the group (rules.OWNER_ONLY)
+        with self.lock:
+            key, g = self.by_name(req.get("to") or "")
+            age = self.clock() - (req.get("created") or self.clock())
+            if not g or g.get("status") != "active" or key not in self.bindings:
+                if age < self.ASK_WAIT or (g and g.get("status") == "active" and age < self.ASK_BLOCKED_WAIT):
+                    if req.get("kind") == "frontdesk":
+                        self.last_sync = 0
+                    return "wait"
+                return "no_group_or_session"
+            sender = req.get("from") or "某会话"
+            text = req.get("text") or ""
+            frontdesk = req.get("kind") == "frontdesk"
+            images = req.get("images") or []  # pictures and files: inbox paths or "lark-file:" references
+            if images and (not isinstance(images, list) or len(images) > attachments.MAX_ATTACHMENTS
+                           or not all(attachments.in_inbox(i) or (frontdesk and attachments.is_ref(i))
+                                      for i in images)):
+                self._post(g, "（派活附的附件不是桥从飞书收到的（不在 router/inbox 里，也不是 lark-file: 引用），"
+                              "或者超过 9 个，这条没有打进去。）", level=levels.RECORD)
+                return "refused:bad_images"
+            if req.get("exit"):
+                return self._ask_exit(key, g, req, frontdesk)
+            clip = f"\n📎 附 {attachments.counts(images)}" if images else ""
+            if not req.get("announced"):
+                if frontdesk:
+                    summary, full = frontdesk_summary(text, req.get("quote"))
+                else:
+                    summary = f"【来自 {sender}】{'（仅通知）' if req.get('info') else ''}{_first_line(text)}"
+                    full = text if len(text) > len(_first_line(text)) else None
+                self._post(g, summary + clip, level=levels.RECORD, summary=summary + clip,
+                           full=(full + clip) if full else None)
+                req["announced"] = True
+            if req.get("info"):
+                return "posted"
+            if g.get("remote"):
+                if not input_open(g):
+                    if req.get("hold_for_input") and frontdesk and not g.get("bare") and age < self.ASK_BLOCKED_WAIT:
+                        if not req.get("held_noted"):  # a session spawn_session.py --host just opened for this task
+                            self._post(g, "任务已排队：远端群默认只出不进，群主在这里发 /input on 后，这条会自动打进去"
+                                          "（30 分钟内有效）。", level=levels.ACTION)
+                            req["held_noted"] = True
+                        return "wait"
+                    self._post(g, "（这个远端会话现在只出不进，上面这条没有打进它的终端。）", level=levels.RECORD)
+                    return "refused:remote_read_only"
+                if not frontdesk:
+                    self._post(g, "（别的会话不能给远端会话派活，上面这条没有打进它的终端。）", level=levels.RECORD)
+                    return "refused:remote_only_owner_or_frontdesk"
+                return self._ask_remote(key, g, req, text, images)
+            binding = self.bindings[key]
+            try:
+                status = self.adapter.status(binding)
+                if status not in ("idle", "done", "working"):
+                    if status == "blocked" and self._auto_trust(key, g, binding):
+                        return "wait"  # the task goes in as soon as the session is past the dialog
+                    if status == "blocked":
+                        self._post_menu(key, g)  # de-duplicated by menu content
+                    if age < self.ASK_BLOCKED_WAIT:
+                        if not req.get("held_noted"):
+                            self._post(g, "（会话还停在确认界面，选完以后这条任务会自动打进去。）", level=levels.RECORD)
+                            req["held_noted"] = True
+                        return "wait"
+                    self._post(g, "⚠️ 会话 30 分钟都没离开确认界面，这条任务没有打进去，请在群里重新派。", level=levels.ACTION)
+                    return f"not_ready:{status}"
+                body = frontdesk_body(text, req.get("quote")) if frontdesk else f"【来自 {sender}】{text}"
+                if images:
+                    try:  # a file from private chat is downloaded only now, for this local session
+                        items = attachments.local_items(images, self.api)
+                    except attachments.Refused as exc:
+                        self._post(g, f"（派活附的文件没有取：{attachments.reason_text(str(exc))}这条没有打进去。）", level=levels.RECORD)
+                        return f"refused:{exc}"
+                    except Exception as exc:
+                        self.log(f"front desk file download failed: {exc!r}")
+                        self._post(g, f"（派活附的文件没下载下来（{type(exc).__name__}），这条没有打进去。）", level=levels.RECORD)
+                        return "failed:file_download"
+                    body += "\n\n" + attachments.note(items, "用户" if frontdesk else sender)
+                self._mark_typing(req)
+                self._deliver(key, g, binding, body, origin="frontdesk" if frontdesk else "ask", label=sender)
+                return "delivered"
+            except AdapterError as exc:
+                req.pop("typing", None)  # refused before anything was typed
+                if exc.code == "remote_read_only":
+                    self._post(g, "（这个远端会话只出不进，上面这条没有打进它的终端。）", level=levels.RECORD)
+                    return "refused:remote_read_only"
+                if age < self.ASK_BLOCKED_WAIT:
+                    self.bindings.pop(key, None)
+                    self.last_sync = 0
+                    return "wait"
+                return f"failed:{exc.code}"
+
+    def _ask_exit(self, key, g, req, frontdesk) -> str:
+        """ask.py --frontdesk --exit: the user asked the front desk (in private chat) to close this session. Same
+        steps as the owner's /exit in the group, announced there first."""
+        if not frontdesk:
+            return "refused:exit_is_for_the_front_desk"
+        if g.get("remote") and not input_open(g):
+            self._post(g, "（用户经前台要求关闭这个会话，但它是只出不进的远端会话，没有动它的终端。"
+                          "要关的话群主发 /input on 再发 /exit，或者在服务器上自己退出。）", level=levels.RECORD)
+            return "refused:remote_read_only"
+        quote = (req.get("quote") or "").strip()
+        self._post(g, "🛑 用户在私信里让前台关闭这个会话" + (f"，原话：「{quote[:300]}」" if quote else "") +
+                   "。现在退出它并解散这个群。", level=levels.RECORD)
+        try:
+            return "exited" if self.exit(key, g, self.bindings[key], reason="用户经前台要求关闭") else "failed:exit"
+        except AdapterError as exc:
+            self._post(g, f"退出没成功（{exc.code}），请看 /screen。", level=levels.ACTION)
+            return f"failed:{exc.code}"
+
+    def _ask_remote(self, key, g, req, text, images=None) -> str:
+        """Front desk task for a remote session: delivered now or refused now, never queued for later."""
+        binding = self.bindings[key]
+        refs = None
+        if images:  # the front desk holds local copies; the server fetches the same pictures from Lark itself
+            try:
+                refs = attachments.refs_for_paths(images, self.api)
+            except ValueError as exc:
+                self._post(g, remote_error_text(f"remote_not_sent:{exc}"), level=levels.RECORD)
+                return f"refused:{exc}"
+            except Exception as exc:
+                self.log(f"front desk attachment lookup failed: {exc!r}")
+                self._post(g, "（派活附的附件在飞书里没查到，这条没有打进去。）", level=levels.RECORD)
+                return "failed:image_lookup"
+        try:
+            status = self.adapter.status(binding)
+            if status not in ("idle", "done", "working"):
+                if status == "blocked":
+                    self._post_menu(key, g)
+                age = self.clock() - (req.get("created") or self.clock())
+                if req.get("hold_for_input") and status in ("unknown", "blocked") and age < self.ASK_BLOCKED_WAIT:
+                    return "wait"  # a session spawn_session.py --host just opened: still starting up
+                self._post(g, f"（远端会话现在是「{status}」，上面这条没有打进去，也不会排队，请稍后重新派。）", level=levels.RECORD)
+                return f"not_ready:{status}"
+            self._mark_typing(req)
+            self._deliver(key, g, binding, frontdesk_body(text, req.get("quote")), origin="frontdesk",
+                          label=req.get("from") or "", busy=(status == "working"), files=refs, who="用户")
+            return "delivered"
+        except AdapterError as exc:
+            req.pop("typing", None)
+            self._post(g, remote_error_text(exc.code), level=levels.RECORD)
+            return f"failed:{exc.code}"
+
+    def _on_image(self, g, ev, prefix=""):
+        remote = bool(g.get("remote"))
+        try:  # remote: only the image keys are read here; the server downloads the picture from Lark itself
+            items = (self.image_refs if remote else self.images)(ev.get("message_id"))
+        except Exception as exc:
+            self.log(f"group image {'lookup' if remote else 'download'} failed: {exc!r}")
+            items = None
+        if not items:
+            self._post(g, prefix + ("没读到这条图片消息" if remote else "图片没下载下来")
+                       + "，没有交给会话。请再发一次，或者用文字描述。")
+            return
+        where = "已存到本机"
+        if remote:
+            where = (f"下一条 @ 任务打进去时，{g.get('workspace_id')} 会自己从飞书把它取到 `~/.lark-inbox/` 里"
+                     "（不经过电脑）")
+        old, when = self.pending_images.get(g["chat_id"], ([], 0))
+        fresh = old if self.clock() - when < attachments.GROUP_WAIT else []
+        self.pending_images[g["chat_id"]] = (fresh + items, self.clock())
+        self._post(g, prefix + f"📎 收到图片，{where}。接下来 @机器人 说要做什么，{attachments.GROUP_WAIT // 60} 分钟内的"
+                               "下一条会带上它。")
+
+    def _on_file(self, g, ev, prefix=""):
+        """The owner's file: remote groups keep only its reference (the server fetches it); local ones download it."""
+        remote = bool(g.get("remote"))
+        try:
+            ref = self.file_ref(ev.get("message_id"))
+            item = ref if remote else self.download_file(ref)
+        except attachments.Refused as exc:
+            self._post(g, prefix + attachments.reason_text(str(exc))
+                       + ("" if str(exc) == "file_refused:video" else "没有交给会话。"))
+            return
+        except Exception as exc:
+            self.log(f"group file {'lookup' if remote else 'download'} failed: {exc!r}")
+            self._post(g, prefix + ("没读到这条文件消息" if remote else "文件没下载下来")
+                       + f"（{type(exc).__name__}），没有交给会话。请再发一次。")
+            return
+        what = f"「{item['name']}」（{remote_agent.type_label(item['name'])}"
+        if remote:
+            where = (f"{what}）。下一条 @ 任务打进去时，{g.get('workspace_id')} 会自己从飞书把它取到 `~/.lark-inbox/` 里"
+                     "（不经过电脑，最大 100MB）")
+        else:
+            where = f"{what}，{remote_agent.human_size(item['size'])}），已存到本机"
+        old, when = self.pending_images.get(g["chat_id"], ([], 0))
+        fresh = old if self.clock() - when < attachments.GROUP_WAIT else []
+        self.pending_images[g["chat_id"]] = (fresh + [item], self.clock())
+        self._post(g, prefix + f"📎 收到文件{where}。接下来 @机器人 说要做什么，{attachments.GROUP_WAIT // 60} 分钟内的"
+                               "下一条会带上它。")
+
+    def _with_images(self, g, ev, d, text, prefix=""):
+        """Pictures inside this message (a post) and, for the owner, the pictures sent just before it."""
+        paths = []
+        remote = bool(g.get("remote"))
+        if ev.get("message_type") == "post":
+            try:
+                paths += (self.image_refs if remote else self.images)(ev.get("message_id"))
+            except Exception as exc:
+                self.log(f"post image lookup failed: {exc!r}")
+                self._post(g, prefix + "这条消息里的图片（如果有的话）没取到，只把文字发了进去。")
+            try:  # files sent inside the post (its "files" list, new Lark clients)
+                refs, refused = self.post_files(ev.get("message_id"))
+                for r in refused:
+                    self._post(g, prefix + (f"「{r['name']}」：" if r.get("name") else "")
+                               + attachments.reason_text(r["code"]) + "这个文件没有交给会话。")
+                for r in refs:  # remote: the host fetches it from Lark itself; local: downloaded here
+                    paths.append(r if remote else self.download_file(r))
+            except attachments.Refused as exc:
+                self._post(g, prefix + attachments.reason_text(str(exc)) + "这个文件没有交给会话。")
+            except Exception as exc:
+                self.log(f"post file lookup failed: {exc!r}")
+                self._post(g, prefix + "这条消息里的文件（如果有的话）没取到，只把文字发了进去。")
+        if d.owner:
+            held, when = self.pending_images.pop(g["chat_id"], ([], 0))
+            if self.clock() - when < attachments.GROUP_WAIT:
+                paths += held
+        if not paths:
+            return text, None
+        if remote:  # only the owner gets this far (remote gate); paths are references here
+            if len(paths) > attachments.MAX_REMOTE_FILES:
+                self._post(g, prefix + f"一次最多带 {attachments.MAX_REMOTE_FILES} 个附件，只把文字打了进去。")
+                return text, None
+            return text, paths
+        return f"{text}\n\n{attachments.note(paths, '群主' if d.owner else '发消息的人')}", None
+
+    def _remote_gate(self, g, d, caught_up=""):
+        """The one check every write to a remote terminal passes."""
+        if d.kind == "command" and d.command == "move-herdr":  # the bridge's own step, owner only (rules.OWNER_ONLY)
+            return "这条是断线或重启期间发的，不补执行。需要的话请再发一次 /move-herdr。" if caught_up else None
+        write = d.kind in ("task", "keys", "type", "image", "file") or (
+            d.kind == "command" and (d.command in ("exit", "discard") or d.command.startswith("passthrough:")
+                                     or (d.command in ("model", "effort") and d.arg)))
+        if not write:
+            return None
+        if caught_up:
+            return "这条是断线或重启期间发的，远端会话不补执行。请先发 /status 看看现在的状态，需要的话再发一次。"
+        if g.get("bare"):
+            return BARE_REFUSAL
+        if not input_open(g):
+            return "这个远端会话现在只出不进，群里的消息不会打进它的终端。群主发 /input on 可以开放。"
+        if not d.owner:
+            return "远端会话只认群主本人，这条没有打进终端。"
+        return None
+
+    # ------------------------------------------------------------ exit / finalize
+    def exit(self, key, g, binding, reason="群里 /exit") -> bool:
+        status = self.adapter.status(binding)
+        if status in ("working", "blocked"):
+            self.adapter.send_keys(binding, ["esc"], human=True)
+            self.sleep(1.5)
+        with self.lock:
+            g["exiting"] = int(self.clock())
+        try:
+            self.adapter.prompt(binding, "/exit")
+        except AdapterError as exc:
+            g.pop("exiting", None)
+            self._post(g, f"/exit 没发进去（{exc.code}），请看 /screen。")
+            return False
+        alive = (lambda: self.adapter.alive(binding)) if g.get("remote") else (lambda: pid_alive(binding.pid))
+        for _ in range(20):
+            self.sleep(1)
+            if not alive():
+                self.finalize(key, reason)
+                return True
+        g.pop("exiting", None)
+        self._post(g, "发了 /exit 但进程还在（有后台任务时它会问要不要停掉，选项会贴在这里），请看 /screen。")
+        return False
+
+    def finalize(self, key, reason: str):
+        g = self.groups.get(key)
+        if not g or g.get("status") == "closed":
+            return
+        doc = common.read_json(HERE / "workdocs" / (re.sub(r"[^\w.-]", "_", g["name"]) + ".json"), {})
+        lines = [f"【{g['name']}】已结束（{reason}）。"]
+        if g.get("last_reply"):
+            lines.append("最后的结论：\n" + g["last_reply"][:1500])
+        if doc.get("doc_url"):
+            lines.append(f"工作文档：{doc['doc_url']}")
+        test = bool(g.get("cwd")) and testdirs.is_test_path(g["cwd"], bool(g.get("remote")))
+        if test:
+            lines.append(f"这是测试会话，测试目录 {g['cwd']} 和它的会话记录会自动清理。")
+        elif g.get("session_id"):
+            lines.append(f"恢复：cd {g.get('cwd') or '~'} && "
+                         f"{remote_agent.kind_resume_command(g.get('kind') or 'claude', g['session_id'])}")
+        self.send("\n\n".join(lines), user_id=self.owner)
+        if self.style and g.get("chat_id"):
+            self.style.on_closing(key, g)  # out of its Lark tags before the group goes; never raises
+        ok, _, err = self.api("DELETE", f"/open-apis/im/v1/chats/{g['chat_id']}") if g.get("chat_id") else (True, 0, "")
+        g["status"] = "closed"
+        g["closed"] = int(self.clock())
+        if g.get("chat_id"):
+            levels.forget(g["chat_id"], root=self.poster.root)
+        g["dissolve"] = "ok" if ok else f"failed: {err}"
+        try:
+            registry.upsert(g["name"], doing="已退出，群已解散" if ok else "已退出（群未能解散）",
+                            path=self.registry_path)
+        except OSError:
+            pass
+        self.bindings.pop(key, None)
+        self.tails.pop(key, None)
+        self.save()
+        if test:
+            snapshot = dict(g)
+            self.background(lambda: self._cleanup_test(key, snapshot))
+
+    def _cleanup_test(self, key, g):
+        """A finished test session: its folder, transcripts, ~/.claude.json entry and (here) its herdr tab go away."""
+        self.sleep(5)  # let the process and its terminal settle
+        host = g.get("workspace_id") if g.get("remote") else None
+        try:
+            if not host and g.get("pane_id"):
+                self.close_tab(g["pane_id"])
+            res = self.cleanup_test(g["cwd"], host)
+        except Exception as exc:
+            res = {"ok": False, "reason": type(exc).__name__}
+        self.log(f"group {key}: test folder cleanup {g['cwd']}: {json.dumps(res, ensure_ascii=False)[:300]}")
+        if not res.get("ok"):
+            self.send(f"【{g.get('name') or key}】测试目录 {g['cwd']} 没能自动清理（{res.get('reason')}），"
+                      f"可以运行 router/testdirs.py cleanup {g['cwd']}" + (f" --host {host}" if host else "") + "。",
+                      user_id=self.owner)
+
+    # ------------------------------------------------------------ DM-side commands
+    def list_text(self) -> str:
+        rows = []
+        for key, g in sorted(self.groups.items()):
+            if g.get("status") not in ("active", "paused"):
+                continue
+            link = g.get("share_link") or self._share_link(g)
+            doc = common.read_json(HERE / "workdocs" / (re.sub(r"[^\w.-]", "_", g["name"]) + ".json"), {})
+            name = f"[{g.get('group_name') or g['name']}]({link})" if link else (g.get("group_name") or g["name"])
+            extra = f" · [工作文档]({doc['doc_url']})" if doc.get("doc_url") else ""
+            rows.append(f"· {name}{'（已停用）' if g['status'] == 'paused' else ''}{extra}")
+        return "会话群：\n" + "\n".join(rows) if rows else "现在没有会话群。"
+
+    def _share_link(self, g):
+        ok, data, _ = self.api("POST", f"/open-apis/im/v1/chats/{g['chat_id']}/link", data={"validity_period": "permanently"})
+        link = (data or {}).get("share_link") if ok else None
+        if link:
+            g["share_link"] = link
+        return link
+
+    def set_grouped(self, name: str, on: bool) -> str:
+        with self.lock:
+            key, g = self.by_name(name)
+            if on:
+                if g and g.get("status") == "paused":
+                    g["status"] = "active"
+                    self.save()
+                    return f"{name} 的群已恢复转发。"
+                if g and g.get("status") == "active":
+                    return f"{name} 已经有群了。"
+                if not registry.find(name, "", self.registry_path):
+                    registry.upsert(name, doing="由 /group 登记", path=self.registry_path)
+                self.sync(force=True)
+                key, g = self.by_name(name)
+                if g and g.get("status") == "active":
+                    return f"已给 {name} 建群。"
+                return f"没找到在线的会话 {name}（要在 herdr 白名单工作区里），或建群还在排队。"
+            if not g:
+                return f"没有叫 {name} 的会话群。"
+            g["status"] = "paused"
+            self.save()
+            return f"{name} 的群已停用，不再转发。/group {name} 可以恢复。"
+
+    def catch_up(self, since_ms: int, seen: Callable[[str], bool]) -> int:
+        """Pull recent history of every active group; feed unseen messages through handle(). Returns count."""
+        count = 0
+        now_ms = int(self.clock() * 1000)
+        for key, g in list(self.active().items()):
+            params = {"container_id_type": "chat", "container_id": g["chat_id"],
+                      "start_time": str(max(0, since_ms // 1000 - 30 * 60)), "sort_type": "ByCreateTimeAsc",
+                      "page_size": 50}
+            ok, data, err = self.api("GET", "/open-apis/im/v1/messages", params=params)
+            if not ok:
+                self.log(f"group catch-up {key} failed: {err}")
+                continue
+            for item in (data or {}).get("items") or []:
+                ev = history_to_event(dict(item, chat_id=g["chat_id"]))
+                if ev["deleted"] or ev["sender_id"] in (self.bot_open_id, common.setting("APP_ID")):
+                    continue  # history lists our own bot messages with the app id as sender
+                if not seen(ev["message_id"]):
+                    continue
+                created = int(ev.get("create_time") or now_ms)
+                if now_ms - created > 24 * 3600 * 1000:
+                    self.log(f"skip stale group message {ev['message_id']}")
+                    continue
+                stamp = time.strftime("%H:%M", time.localtime(created / 1000))
+                self.handle(ev, caught_up=f"补收：{stamp} 发的这条。")
+                count += 1
+        return count
+
+
+REMOTE_REASONS = {
+    "draft_in_input_box": "输入框里有一段没发出去的草稿，这条没有打进去（免得拼在一起发出去）。发 /screen 能看到它；"
+                          "确定不要了就发 /discard 清掉，再重发这条。",
+    "not_ready:blocked": "它停在选项上，这条没有打进去。先选选项。",
+    "not_ready:unknown": "看不清它现在的状态（可能是新界面或对话框），这条没有打进去。发 /screen 看一下。",
+    "not_ready:working": "它正在干活，没有填进去。",
+    "bare_ssh_session": "这个会话直接开在 ssh 窗口里（不在 herdr，也不在 tmux），桥没法往里打字。请按群里红色提示把它搬到 herdr。",
+    "not_ready:bare": "这个会话直接开在 ssh 窗口里，桥没法往里打字。请按群里红色提示把它搬到 herdr。",
+    "no_input_box": "屏幕上找不到输入框，这条没有打进去。发 /screen 看一下。",
+    "copy_mode": "那个 tmux 窗格在复制模式，按键不会进 Claude，这条没有打进去。请在终端里按 q 退出复制模式。",
+    "identity_changed": "会话变了（退出、换了窗格或进程不一样了），这条没有打进去。",
+    "control_characters": "内容里有控制字符，这条没有打进去。",
+    "key_not_allowed": "这个按键不允许。",
+    "file_too_large": "附件太大（图片最大 10MB，文件最大 100MB，这是飞书机器人能下载的上限），这条没有打进去。",
+    "too_many_files": "一次最多带 9 个附件，这条没有打进去。",
+    "bad_file_ref": "附件的消息编号不对，这条没有打进去。",
+    "not_in_inbox": "附件不是桥从飞书收到的，不往服务器发，这条没有打进去。",
+    "file_refused:video": "暂不支持视频，这条没有打进去。",
+    "file_refused:blocked": "附件是可执行程序或安装包，为了安全不收，这条没有打进去。",
+    "file_refused:executable": "附件内容是可执行程序（不管扩展名是什么），为了安全不收，这条没有打进去。",
+    "not_a_file": "那条消息里没有文件，这条没有打进去。",
+    "not_from_user": "附件不是你本人发的，不能转交，这条没有打进去。",
+    "no_lark_credentials": "服务器上还没配飞书机器人凭据，取不了附件，这条没有打进去。"
+                           "配好的办法：在电脑上运行 router/remote_lark_setup.py（只需一次）。",
+    "lark_credentials_unsafe": "服务器上的飞书凭据文件权限不对（应为本人 600），取不了附件，这条没有打进去。",
+    "lark_credentials_unreadable": "服务器上的飞书凭据文件读不出来，取不了附件，这条没有打进去。",
+}
+
+
+def input_open(g) -> bool:
+    """Does a remote group take input? Its own /input on|off, else REMOTE_INPUT_DEFAULT (unset = False: output only
+    until /input on, the default for remote groups; the server's config can flip it)."""
+    value = g.get("remote_input")
+    return bool(common.setting("REMOTE_INPUT_DEFAULT", False)) if value is None else bool(value)
+
+
+def remote_error_text(code: str) -> str:
+    """Group text for an AdapterError from a remote write."""
+    code = code or ""
+    if code == "remote_unavailable":
+        return "远端暂时连不上，这条没有打进终端，也不会排队。连上以后请再发。"
+    if code == "remote_read_only":
+        return "这个远端会话现在只出不进，群里的消息不会打进它的终端。"
+    if code in ("agent_identity_changed", "not_expected_claude_agent"):
+        return REMOTE_REASONS["identity_changed"]
+    if code.startswith("remote_not_sent:"):
+        reason = code.split(":", 1)[1]
+        if reason.startswith("gate:"):
+            import access_gate
+            return f"{access_gate.name()}拒绝了这次连接（{reason.split(':', 1)[1]}），这条没有打进去。"
+        if reason in REMOTE_REASONS:
+            return REMOTE_REASONS[reason]
+        if reason.startswith("file_write_failed"):
+            return f"服务器上存不下附件（{reason.split(':', 1)[-1]}），这条没有打进去。"
+        if reason.startswith(("lark_auth_failed", "lark_unreachable", "download_failed")):
+            return f"服务器从飞书取附件失败（{reason}），这条没有打进去。"
+        if any(r in reason for r in ("not_foreground", "process_gone", "pane_", "tty_mismatch", "not_in_pane",
+                                     "session_not_found")):
+            return REMOTE_REASONS["identity_changed"] + f"（{reason}）"
+        return f"没有打进去（{reason}）。"
+    if code.startswith("delivery_unknown:"):
+        return (f"⚠️ 不确定这条有没有进到终端（{code.split(':', 1)[1]}）。请先发 /screen 看一下，别急着重发，"
+                "免得执行两次。")
+    return f"没有打进去（{code}）。"
+
+
+def boot_time():
+    """Epoch seconds of this machine's last boot (macOS kern.boottime; Linux /proc/stat btime), or None."""
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"sec = (\d+)", out or "")
+        if m:
+            return int(m.group(1))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        with open("/proc/stat") as f:
+            return next(int(l.split()[1]) for l in f if l.startswith("btime "))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
+def session_running(sid, sessions_dir=None) -> bool:
+    """Some live process on this machine already holds this session: a session file names it, or a command line
+    carries its id (herdr, Claude Desktop, a terminal)."""
+    sessions_dir = Path(sessions_dir or Path.home() / ".claude" / "sessions")
+    try:
+        for f in sessions_dir.glob("*.json"):
+            if f.stem.isdigit() and (common.read_json(f, {}) or {}).get("sessionId") == sid and pid_alive(int(f.stem)):
+                return True
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-axww", "-o", "args="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True  # cannot tell: better not to start a second writer
+    return sid in (out or "")
+
+
+def fresh_offset(path, created):
+    """Where to start reading a codex / agy transcript the group has never read: from the start when the file is
+    no older than the group (the first turn may already be in it; older lines are dropped by the floor in tail()),
+    else at its end."""
+    try:
+        st = os.stat(path)
+    except (OSError, TypeError):
+        return 0  # it appears with the first prompt: all of it is new
+    born = getattr(st, "st_birthtime", None) or st.st_ctime
+    return 0 if created and born >= created - 60 else None
+
+
+def transcript_state(path, tail_bytes=512 * 1024, kind="claude"):
+    """(state, model, effort) from the end of a local transcript. state: "interrupted" (a turn started and never
+    finished), "idle", "exited" (an /exit recorded as a command; Claude Code 2.1.330 does not always record it), or
+    None (unreadable)."""
+    if not path or str(path).startswith("remote:"):
+        return None, None, None
+    if kind not in (None, "claude"):
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - tail_bytes))
+                raw = f.read().decode("utf-8", "replace").splitlines()[1 if size > tail_bytes else 0:]
+        except OSError:
+            return None, None, None
+        return remote_agent.kind_state(kind, raw)
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - tail_bytes))
+            raw = f.read().decode("utf-8", "replace").splitlines()[1 if size > tail_bytes else 0:]
+    except OSError:
+        return None, None, None
+    state, model, effort = "idle", None, None
+    for line in raw:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = e.get("message") if isinstance(e, dict) else None
+        if e.get("type") == "assistant" and isinstance(msg, dict) and isinstance(msg.get("model"), str) \
+                and not msg["model"].startswith("<"):
+            model, effort = msg["model"], e.get("effort") or effort
+        if e.get("type") == "assistant" and state != "exited":
+            state = "interrupted"  # working on a turn until its turn_duration (also when the window starts mid-turn)
+        elif e.get("type") == "system" and e.get("subtype") == "turn_duration":
+            state = "idle"
+        elif e.get("type") == "user" and isinstance(msg, dict) and not e.get("isMeta"):
+            content = msg.get("content")
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else \
+                [b for b in (content or []) if isinstance(b, dict)]
+            if any(b.get("type") == "tool_result" for b in blocks):
+                state = "interrupted"  # inside a turn
+                continue
+            text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text").strip()
+            if "<command-name>/exit</command-name>" in text:
+                state = "exited"
+            elif text.startswith("[Request interrupted"):
+                state = "idle"  # Esc: that turn is over
+            elif text and not text.startswith(("<local-command", "<command-name>", "<command-message>")):
+                state = "interrupted"  # a prompt: the turn is open until its turn_duration
+    return state, model, effort
+
+
+def restart_what(when, reason) -> str:
+    """「Mac 在 11-26 09:00 重启过」 or 「本机 herdr 服务在 09:00 重启过」 for the group and DM texts."""
+    if reason == "herdr":
+        return f"本机 herdr 服务在 {time.strftime('%H:%M', time.localtime(when))} 重启过"
+    return f"Mac 在 {time.strftime('%m-%d %H:%M', time.localtime(when))} 重启过"
+
+
+def resume_args(g, sid, model=None, effort=None):
+    """(args for `claude`, start flags that could not be carried over) to resume this group's session as it was
+    started: its recorded command line when there is one, else the bridge's permission flags plus the model and
+    effort its transcript last ran on."""
+    kind = g.get("kind") or "claude"
+    if kind != "claude":
+        argv = g.get("start_argv") or [kind] + remote_agent.KIND_BYPASS.get(kind, [])
+        try:
+            return remote_agent.kind_relaunch_args(kind, argv, sid, model or g.get("model_seen"),
+                                                   effort or g.get("effort_seen")), []
+        except ValueError as exc:
+            return remote_agent.kind_relaunch_args(kind, [kind] + remote_agent.KIND_BYPASS.get(kind, []), sid,
+                                                   model or g.get("model_seen"), effort or g.get("effort_seen")), \
+                [str(exc)]
+    argv = g.get("start_argv")
+    if argv:
+        try:
+            return remote_agent.relaunch_args(argv, sid), []
+        except ValueError as exc:
+            dropped = [str(exc)]
+    else:
+        dropped = []
+    name = str(g.get("name") or "")
+    perm = list(common.setting("CLAUDE_PERMISSION_ARGS", ["--dangerously-skip-permissions"]))
+    model = model or g.get("model_seen")
+    effort = effort or g.get("effort_seen")
+    args = (["-n", name] if name else []) + perm + ["--resume", sid]
+    return args + (["--model", model] if model else []) + (["--effort", effort] if effort else []), dropped
+
+
+def pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (PermissionError, ValueError, TypeError):
+        return True
+
+
+def common_net_ok() -> bool:
+    import netcheck
+    return netcheck.api_reachable()
