@@ -290,9 +290,8 @@ def collect(fns=None) -> dict:
 
 
 def card(body: str) -> dict:
-    return {"config": {"wide_screen_mode": True},
-            "header": {"template": "purple", "title": {"tag": "plain_text", "content": "每周剩余额度 · Claude / Codex / Gemini"}},
-            "elements": [{"tag": "markdown", "content": body}]}
+    return common.card_v2([{"tag": "markdown", "content": body}], title="每周剩余额度 · Claude / Codex / Gemini",
+                          template="purple")
 
 
 if __name__ == "__main__":

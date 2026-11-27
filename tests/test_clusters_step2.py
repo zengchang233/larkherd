@@ -287,6 +287,7 @@ class ApprovalFlowTests(Tmp):
         leader.root, leader.say, leader.gm = self.root, said.append, None
         leader.enqueue = lambda text, mid, prefix="": queued.append(text)
         leader.dm_files = type("D", (), {"with_pending": staticmethod(lambda raw: raw)})()
+        leader.dm_quotes = type("Q", (), {"context": staticmethod(lambda text, parent=None: text)})()
         leader.owner = "ou_x"
         with patch.object(sb, "gateway_nodes", return_value=["node7"]), \
                 patch.object(sb, "hosts_behind", return_value=["ext1"]):

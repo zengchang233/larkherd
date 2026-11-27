@@ -2,6 +2,7 @@
 merge; long forwarded text folds; a final reply that only repeats this turn's notify.py message is not posted."""
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -41,13 +42,9 @@ class FakeLark:
 
 
 def body_text(card):
-    out = []
-    for el in card["elements"]:
-        if el["tag"] == "markdown":
-            out.append(el["content"])
-        elif el["tag"] == "note":
-            out.extend(e["content"] for e in el["elements"])
-    return "\n".join(out)
+    """The card's own text (not the collapsed panel), grey font tags taken off."""
+    return "\n".join(re.sub(r"</?font[^>]*>", "", el["content"]) for el in card["body"]["elements"]
+                     if el["tag"] == "markdown")
 
 
 class PosterTests(unittest.TestCase):
@@ -92,7 +89,7 @@ class PosterTests(unittest.TestCase):
         full = "用户原话：「整理音效」\n\n前台补充：" + "细节" * 500
         self.p.post("oc_1", levels.RECORD, "", summary="前台派活：「整理音效」", full=full)
         card = self.lark.cards[0]
-        panel = [e for e in card["elements"] if e["tag"] == "collapsible_panel"][0]
+        panel = [e for e in card["body"]["elements"] if e["tag"] == "collapsible_panel"][0]
         self.assertFalse(panel["expanded"])
         self.assertEqual(panel["elements"][0]["content"], full)
         self.assertEqual(body_text(card), "⚪ 前台派活：「整理音效」")
@@ -240,7 +237,7 @@ class GroupLevelTests(unittest.TestCase):
         self.gm.handle(L2.gev("/status", at_bot=False))
         self.gm._post(g, "三", level=levels.RECORD)
         self.assertEqual(len(lark.cards), 2)
-        self.assertEqual(lark.cards[0]["elements"][0]["elements"][0]["content"], "⚪ 一")
+        self.assertEqual(body_text(lark.cards[0]), "⚪ 一")
 
 
 class NotifyTests(unittest.TestCase):

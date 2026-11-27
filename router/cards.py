@@ -2,7 +2,7 @@
 
 Interactive card: title "会话名 · 任务名", header color by status (进行中 blue, 等你拍板 orange, 暂停 grey, 完成 green);
 body: goal, summary, subtask progress and an "打开工作文档" button; footer: status, update time, maintainer.
-config.update_multi=true so PATCH /im/v1/messages/<id> updates it in place. Pin with POST
+JSON 2.0 (common.card_v2, update_multi true) so PATCH /im/v1/messages/<id> updates it in place. Pin with POST
 /im/v1/chats/<chat>/top_notice/put_top_notice (PUT returns 404). If PATCH fails, send a new card and pin it.
 """
 import time
@@ -23,18 +23,10 @@ def build(*, session: str, title: str, goal: str, summary: str, status: str, don
         {"tag": "markdown", "content": f"**子任务** {done}/{total} 已完成" if total else "**子任务** 暂无"},
     ]
     if doc_url:
-        elements.append({"tag": "action", "actions": [{
-            "tag": "button", "type": "primary", "text": {"tag": "plain_text", "content": "打开工作文档"},
-            "url": doc_url}]})
+        elements.append(common.card_button("打开工作文档", doc_url))
     elements.append({"tag": "hr"})
-    elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content":
-                     f"{status} · 更新于 {stamp} · 维护：{maintainer or session}"}]})
-    return {
-        "config": {"wide_screen_mode": True, "update_multi": True},
-        "header": {"template": COLORS[status],
-                   "title": {"tag": "plain_text", "content": f"{session} · {title}"[:100]}},
-        "elements": elements,
-    }
+    elements.append(common.card_note(f"{status} · 更新于 {stamp} · 维护：{maintainer or session}", markdown=False))
+    return common.card_v2(elements, title=f"{session} · {title}", template=COLORS[status])
 
 
 def pin(chat_id: str, message_id: str):

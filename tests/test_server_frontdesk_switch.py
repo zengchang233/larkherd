@@ -160,7 +160,7 @@ class LeaderMenuTests(base.LeaderDmTests):
         self.assertEqual(self.desk.switched, ["", "agy", "claude"])
         colors = [c["header"]["template"] for c in self.cards]
         self.assertEqual(colors, ["orange", "blue", "orange"])  # each reply in the engine it names
-        notes = [c["elements"][-1]["elements"][0]["content"] for c in self.cards]
+        notes = [c["body"]["elements"][-1]["text"]["content"] for c in self.cards]
         self.assertTrue(notes[0].startswith("当前前台") and notes[1].startswith("前台已切换"))
         self.assertEqual(self.desk.ran, [])  # none of them went to the front desk as a task
 
@@ -176,7 +176,7 @@ class LeaderMenuTests(base.LeaderDmTests):
                 time.sleep(0.05)
         quota_cards = [c for c in self.cards if c["header"]["template"] == "purple"]
         self.assertEqual(len(quota_cards), 3)
-        self.assertIn("本周（全部模型）：已用 19%", quota_cards[0]["elements"][0]["content"])
+        self.assertIn("本周（全部模型）：已用 19%", quota_cards[0]["body"]["elements"][0]["content"])
         self.assertEqual(self.desk.ran, [])
 
     def test_ack_and_reply_cards_and_text_fallback(self):

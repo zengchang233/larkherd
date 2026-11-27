@@ -38,6 +38,7 @@ import access_gate  # noqa: E402
 import common  # noqa: E402
 import config  # noqa: E402
 import frontdesk_engine as fde  # noqa: E402
+import quoted  # noqa: E402
 import remote  # noqa: E402
 import remote_agent  # noqa: E402
 import server_pairing  # noqa: E402
@@ -341,6 +342,7 @@ class Leader:
         self.turns: "queue.Queue[dict]" = queue.Queue()
         self.desk = None
         self.dm_files = None
+        self.dm_quotes = None
         self.frontdesk_factory = frontdesk
 
     # -------------------------------------------------- bookkeeping shared with the next leader
@@ -386,7 +388,7 @@ class Leader:
             self.save()
         if not self.accept(mid):
             return "seen"
-        self.handle_dm(mid, ev.get("message_type"), (ev.get("content") or "").strip())
+        self.handle_dm(mid, ev.get("message_type"), (ev.get("content") or "").strip(), parent=ev.get("reply_to"))
         return "dm"
 
     def try_pairing(self, sender, chat_id, text):
@@ -445,8 +447,9 @@ class Leader:
             self.log(f"server: quota card refused ({str(err)[:240]}); sent as text")
             self.say("【每周剩余额度】\n" + body)
 
-    def handle_dm(self, mid, mtype, text, prefix=""):
-        """One private message from the owner (live or caught up): bridge.py's commands, for the server."""
+    def handle_dm(self, mid, mtype, text, prefix="", parent=None):
+        """One private message from the owner (live or caught up): bridge.py's commands, for the server. `parent` is the
+        message it quotes (a reply): it goes to the front desk with the text (quoted.py)."""
         import attachments
         import rules
         raw = text.strip()
@@ -499,8 +502,10 @@ class Leader:
         elif cmd in ("/group", "/ungroup"):
             self.say(prefix + (self.gm.set_grouped(arg.strip(), cmd == "/group") if arg.strip() and self.gm
                                else f"用法：{cmd} 机器名/会话名"))
+        elif mtype in quoted.CARD_TYPES:  # a forwarded card or chat record: waits for the user's words
+            self.dm_quotes.on_card(mid, prefix)
         elif mtype not in (None, "text", "post"):
-            self.say(prefix + f"目前支持文字、图片和文件（收到的是 {mtype}），这条没有交给前台。")
+            self.say(prefix + f"目前支持文字、图片、文件和转发的卡片（收到的是 {mtype}），这条没有交给前台。")
         else:
             if mtype == "post":
                 raw = rules.strip_image_placeholders(raw)
@@ -508,7 +513,7 @@ class Leader:
                     self.dm_files.on_image(mid, prefix)
                     return
             body = self.dm_files.post(mid, raw, prefix) if mtype == "post" else self.dm_files.with_pending(raw)
-            self.enqueue(body, mid, prefix)
+            self.enqueue(self.dm_quotes.context(body, parent), mid, prefix)
 
     def refused_hosts(self) -> list:
         """Hosts whose link stopped on an access-gate refusal and waits for the person."""
@@ -595,6 +600,7 @@ class Leader:
             self.dm_files = attachments.DmImages(attachments.images_of,
                                                  lambda text, mid, prefix="": self.enqueue(text, mid, prefix),
                                                  self.say, log=self.log)
+            self.dm_quotes = quoted.DmQuotes(self.say, log=self.log)
             threading.Thread(target=self.turn_worker, daemon=True).start()
         cut = self.state.get("turn")
         if cut:  # started by the last leader: whatever it did may have gone out; never run it again by itself
@@ -628,7 +634,8 @@ class Leader:
             if now_ms - created > 24 * 3600 * 1000:
                 continue
             stamp = time.strftime("%H:%M", time.localtime(created / 1000))
-            self.handle_dm(mid, item.get("msg_type"), _render(item), prefix=f"补收：你 {stamp} 发的这条。")
+            self.handle_dm(mid, item.get("msg_type"), _render(item), prefix=f"补收：你 {stamp} 发的这条。",
+                           parent=item.get("parent_id"))
 
     def group_worker(self):
         while not self.stop.is_set():

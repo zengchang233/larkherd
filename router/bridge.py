@@ -40,6 +40,7 @@ import envpolicy  # noqa: E402
 import frontdesk_engine as fde  # noqa: E402  (claude / agy front desk turns)
 import inject  # noqa: E402
 import netcheck  # noqa: E402
+import quoted  # noqa: E402  (quoted and forwarded messages in the private chat)
 import rules  # noqa: E402
 import service  # noqa: E402  (process identity helpers only; service never imports bridge)
 import voice  # noqa: E402  (Lark voice message -> ASR transcript)
@@ -402,9 +403,11 @@ def main() -> None:
 
     dm_images = attachments.DmImages(attachments.images_of, lambda text, mid, prefix="": enqueue(text, mid, prefix),
                                      send, log=log)
+    dm_quotes = quoted.DmQuotes(send, log=log)
 
-    def handle(mid, mtype, text, prefix=""):
-        """One accepted private message from the user (live, or caught up). False after /stop."""
+    def handle(mid, mtype, text, prefix="", parent=None):
+        """One accepted private message from the user (live, or caught up). False after /stop. `parent` is the message
+        it quotes (a reply): it goes to the front desk with the text (quoted.py)."""
         log(f"message {mid} ({mtype}): {text[:60]!r}")
         raw = text.strip()
         cmd = raw.lower()
@@ -461,8 +464,10 @@ def main() -> None:
             send(prefix + "远程通道已关闭。回到电脑后可以重新启动。")
             shutdown()
             return False
+        elif mtype in quoted.CARD_TYPES:  # a forwarded card or chat record: waits for the user's words
+            dm_quotes.on_card(mid, prefix)
         elif mtype not in (None, "text", "post"):
-            send(prefix + f"目前支持文字、图片、文件和语音消息（收到的是 {mtype}），这条没有交给前台。")
+            send(prefix + f"目前支持文字、图片、文件、语音和转发的卡片（收到的是 {mtype}），这条没有交给前台。")
         else:
             if mtype == "post":
                 raw = rules.strip_image_placeholders(raw)
@@ -470,7 +475,7 @@ def main() -> None:
                     dm_images.on_image(mid, prefix)
                     return True
             body = dm_images.post(mid, raw, prefix) if mtype == "post" else dm_images.with_pending(raw)
-            enqueue(body, mid, prefix=prefix)
+            enqueue(dm_quotes.context(body, parent), mid, prefix=prefix)
         return True
 
     def render(item):
@@ -507,7 +512,8 @@ def main() -> None:
                 continue
             log(f"caught up {mid}")
             stamp = time.strftime("%H:%M", time.localtime(created / 1000))
-            if not handle(mid, item.get("msg_type"), render(item), prefix=f"补收：你 {stamp} 发的这条。"):
+            if not handle(mid, item.get("msg_type"), render(item), prefix=f"补收：你 {stamp} 发的这条。",
+                          parent=item.get("parent_id")):
                 return False
         return True
 
@@ -614,7 +620,7 @@ def main() -> None:
                 save_state(state)
             if not accept(mid):
                 continue
-            if not handle(mid, ev.get("message_type"), (ev.get("content") or "").strip()):
+            if not handle(mid, ev.get("message_type"), (ev.get("content") or "").strip(), parent=ev.get("reply_to")):
                 break
         if stop.is_set():
             break

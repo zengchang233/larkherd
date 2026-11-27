@@ -25,6 +25,8 @@ import json
 import re
 from pathlib import Path
 
+import common
+
 KINDS = ("claude", "agy")
 LABEL = {"claude": "Claude", "agy": "agy（Gemini）"}
 STATE_KEY = {"claude": "session_id", "agy": "agy_conversation_id"}
@@ -71,16 +73,15 @@ def title(kind: str, model) -> str:
 
 
 def reply_card(kind: str, model, effort, body: str, note: str = "") -> dict:
-    """A front desk message as a card (JSON 1.0, like the group cards): engine color, "Engine · Model" title, the
-    markdown body, and a small grey line with the exact model id and effort (plus an optional note)."""
+    """A front desk message as a card (JSON 2.0, like the group cards, see common.card_v2): engine color,
+    "Engine · Model" title, the markdown body, and a small grey line with the exact model id and effort (plus an
+    optional note)."""
     kind = kind if kind in STYLE else "claude"
     foot = " · ".join(str(x) for x in (note, model, effort) if x)
-    elements = [{"tag": "markdown", "content": (body or "").strip() or "（空回复）"}]
+    elements = common.card_markdown((body or "").strip() or "（空回复）")
     if foot:
-        elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": foot[:200]}]})
-    return {"config": {"wide_screen_mode": True},
-            "header": {"template": STYLE[kind][0], "title": {"tag": "plain_text", "content": title(kind, model)[:100]}},
-            "elements": elements}
+        elements.append(common.card_note(foot[:200], markdown=False))
+    return common.card_v2(elements, title=title(kind, model), template=STYLE[kind][0])
 
 
 CARD_TEXT_LIMIT = 8000  # one card stays well under Lark's 30 KB; the rest follows as plain text

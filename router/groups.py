@@ -172,6 +172,23 @@ def menu_from_screen(screen: str) -> str:
     return "\n".join(lines[start:])
 
 
+# Parts of a menu that change while it waits: Claude Code's countdown ("will automatically block this request in
+# 1:29"), clocks, elapsed seconds, token counters and spinner glyphs. They must not make the same menu look new.
+_MENU_TICKING = (
+    re.compile(r"\b\d{1,2}(?::\d{2}){1,2}\b"),
+    re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|m|h|secs?|mins?|seconds?|minutes?)\b", re.I),
+    re.compile(r"\b\d+(?:\.\d+)?k?\s?tokens?\b", re.I),
+    re.compile(r"[⠀-⣿✻✽✶✳✢◐◓◑◒]"),
+)
+
+
+def menu_digest(menu: str) -> str:
+    """The identity of a menu for de-duplication: its text with the ticking parts blanked out."""
+    for pattern in _MENU_TICKING:
+        menu = pattern.sub("#", menu)
+    return hashlib.sha256(menu.encode()).hexdigest()[:16]
+
+
 def menu_options(screen: str):
     """(numbered, cursor_index, option_count) of the menu at the bottom of the screen, or None.
 
@@ -744,6 +761,7 @@ class GroupManager:
                     self._choose(key, g, binding, d.keys[0], d, ev, prefix)
                     return True
                 self.adapter.send_keys(binding, d.keys, human=d.human)
+                self._menu_answered(g)
                 self._react(ev.get("message_id"))
                 return True
             if d.kind == "type":
@@ -844,6 +862,7 @@ class GroupManager:
             self.adapter.send_keys(binding, [m.group(1)], human=d.human)
             self.sleep(0.6)
         self.adapter.type_text(binding, d.text, human=d.human)
+        self._menu_answered(g)
         self._react(ev.get("message_id"))
 
     def _command(self, key, g, binding, d, ev, prefix):
@@ -1409,6 +1428,13 @@ class GroupManager:
         lines.append("重启前已经退出的会话、测试会话不接。被打断的那一轮不会自动续跑，要接着干在各自的群里 @机器人 continue。")
         self.send("\n".join(lines), user_id=self.owner)
 
+    @staticmethod
+    def _menu_answered(g):
+        """The group answered the menu: the next one is a new question and goes out without the repost gap (the
+        answered one, if still drawn for a moment, keeps its hash and is not posted again)."""
+        g.pop("menu_at", None)
+        g.pop("menu_reposts", None)
+
     def _choose(self, key, g, binding, digit, d, ev, prefix="", screen=None):
         screen = screen if screen is not None else self.adapter.read(binding, 45)
         keys = choice_keys(screen, digit)
@@ -1417,6 +1443,7 @@ class GroupManager:
             return
         labels = menu_labels(screen)
         self.adapter.send_keys(binding, keys, human=d.human)
+        self._menu_answered(g)
         self._react(ev.get("message_id"))
         label = labels[int(digit) - 1] if int(digit) <= len(labels) else ""
         self._post(g, f"{prefix}已选第 {digit} 项" + (f"「{label}」" if label else "") + "。")
@@ -1458,15 +1485,27 @@ class GroupManager:
         self._post(g, f"✅ 这是按你的指令新开的会话，已替你选了「信任这个文件夹」（{rec['cwd']}），不用再选。", level=levels.RECORD)
         return True
 
+    MENU_REPOST_GAP = 15  # seconds before a second, different menu while the session never left its menus
+    MENU_REPOST_MAX = 300  # the gap doubles with each further one, up to this
+
     def _post_menu(self, key, g, force=False):
+        """Each menu once while the session waits on it (menu_hash is cleared when it leaves "blocked"). A menu that
+        looks new without the session ever leaving its menus waits a growing gap, so text that keeps changing on a
+        menu cannot flood the group; it is held back, never dropped. After an answer from the group the next menu
+        goes out at once."""
         binding = self.bindings.get(key)
         if not binding:
             return
         menu = menu_from_screen(self.screen(key, 45))
-        digest = hashlib.sha256(menu.encode()).hexdigest()[:16]
+        digest = menu_digest(menu)
         if not force and g.get("menu_hash") == digest:
             return
-        g["menu_hash"] = digest
+        now, reposts = self.clock(), g.get("menu_reposts", 0)
+        if not force and g.get("menu_hash") and g.get("menu_at") is not None:
+            if now - g["menu_at"] < min(self.MENU_REPOST_GAP * 2 ** reposts, self.MENU_REPOST_MAX):
+                return
+            g["menu_reposts"] = reposts + 1
+        g["menu_hash"], g["menu_at"] = digest, now
         if g.get("remote") and not input_open(g):
             self._post(g, f"⏸ 它在等你选：\n```\n{menu[-3000:]}\n```\n这个远端会话现在只出不进，请在终端里选"
                           "（群主发 /input on 以后，可以在群里选）。", level=levels.ACTION)
@@ -1509,7 +1548,8 @@ class GroupManager:
                         if not self._auto_trust(key, g, binding):
                             self._post_menu(key, g)
                     elif status != "blocked":
-                        g.pop("menu_hash", None)
+                        for k in ("menu_hash", "menu_at", "menu_reposts"):
+                            g.pop(k, None)
                     if (g.get("switch_pending") and status in ("idle", "done") and not g.get("restarting")
                             and self.clock() >= g["switch_pending"].get("retry_at", 0)):
                         self._start_switch(key, g, binding)

@@ -60,27 +60,25 @@ def _save(path, data):
 
 # ------------------------------------------------------------------ cards
 def card(level, session, body, *, note="", mention_ids=(), full=None, full_title="展开全文"):
-    """Lark card (JSON 1.0, like the pinned status card: the message API still returns its text, which the front
-    desk and scripts read). body is markdown; note a small grey line above it; full goes in a collapsed panel."""
+    """Lark card (JSON 2.0, see common.card_v2: headings, tables and code blocks render). body is markdown; note a
+    small grey line above it; full goes in a collapsed panel."""
     elements = []
     ats = " ".join(f"<at id={m}></at>" for m in mention_ids if m)
     if note:
-        elements.append({"tag": "note", "elements": [{"tag": "lark_md", "content": note}]})
+        elements.append(common.card_note(note))
     if level == RECORD:
-        elements.append({"tag": "note", "elements": [{"tag": "lark_md", "content": body}]})
+        elements.append(common.card_note(body))
     else:
-        elements.append({"tag": "markdown", "content": (ats + " " if ats else "") + body})
+        elements.extend(common.card_markdown(body, prefix=ats + " " if ats else ""))
     if full:
         elements.append({"tag": "collapsible_panel", "expanded": False,
                          "header": {"title": {"tag": "plain_text", "content": full_title}},
                          "border": {"color": "grey", "corner_radius": "5px"},
-                         "elements": [{"tag": "markdown", "content": full}]})
-    c = {"config": {"wide_screen_mode": True, "update_multi": True}, "elements": elements}
+                         "elements": common.card_markdown(full)})
     if level in TITLES:
         title, color = TITLES[level]
-        c["header"] = {"title": {"tag": "plain_text", "content": f"{title} · {session}"[:100] if session else title},
-                       "template": color}
-    return c
+        return common.card_v2(elements, title=f"{title} · {session}" if session else title, template=color)
+    return common.card_v2(elements)
 
 
 class Poster:

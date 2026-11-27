@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROUTER))
 import common  # noqa: E402
 import config  # noqa: E402
 import groups  # noqa: E402
+import quoted  # noqa: E402
 import remote  # noqa: E402
 import remote_agent as ra  # noqa: E402
 import server_bridge as sb  # noqa: E402
@@ -276,7 +277,7 @@ class LeaderDmTests(Tmp):
 
         def card(c, **kw):  # a card's body counts as what was said; the card itself is kept for its color
             self.cards.append(c)
-            self.sent.append((c["elements"][0]["content"], kw.get("user_id")))
+            self.sent.append((c["body"]["elements"][0]["content"], kw.get("user_id")))
             return "om_card", ""
         p = patch.object(common, "send_card", side_effect=card)
         p.start()
@@ -288,9 +289,10 @@ class LeaderDmTests(Tmp):
                               log=lambda m: None, build=lambda t, s, l, o=None: self.gm,
                               pairing=sp.Desk(self.home), frontdesk=lambda: self.desk)
 
-    def dm(self, mid, text, sender="ou_me", mtype="text"):
-        return self.lead.route({"message_id": mid, "chat_type": "p2p", "sender_id": sender, "chat_id": "oc_dm",
-                                "message_type": mtype, "content": text})
+    def dm(self, mid, text, sender="ou_me", mtype="text", reply_to=None):
+        ev = {"message_id": mid, "chat_type": "p2p", "sender_id": sender, "chat_id": "oc_dm", "message_type": mtype,
+              "content": text}
+        return self.lead.route(dict(ev, reply_to=reply_to) if reply_to else ev)
 
     def test_pairing_then_owner_only_front_desk(self):
         code, rec = sp.issue()
@@ -317,6 +319,22 @@ class LeaderDmTests(Tmp):
         (self.home / ".config" / "lark-bridge").mkdir(parents=True)
         self.lead.owner = "ou_me"
         self.lead.start_owner_side()
+
+    def test_a_forwarded_card_and_the_text_quoting_it_reach_the_front_desk_together(self):
+        import test_quoted
+        self.paired()
+        api = test_quoted.FakeApi({"om_fw": test_quoted.card_item("om_fw")})
+        self.lead.dm_quotes = quoted.DmQuotes(self.lead.say, log=lambda m: None, api=api, timer=test_quoted.FakeTimer)
+        self.assertEqual(self.dm("om_fw", "", mtype="interactive"), "dm")
+        self.assertEqual(self.dm("om_q", "这个要选哪个？", reply_to="om_fw"), "dm")
+        deadline = time.time() + 5
+        while not self.desk.ran and time.time() < deadline:
+            time.sleep(0.05)
+        ran = self.desk.ran[0]
+        self.assertTrue(ran.startswith("这个要选哪个？\n\n【用户转发来的卡片，上面的话是引用它说的。"))
+        self.assertIn("🔴 要你处理 · node8/alpha", ran)
+        texts = [t for t, _ in self.sent]
+        self.assertFalse(any("收到的是 interactive" in t for t in texts))
 
     def test_commands_and_unsupported_messages(self):
         self.paired()

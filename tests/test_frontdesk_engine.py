@@ -312,10 +312,11 @@ class LookAndMenu(unittest.TestCase):
         c = fde.reply_card("claude", "claude-opus-5-5", "xhigh", "**结论**：好了", note="当前前台")
         self.assertEqual(c["header"]["template"], "orange")
         self.assertEqual(c["header"]["title"]["content"], "Claude · Opus 5.5")
-        self.assertEqual(c["elements"][0], {"tag": "markdown", "content": "**结论**：好了"})
-        self.assertEqual(c["elements"][1]["elements"][0]["content"], "当前前台 · claude-opus-5-5 · xhigh")
+        self.assertEqual(c["schema"], "2.0")
+        self.assertEqual(c["body"]["elements"][0], {"tag": "markdown", "content": "**结论**：好了"})
+        self.assertEqual(c["body"]["elements"][1]["text"]["content"], "当前前台 · claude-opus-5-5 · xhigh")
         g = fde.reply_card("agy", "gemini-4-neon", "xhigh", "")
-        self.assertEqual((g["header"]["template"], g["elements"][0]["content"]), ("blue", "（空回复）"))
+        self.assertEqual((g["header"]["template"], g["body"]["elements"][0]["content"]), ("blue", "（空回复）"))
 
     def test_menu_labels_map_to_commands_and_nothing_else_does(self):
         self.assertEqual(fde.menu_arg("当前模型"), ("/frontdesk", ""))
@@ -361,7 +362,7 @@ class SendFrontDesk(unittest.TestCase):
     def test_long_reply_card_first_then_the_rest_as_text(self):
         with patch.object(self.bridge.common, "send_card", self.card_ok):
             self.bridge.send_fd("a" * 8000 + "b" * 10, "claude")
-        self.assertTrue(self.cards[0][0]["elements"][0]["content"].endswith("……（续下条）"))
+        self.assertTrue(self.cards[0][0]["body"]["elements"][0]["content"].endswith("……（续下条）"))
         self.assertEqual(self.texts, [("b" * 10, False)])
 
     def test_refused_card_goes_out_as_text_with_the_title(self):
@@ -393,7 +394,7 @@ class ServerRulesTests(unittest.TestCase):
         card, rest, fallback = fde.card_parts("agy", "gemini-4-neon", "xhigh", "a" * 8005, note="n")
         self.assertEqual(rest, "a" * 5)
         self.assertEqual(card["header"]["template"], "blue")
-        self.assertIn("续下条", card["elements"][0]["content"])
+        self.assertIn("续下条", card["body"]["elements"][0]["content"])
         self.assertTrue(fallback.startswith("【Gemini · 4 Neon】\n"))
         card, rest, _ = fde.card_parts("claude", "claude-opus-5-5", "xhigh", "短")
         self.assertEqual((rest, card["header"]["template"]), ("", "orange"))

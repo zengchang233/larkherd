@@ -148,6 +148,86 @@ class GroupMenuTests(_Group):
         self.assertFalse(any("没有绑定" in t for t in self.texts()))
 
 
+RM_PROMPT = """\
+────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Archive STOPPED, clear PAUSE files
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ for RN in $FS $LA; do rm -f $R/$RN/control/lanes/gpu/PAUSE; done
+ │ Dangerous rm operation on possibly-empty variable path: $R/$RN/control/lanes/gpu/PAUSE
+ ⚠ Claude Code will automatically block this request in {t}, to avoid holding up an unattended session
+
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend
+────────────────────────────────────────────────────────────── alpha ─
+"""
+
+
+class MenuRepostTests(_Group):
+    """A Claude Code permission prompt counts down ("will automatically block this request in 1:29"): the same menu
+    with a new countdown every few seconds once posted a new 🔴 card each time."""
+
+    def menus(self):
+        return [t for t in self.texts() if "⏸ 它在等你选" in t]
+
+    def tick(self, seconds, screen=None):
+        if screen is not None:
+            self.adapter.screen_text = screen
+        self.now[0] += seconds
+        self.gm.tail()
+
+    def test_a_counting_down_menu_is_posted_once(self):
+        self.blocked(RM_PROMPT.format(t="1:29"))
+        self.gm.tail()
+        for left in range(84, 0, -5):
+            self.tick(5, RM_PROMPT.format(t=f"{left // 60}:{left % 60:02d}"))
+        self.assertEqual(len(self.menus()), 1)
+        self.assertIn("block this request in 1:29", self.menus()[0])
+
+    def test_ticking_parts_do_not_change_the_digest(self):
+        a = groups.menu_digest("✻ Waiting… (12s · ↓ 1.2k tokens) 0:41\n ❯ 1. Yes")
+        b = groups.menu_digest("✽ Waiting… (13s · ↓ 1.3k tokens) 0:36\n ❯ 1. Yes")
+        self.assertEqual(a, b)
+        self.assertNotEqual(groups.menu_digest(" rm -f a\n ❯ 1. Yes"), groups.menu_digest(" rm -f b\n ❯ 1. Yes"))
+
+    def test_a_new_menu_after_the_session_moved_on_goes_out_at_once(self):
+        self.blocked(RM_PROMPT.format(t="1:29"))
+        self.gm.tail()
+        self.adapter.status_value = "working"
+        self.tick(2)
+        self.adapter.status_value = "blocked"
+        self.tick(2, RM_PROMPT.replace("clear PAUSE files", "submit lanes").format(t="1:29"))
+        self.assertEqual(len(self.menus()), 2)
+        self.assertIn("submit lanes", self.menus()[-1])
+
+    def test_after_an_answer_from_the_group_the_next_menu_goes_out_at_once(self):
+        self.blocked(RM_PROMPT.format(t="1:29"))
+        self.gm.tail()
+        self.gm.handle(L2.gev("1"))
+        self.assertEqual(self.adapter.keys[-1], ["1"])
+        self.tick(1)  # the answered menu is still drawn for a moment: not posted again
+        self.tick(1, RM_PROMPT.replace("clear PAUSE files", "submit lanes").format(t="1:29"))
+        self.assertEqual(len(self.menus()), 2)
+
+    def test_text_that_keeps_changing_is_held_back_not_dropped(self):
+        self.blocked(RM_PROMPT.format(t="1:29").replace("Bash command", "Bash command v0"))
+        self.gm.tail()
+        for i in range(1, 25):  # 2 minutes of a different-looking menu every 5 seconds, never leaving "blocked"
+            self.tick(5, RM_PROMPT.format(t="1:29").replace("Bash command", f"Bash command v{i}"))
+        self.assertLessEqual(len(self.menus()), 4)
+        self.assertGreaterEqual(len(self.menus()), 2)
+        self.assertIn("Bash command v", self.menus()[-1])
+        self.adapter.status_value = "idle"
+        self.tick(5)
+        self.adapter.status_value = "blocked"
+        self.tick(1, RM_PROMPT.format(t="1:29").replace("Bash command", "Bash command again"))
+        self.assertIn("Bash command again", self.menus()[-1])
+
+
 class AutoTrustTests(_Group):
     def setUp(self):
         _Group.setUp(self)

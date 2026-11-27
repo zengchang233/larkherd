@@ -360,3 +360,102 @@ def send_card(card: dict, *, chat_id: str = None, user_id: str = None, seed: str
             break
         sleep(5 * (attempt + 1))
     return mid if ok else None, err
+
+
+# ---------------------------------------------------------------- cards (JSON 2.0)
+# Every card the bridge sends is JSON 2.0: its markdown renders headings (# to ######), tables, code blocks, inline
+# code, lists and quotes, which 1.0 showed as source. 2.0 has no note and no action container: a grey line is a
+# small markdown line in grey (card_note), a button stands on its own (card_button). PATCH works on 2.0 cards (also
+# over a card first sent as 1.0). The plain GET /im/v1/messages read of a 2.0 card returns only a placeholder image;
+# pass card_msg_content_type=user_card_content to get the card JSON back (card_text pulls out its text).
+def card_v2(elements, *, title: str = None, template: str = None) -> dict:
+    elements = list(elements)
+    _cap_tables(elements, [TABLES_PER_CARD])
+    c = {"schema": "2.0", "config": {"update_multi": True}, "body": {"elements": elements}}
+    if title:
+        c["header"] = {"title": {"tag": "plain_text", "content": title[:100]}, "template": template or "blue"}
+    return c
+
+
+TABLES_PER_MARKDOWN = 4  # the docs: at most four tables in one markdown element
+TABLES_PER_CARD = 5      # Lark refuses a card with more (seen: 230099 / 11310 "card table number over limit")
+_TABLE_RULE = re.compile(r"\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*")
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def md_tables(lines) -> list:
+    """(first, last) line index of each markdown table outside code fences: a row with |, then a |---| rule."""
+    out, fence, i = [], None, 0
+    while i < len(lines):
+        mark = _FENCE.match(lines[i])
+        if fence:
+            if mark and mark.group(1)[0] == fence[0] and len(mark.group(1)) >= len(fence):
+                fence = None
+        elif mark:
+            fence = mark.group(1)
+        elif ("|" in lines[i] and i + 1 < len(lines) and "|" in lines[i + 1]
+              and _TABLE_RULE.fullmatch(lines[i + 1])):
+            last = i + 1
+            while last + 1 < len(lines) and "|" in lines[last + 1] and lines[last + 1].strip():
+                last += 1
+            out.append((i, last))
+            i = last
+        i += 1
+    return out
+
+
+def card_markdown(text: str, prefix: str = "") -> list:
+    """Markdown elements for a card body: one, or a new one before every fifth table."""
+    lines = (text or "").split("\n")
+    cuts = [first for k, (first, _) in enumerate(md_tables(lines)) if k and k % TABLES_PER_MARKDOWN == 0]
+    parts = [lines[a:b] for a, b in zip([0] + cuts, cuts + [len(lines)])]
+    out = [{"tag": "markdown", "content": "\n".join(p).strip("\n")} for p in parts if "".join(p).strip()]
+    out = out or [{"tag": "markdown", "content": ""}]
+    out[0]["content"] = prefix + out[0]["content"]
+    return out
+
+
+def _cap_tables(elements, budget: list):
+    """Past the card's table limit, a table is shown as a code block (still readable, and the card is accepted)."""
+    for el in elements:
+        if not isinstance(el, dict):
+            continue
+        if el.get("tag") == "markdown" and isinstance(el.get("content"), str):
+            lines = el["content"].split("\n")
+            found = md_tables(lines)
+            for first, last in reversed(found[budget[0]:]):
+                lines[first:last + 1] = ["```"] + lines[first:last + 1] + ["```"]
+            budget[0] = max(0, budget[0] - len(found))
+            el["content"] = "\n".join(lines)
+        _cap_tables(el.get("elements") or [], budget)
+
+
+def card_note(text: str, markdown: bool = True) -> dict:
+    """The small grey line (1.0's note). markdown=False shows the text exactly as given."""
+    if not markdown:
+        return {"tag": "div", "text": {"tag": "plain_text", "content": text, "text_size": "notation",
+                                       "text_color": "grey"}}
+    lines = "\n".join(f"<font color='grey'>{line}</font>" if line.strip() else line for line in text.split("\n"))
+    return {"tag": "markdown", "content": lines, "text_size": "notation"}
+
+
+def card_button(text: str, url: str, kind: str = "primary") -> dict:
+    return {"tag": "button", "type": kind, "text": {"tag": "plain_text", "content": text},
+            "behaviors": [{"type": "open_url", "default_url": url}]}
+
+
+def card_text(card: dict) -> str:
+    """The text of a card (1.0 or 2.0), in reading order: markdown, plain text, notes, panel contents."""
+    out = []
+
+    def walk(elements):
+        for el in elements or []:
+            if not isinstance(el, dict):
+                continue
+            if el.get("tag") in ("markdown", "lark_md", "plain_text") and isinstance(el.get("content"), str):
+                out.append(el["content"])
+            if isinstance(el.get("text"), dict) and isinstance(el["text"].get("content"), str):
+                out.append(el["text"]["content"])
+            walk(el.get("elements"))
+    walk((card.get("body") or {}).get("elements") if card.get("schema") == "2.0" else card.get("elements"))
+    return "\n".join(out)
