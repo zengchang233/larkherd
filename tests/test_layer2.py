@@ -207,8 +207,7 @@ class AutostartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             here = Path(d)
             (here / "bridge.py").write_text("ran = []\ndef main():\n    ran.append(1)\n")
-            with patch.object(service.shutil, "which", return_value=None), \
-                    patch.object(service.os.path, "exists", return_value=False), \
+            with patch.object(service.platforms, "keep_awake_command", return_value=None), \
                     patch.dict(os.environ, {"CLAUDECODE": "1", "PATH": "/bin"}), \
                     patch.dict(sys.modules, {}):
                 sys.modules.pop("bridge", None)

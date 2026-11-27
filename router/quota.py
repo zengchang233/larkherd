@@ -229,18 +229,24 @@ def agy(run=subprocess.run, binary=None) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------------- text
-def text(results: dict, now=None) -> str:
-    lines = []
+FOOT = "查询时间 "
+
+
+def text(results: dict, now=None, prefix: str = "") -> str:
+    """Claude, Codex and Gemini as three blocks with a blank line between them: in Markdown (card JSON 2.0) a line
+    right after a "- " item would be read as more of that item, which once ran the three blocks together."""
+    blocks = [prefix.strip()] if (prefix or "").strip() else []
     c = results.get("claude") or {}
-    lines.append("**Claude**")
+    lines = ["**Claude**"]
     if c.get("ok"):
         for r in c["rows"]:
             lines.append(f"- {r['label']}：已用 {r['used']:.0f}%，剩 {max(0, 100 - r['used']):.0f}%"
                          + (f" · 重置 {r['reset']}" if r["reset"] else ""))
     else:
         lines.append(f"- 查不到：{c.get('why') or '出错'}")
+    blocks.append("\n".join(lines))
     x = results.get("codex") or {}
-    lines.append("**Codex**" + (f"（{x['plan']}）" if x.get("plan") else ""))
+    lines = ["**Codex**" + (f"（{x['plan']}）" if x.get("plan") else "")]
     if x.get("ok"):
         for r in x["rows"]:
             lines.append(f"- {r['label']}：已用 {r['used']:.0f}%，剩 {max(0, 100 - r['used']):.0f}% · 重置 {r['reset']}")
@@ -257,16 +263,18 @@ def text(results: dict, now=None) -> str:
             lines.append(f"- （Codex 没回应，这是它 {x['stale']} 最后一次记下的数）")
     else:
         lines.append(f"- 查不到：{x.get('why') or '出错'}")
+    blocks.append("\n".join(lines))
     g = results.get("agy") or {}
-    lines.append("**Gemini（agy）**")
+    lines = ["**Gemini（agy）**"]
     if g.get("ok"):
         for r in g["rows"]:
             tail = f" · 重置 {r['reset']}" if r["started"] else "（还没开始计时）"
             lines.append(f"- {r['group']} {r['label']}：剩 {r['left']:.0f}%{tail}")
     else:
         lines.append(f"- 查不到：{g.get('why') or '出错'}")
-    lines.append(f"\n查询时间 {_when(now if now is not None else time.time())}，各工具自己报的数，查询不消耗模型额度。")
-    return "\n".join(lines)
+    blocks.append("\n".join(lines))
+    blocks.append(f"{FOOT}{_when(now if now is not None else time.time())}，各工具自己报的数，查询不消耗模型额度。")
+    return "\n\n".join(blocks)
 
 
 def collect(fns=None) -> dict:
@@ -290,8 +298,12 @@ def collect(fns=None) -> dict:
 
 
 def card(body: str) -> dict:
-    return common.card_v2([{"tag": "markdown", "content": body}], title="每周剩余额度 · Claude / Codex / Gemini",
-                          template="purple")
+    """text()'s blocks as Markdown; its last line (when and how it was read) as the grey small print."""
+    main, sep, foot = body.rpartition("\n\n" + FOOT)
+    elements = common.card_markdown(main if sep else body)
+    if sep:
+        elements.append(common.card_note(FOOT + foot, markdown=False))
+    return common.card_v2(elements, title="每周剩余额度 · Claude / Codex / Gemini", template="purple")
 
 
 if __name__ == "__main__":

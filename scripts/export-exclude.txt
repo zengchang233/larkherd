@@ -72,6 +72,7 @@ tests/__pycache__/
 
 # 仓库自己维护的文件（源码目录里没有或不用源码的版本）：排除后 rsync --delete 不会删掉它们
 /scripts/
+/README.en.md
 /.gitignore
 /LICENSE
 /*.example.json

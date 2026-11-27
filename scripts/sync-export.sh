@@ -54,7 +54,7 @@ fi
 
 echo "== 2/6 allowlist"
 bad=$(cd "$REPO" && find . -mindepth 1 -maxdepth 1 ! -name .git | sed 's#^\./##' | grep -vxE \
-  'router|tools|tests|assets|scripts|docs|frontdesk|README\.md|\.gitignore|LICENSE|check\.sh|test\.sh|check-bot\.sh|herdr\.example\.json|[a-z_-]+\.example\.json' || true)
+  'router|tools|tests|assets|scripts|docs|frontdesk|README\.md|README\.en\.md|install\.py|\.gitignore|LICENSE|check\.sh|test\.sh|check-bot\.sh|herdr\.example\.json|[a-z_-]+\.example\.json' || true)
 if [ -n "$bad" ]; then echo "unexpected top-level paths (add them to scripts/export-exclude.txt or the allowlist):"; echo "$bad"; exit 1; fi
 leftover=$(cd "$REPO" && git ls-files --others --exclude-standard 2>/dev/null | grep -E '(^|/)(state|groups|outbox|spawned|remote_state|server_state)\.json$|\.log$|(^|/)config\.py$|herdr\.local\.json$|clusters\.json$' || true)
 if [ -n "$leftover" ]; then echo "local state or config would be committed:"; echo "$leftover"; exit 1; fi

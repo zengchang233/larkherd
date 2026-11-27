@@ -83,7 +83,11 @@ def command_check(argv):
         return {"ok": False, "exit_code": None}
 
 
-def check(root=ROOT):
+def check(root=ROOT, platform=None):
+    """platform "linux": a Linux-only machine runs the server bridge, so the Mac's router/config.py is not asked for
+    (install.py --platform linux --check reports that install); default: this machine's."""
+    platform = platform or ("mac" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux")
+                            else "other")
     checks = []
     paths = {name: shutil.which(name) for name in ["herdr", "lark-cli", "python3", "ffmpeg"]}
     checks.append({"check": "python_3_9_or_newer", "ok": sys.version_info >= (3, 9)})
@@ -102,8 +106,9 @@ def check(root=ROOT):
         checks.append({"check": "upstream_files_unchanged", "ok": intact})
     else:
         checks.append({"check": "upstream_files_unchanged", "ok": True, "skipped": "no vendor/ or upstream/ here"})
-    gaps = configuration_gaps(root / "router/config.py")
+    gaps = configuration_gaps(root / "router/config.py") if platform != "linux" else []
     return {
+        "platform": platform,
         "local_prerequisites_ok": all(c["ok"] for c in checks),
         "checks": checks,
         "paths": paths,
@@ -122,14 +127,17 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--require-config", action="store_true",
                         help="also fail when the bridge still has placeholders")
+    parser.add_argument("--platform", choices=("mac", "linux"), default=None,
+                        help="default: this machine's; linux skips the Mac's router/config.py")
     args = parser.parse_args()
-    report = check()
+    report = check(platform=args.platform)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         for item in report["checks"]:
             print(("OK  " if item["ok"] else "FAIL") + " " + item["check"])
-        print("Pending bridge fields: " + (", ".join(report["missing_bridge_fields"]) or "none"))
+        print("Pending bridge fields: " + (", ".join(report["missing_bridge_fields"]) or "none")
+              + ("" if report["platform"] != "linux" else " (Linux: see python3 install.py --platform linux --check)"))
         print("Claude setup: not checked here (this check runs no Claude command); sign in to Claude Code once yourself.")
         print("Use check-bot.sh for live bot metadata; group integration and end-to-end delivery are not checked here.")
     sys.exit(0 if report["local_prerequisites_ok"] and

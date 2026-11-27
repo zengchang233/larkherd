@@ -437,7 +437,7 @@ class Leader:
         """/quota, /usage and the menu's 额度: weekly quota left on the CLIs as logged in here (quota.py; no model turn)."""
         import quota
         try:
-            body = prefix + quota.text(quota.collect())
+            body = quota.text(quota.collect(), prefix=prefix)
         except Exception as exc:  # report and keep serving
             self.log(f"server: quota failed: {exc!r}")
             self.say(prefix + f"额度没查到（{type(exc).__name__}）。")
@@ -927,7 +927,7 @@ def sessions_text(path=None) -> str:
     if not rows:
         lines.append("（没有）")
     if age > 120:
-        lines.append("⚠️ 列表已经超过 2 分钟没更新，主节点可能在换班。")
+        lines.append("\n⚠️ 列表已经超过 2 分钟没更新，主节点可能在换班。")  # a paragraph, not part of the last item
     return "\n".join(lines)
 
 
@@ -944,6 +944,22 @@ def status_text(root=ROOT) -> str:
 
 
 # ------------------------------------------------------------------ the server's config.py
+_TOOL_DEFAULTS = {"LARK_CLI": "lark-cli", "CLAUDE": "claude", "AGY": "agy"}
+
+
+def _tool_paths(tools: dict = None) -> dict:
+    """The config lines for lark-cli, claude and agy: ~/.local/bin/<name> unless an absolute path was found for it
+    (install_linux.py looks them up on PATH)."""
+    out = {}
+    for key, name in _TOOL_DEFAULTS.items():
+        value = (tools or {}).get(key)
+        if value is not None and (not isinstance(value, str) or not value.startswith("/") or "\n" in value
+                                  or "'" in value or '"' in value or "\\" in value):
+            raise ValueError("tools")
+        out[key] = repr(value) if value else f'str(_HOME / ".local/bin/{name}")'
+    return out
+
+
 def default_frontdesk_node(nodes: dict) -> str:
     """The gateway node when there is one (the front desk's turns, spawns and access-gate calls stay there), else the
     first node."""
@@ -961,7 +977,7 @@ def local_tz_name(localtime: str = "/etc/localtime") -> str:
 
 
 def render_config(app_id: str, nodes: dict, bot_name: str = "", mac=None, input_default: bool = False,
-                  frontdesk_node: str = "") -> str:
+                  frontdesk_node: str = "", tools: dict = None) -> str:
     """config.py of the deployed copy on the server. Nothing secret: the App Secret stays in server-app.json and
     lark-cli's own store; the owner's open_id under the new app comes from pairing (server-owner.json). Site values
     the Mac's local config holds (the Mac bot's app id, the optional ACCESS_GATE) are copied in, so the repository
@@ -986,6 +1002,7 @@ def render_config(app_id: str, nodes: dict, bot_name: str = "", mac=None, input_
     tz = str(getattr(mac, "DISPLAY_TZ", "") or "") or local_tz_name()
     gate = getattr(mac, "ACCESS_GATE", None)
     gate = gate if isinstance(gate, dict) else {}
+    paths = _tool_paths(tools)
     return f'''"""Settings of the server bridge, written by server_bridge.py render-config. Nothing secret here:
 the App Secret is in ~/.config/lark-bridge/server-app.json (server_bot_setup.py) and lark-cli's own store."""
 import json as _json
@@ -999,7 +1016,7 @@ SERVER_NODES = _clusters.safe_server_nodes()  # node label -> hostname (the clus
 NODE = _clusters.node_for_host(SERVER_NODES, _socket.gethostname())
 
 # Lark: the server's own bot, never the Mac's (MAC_APP_ID is refused)
-LARK_CLI = str(_HOME / ".local/bin/lark-cli")
+LARK_CLI = {paths["LARK_CLI"]}
 LARK_PROFILE = "lark-bridge-server"
 LARK_CONFIG_DIR = str(_HOME / ".config/lark-bridge/lark-cli" / (NODE or "unknown"))  # one per node: bus.sock
 APP_ID = {app_id!r}
@@ -1012,8 +1029,8 @@ except (OSError, ValueError, AttributeError):
 BOT_NAME = {bot_name!r}
 
 # Claude Code and the other agents on the nodes
-CLAUDE = str(_HOME / ".local/bin/claude")
-AGY = str(_HOME / ".local/bin/agy")  # the agy front desk (/frontdesk agy) and /quota
+CLAUDE = {paths["CLAUDE"]}
+AGY = {paths["AGY"]}  # the agy front desk (/frontdesk agy) and /quota
 WORKDIR = _HOME / "lark-bridge-frontdesk"
 DISPLAY_TZ = {tz!r}  # times shown to the user (/quota) in the user's own time zone, not the server's
 PARENT_SESSION = ""

@@ -61,6 +61,12 @@ class PreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(configuration_gaps(Path(tmp) / "router" / "config.py"), [preflight.MISSING_CONFIG])
 
+    def test_a_linux_only_machine_is_not_asked_for_the_macs_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(preflight.check(Path(tmp), platform="linux")["missing_bridge_fields"], [])
+            self.assertEqual(preflight.check(Path(tmp), platform="mac")["missing_bridge_fields"],
+                             [preflight.MISSING_CONFIG])
+
 
 if __name__ == "__main__":
     unittest.main()

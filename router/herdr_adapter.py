@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+import platforms  # noqa: E402
 import remote_agent
 
 
@@ -38,27 +39,7 @@ class Binding:
     kind: str = "claude"   # claude / codex / agy (herdr's agent kind; also the foreground process name)
 
 
-def process_argv(pid: int) -> List[str]:
-    """Exact command line of a local process (macOS: sysctl KERN_PROCARGS2; elsewhere /proc), [] if unreadable."""
-    if sys.platform != "darwin":
-        return remote_agent._cmdline(pid)
-    try:
-        import ctypes
-        import ctypes.util
-        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-        argmax, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
-        if libc.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(argmax), ctypes.byref(size), None, 0):  # KERN_ARGMAX
-            return []
-        buf, size = ctypes.create_string_buffer(argmax.value), ctypes.c_size_t(argmax.value)
-        if libc.sysctl((ctypes.c_int * 3)(1, 49, int(pid)), 3, buf, ctypes.byref(size), None, 0):  # KERN_PROCARGS2
-            return []
-        raw = buf.raw[:size.value]
-        argc = int.from_bytes(raw[:4], sys.byteorder)
-        rest = raw[4:]
-        rest = rest[rest.find(b"\0"):].lstrip(b"\0")  # skip the executable path and its padding
-        return [x.decode("utf-8", "replace") for x in rest.split(b"\0")[:argc]]
-    except (OSError, ValueError, AttributeError):
-        return []
+process_argv = platforms.process_argv  # exact command line of a local process (platforms.py)
 
 
 def parent_shell(pid: int) -> bool:

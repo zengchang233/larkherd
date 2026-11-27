@@ -113,7 +113,7 @@ def send_quota(prefix: str = "") -> None:
     """/quota, /usage and the menu's 额度: weekly quota left on claude, codex and agy (quota.py; no model turn)."""
     import quota
     try:
-        body = prefix + quota.text(quota.collect())
+        body = quota.text(quota.collect(), prefix=prefix)
     except Exception as exc:  # report and keep serving
         log(f"quota failed: {exc!r}")
         send(prefix + f"额度没查到（{type(exc).__name__}）。")

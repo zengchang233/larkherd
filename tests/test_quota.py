@@ -1,5 +1,6 @@
 """quota.py: weekly quota of claude / codex / agy from their own non-model commands (shapes recorded from real output)."""
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,49 @@ class Text(unittest.TestCase):
         self.assertIn("不消耗模型额度", t)
         self.assertEqual(quota.card(t)["header"]["template"], "purple")
 
+
+def lazy_lines(md: str) -> list:
+    """Lines Markdown would fold into the list item above them (a non-blank, non-list line right after a "- " item,
+    outside code fences): what ran the three quota blocks together on card JSON 2.0."""
+    out, fence, prev_item = [], False, False
+    for line in md.split("\n"):
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+            prev_item = False
+            continue
+        if fence:
+            continue
+        item = bool(re.match(r"^\s*(?:[-*+]|\d+[.)])\s", line))
+        if prev_item and line.strip() and not item and not line.startswith((" ", "\t")):
+            out.append(line)
+        prev_item = item
+    return out
+
+
+class Layout(unittest.TestCase):
+    def res(self):
+        return {"claude": {"ok": True, "rows": quota.parse_claude(CLAUDE_OUT["result"])},
+                "codex": {"ok": True, "plan": "Pro", "rows": [{"label": "5 小时", "used": 42.0, "reset": "14:00"}],
+                          "credits": 3, "resets": 1},
+                "agy": {"ok": True, "rows": quota.parse_agy(AGY_OUT)}}
+
+    def test_three_blocks_no_line_folded_into_a_list_item(self):
+        t = quota.text(self.res(), now=0)
+        self.assertEqual(lazy_lines(t), [])
+        self.assertIn("\n\n**Codex**（Pro）\n- 5 小时", t)
+        self.assertIn("\n\n**Gemini（agy）**\n- ", t)
+        self.assertEqual(lazy_lines("- a\n**B**\n- c"), ["**B**"])  # the old layout, caught
+
+    def test_the_small_print_goes_grey_and_the_prefix_stands_alone(self):
+        t = quota.text(self.res(), now=0, prefix="补收：你 10:23 发的这条。")
+        self.assertTrue(t.startswith("补收：你 10:23 发的这条。\n\n**Claude**\n- "))
+        c = quota.card(t)
+        els = c["body"]["elements"]
+        self.assertEqual([e["tag"] for e in els], ["markdown", "div"])
+        self.assertTrue(els[-1]["text"]["content"].startswith("查询时间 "))
+        self.assertEqual(els[-1]["text"]["text_color"], "grey")
+        self.assertNotIn("查询时间", els[0]["content"])
+        self.assertEqual(quota.card("别的内容")["body"]["elements"], [{"tag": "markdown", "content": "别的内容"}])
 
 if __name__ == "__main__":
     unittest.main()

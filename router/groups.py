@@ -24,6 +24,7 @@ from typing import Callable, Dict, Optional
 
 import attachments
 import levels
+import platforms
 import quoted
 import remote_agent
 import testdirs
@@ -1266,8 +1267,7 @@ class GroupManager:
         at = time.strftime("%H:%M", time.localtime(self.down_since))
         self.log(f"herdr unreachable since {at} ({code}): owner told")
         self.send(f"⚠️ 本机 herdr 服务从 {at} 起没在运行（{code}），本机会话的群都发不进去。"
-                  f"在 Mac 终端运行 launchctl kickstart gui/$(id -u)/{HERDR_JOB} 拉起它"
-                  f"（说找不到这个服务，就运行 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{HERDR_JOB}.plist）。"
+                  + platforms.herdr_down_hint(HERDR_JOB) +
                   "它回来后桥会自动接回会话，结果私信你。如果是你主动停的，忽略这条。", user_id=self.owner)
 
     def _herdr_back(self, now):

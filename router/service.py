@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import sys
@@ -21,6 +20,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from envpolicy import clean_env  # noqa: E402  (pure module: imports nothing from bridge/config)
+import platforms  # noqa: E402  (pure module too: keep-awake differs by platform)
 
 
 class ServiceError(RuntimeError):
@@ -255,11 +255,10 @@ def start(here=HERE, python=None, use_launchd=None):
             atomic_write(here / "bridge.process.json", json.dumps(
                 {"pid": child.pid, "fingerprint": fingerprint}) + "\n")
             # Keep-awake watches the bridge; it is not the bridge's parent/PID.
-            awake = shutil.which("caffeinate")
+            awake = platforms.keep_awake_command(child.pid)
             if awake:
                 try:
-                    subprocess.Popen([awake, "-is", "-w", str(child.pid)],
-                                     stdin=subprocess.DEVNULL, stdout=output,
+                    subprocess.Popen(awake, stdin=subprocess.DEVNULL, stdout=output,
                                      stderr=subprocess.STDOUT, start_new_session=True)
                 except OSError:
                     return {"status": "started", "pid": child.pid, "keep_awake": False,
@@ -279,9 +278,9 @@ def run(here=HERE):
         fingerprint = process_signature(pid)
         atomic_write(here / "bridge.pid", str(pid) + "\n")
         atomic_write(here / "bridge.process.json", json.dumps({"pid": pid, "fingerprint": fingerprint}) + "\n")
-        awake = shutil.which("caffeinate") or "/usr/bin/caffeinate"
-        if os.path.exists(awake):
-            subprocess.Popen([awake, "-is", "-w", str(pid)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        awake = platforms.keep_awake_command(pid)
+        if awake:
+            subprocess.Popen(awake, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
     env = clean_env()  # launchd's environment is already plain; this also covers a manual `service.py run`
     os.environ.clear()

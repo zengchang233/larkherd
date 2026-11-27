@@ -185,7 +185,7 @@ class ServiceTests(unittest.TestCase):
                 children.append(child)
             return child
         try:
-            with patch.object(service.shutil, "which", return_value=None), \
+            with patch.object(service.platforms, "keep_awake_command", return_value=None), \
                     patch.object(service.subprocess, "Popen", side_effect=spawn):
                 first = service.start(self.here, python=sys.executable)
                 second = service.start(self.here, python=sys.executable)
@@ -205,7 +205,8 @@ class ServiceTests(unittest.TestCase):
     def test_caffeinate_watches_bridge_pid_instead_of_wrapping_it(self):
         with patch.object(service.subprocess, "Popen") as popen, \
                 patch.object(service, "process_signature", return_value="a" * 64), \
-                patch.object(service.shutil, "which", return_value="/usr/bin/caffeinate"), \
+                patch.object(service.platforms, "keep_awake_command",
+                             side_effect=lambda pid: ["/usr/bin/caffeinate", "-is", "-w", str(pid)]), \
                 patch.object(service.time, "sleep"):
             popen.return_value.pid = 12345
             popen.return_value.poll.return_value = None
