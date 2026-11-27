@@ -1,4 +1,4 @@
-# 飞书（Lark）远程指挥 AI 编程会话桥
+# larkherd：飞书（Lark）远程指挥 AI 编程会话桥
 
 在手机飞书（Lark）上指挥 Mac 和 Linux 服务器上的 Claude Code、Codex、agy 会话。每个任务会话对应一个飞书私有群，私信机器人则由前台路由把任务派给已有会话或新开会话。
 
