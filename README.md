@@ -1,11 +1,159 @@
-# larkherd：飞书（Lark）远程指挥 AI 编程会话桥
+<div align="center">
 
-在手机飞书（Lark）上指挥 Mac 和 Linux 服务器上的 Claude Code、Codex、agy 会话。每个任务会话对应一个飞书私有群，私信机器人则由前台路由把任务派给已有会话或新开会话。
+# larkherd
+
+用手机飞书指挥 Mac 和 Linux 上的一群 AI 编程会话（Claude Code、Codex、agy），每个会话一个群。
+
+[![Visitors](https://visitor-badge.laobi.icu/badge?page_id=zengchang233.larkherd)](https://github.com/zengchang233/larkherd)
+[![Stars](https://img.shields.io/github/stars/zengchang233/larkherd?style=flat&logo=github)](https://github.com/zengchang233/larkherd/stargazers)
+[![Last commit](https://img.shields.io/github/last-commit/zengchang233/larkherd)](https://github.com/zengchang233/larkherd/commits/main)
+![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
+![Agents](https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20agy-8A2BE2)
+![herdr](https://img.shields.io/badge/herdr-0.9.x-orange)
+
+**简体中文** · [English](README.en.md)
+
+</div>
+
+## 能做什么
+
+- 私信机器人派活，由前台按路由规则自动派给已有会话或新开会话，简单问题直接回答。
+- 每个任务会话对应一个飞书私有群，会话每完成一轮，桥自动把结果卡片贴回群里。
+- 在会话群里 `@机器人` 发送任务直接打进终端；群主发 `/` 开头的命令不用 `@`。
+- 支持 Claude Code、Codex、agy 三种 AI 编程会话，Mac 和 Linux 都能装。
+- 私信 `/quota` 查三家模型每周剩余额度，`/frontdesk` 切换前台引擎（Claude / agy）。
+- 群里用 `/model`、`/effort` 安全切换模型与推理强度，不改写全局默认配置。
 
 本文面向两类读者：
 
 - 自己动手搭建的同事：先看本文要点，再按需要进入 `docs/` 各篇操作。
 - 负责照文档搭建的 coding agent（如 Claude Code）：直接按 [给 agent 的复现清单](docs/agent-checklist.md) 逐项执行，遇到标注「需要人操作」的步骤停下来请人完成。
+
+## 快速上手
+
+先确定装法：
+
+| 装法 | 机器人 | 需要的机器 | 说明 |
+|---|---|---|---|
+| 只装 Mac | 1 个（Mac 机器人） | 仅 Mac | 不需要服务器，不需要 `router/clusters.json` |
+| 只装 Linux | 1 个（这台 Linux 自己的机器人） | 仅一台 Linux | 不需要 Mac |
+| 两边都装 | 2 个（Mac 机器人 + 服务器机器人） | Mac + Linux 服务器 | 完整用法；两个机器人必须是两个不同的飞书应用 |
+
+两边都装必须用两个独立应用：飞书长连接采用集群模式，同一个应用起两个接收端时，每条事件只随机投给其中一个，两边都会丢消息。只装一边只要一个机器人。
+
+### 第 0 步：建飞书应用（需要人操作）
+
+按装法准备 1 个或 2 个飞书企业自建应用，开权限、配长连接订阅 `im.message.receive_v1` 并发布版本，详见 [飞书应用与权限](#飞书应用与权限需要人操作)。
+
+### 只装 Mac
+
+1. 安装 python3 ≥ 3.9、`herdr`、`lark-cli`（见 [各工具怎么装](#各工具怎么装)），并用 `lark-cli config init` 建 profile（App Secret 从 stdin 输入，需要人操作；不做时 `install.py` 会停下并给出要运行的命令）及获取 `<YOUR_OPEN_ID>`（详见 [Mac 端搭建指南](docs/setup-mac.md)）。
+2. 克隆仓库（不用手动建 `.venv`，`install.py` 会自动建；桥只用 Python 标准库，不装任何包，手动建了也没关系）：
+   ```sh
+   git clone <REPO_URL> <CODE_DIR>
+   cd <CODE_DIR>
+   ```
+3. 先预演再安装：
+   ```sh
+   python3 install.py --platform mac --dry-run
+   python3 install.py --platform mac
+   ```
+   首次运行没有 `router/config.py` 时，会从 `router/config.example.py` 复制并列出待填项；填好 `router/config.py` 并从 `herdr.example.json` 复制写好 `herdr.local.json` 后，再运行一次 `python3 install.py --platform mac` 完成登录自启。
+4. 验证：
+   ```sh
+   python3 install.py --platform mac --check
+   ```
+   预期 5 行全是 ✅：
+   ```
+   ✅ 工具：齐了
+   ✅ 配置：填好了
+   ✅ 桥用的 Python：<CODE_DIR>/.venv/bin/python
+   ✅ 登录自启：herdr running；bridge running
+   ✅ 桥：在跑（pid N）
+   ```
+
+### 只装 Linux
+
+1. 确认本机具备 python3 ≥ 3.9、`lark-cli`、`herdr`，`claude` 和 `agy` 至少一个，以及 `crontab` 或 `systemd --user`（缺工具见 [各工具怎么装](#各工具怎么装)），并交互运行一次 `claude` 或 `agy` 登录（需要人操作）。
+2. 克隆仓库，先预演再安装（按提示从 stdin 粘贴 App Secret，需要人操作）：
+   ```sh
+   git clone <REPO_URL> <CODE_DIR>
+   cd <CODE_DIR>
+   python3 install.py --platform linux --app-id <APP_ID> --dry-run
+   python3 install.py --platform linux --app-id <APP_ID>
+   ```
+3. 配对（需要人操作）：把终端打印的 8 位配对码（30 分钟有效）在手机飞书私信给这个机器人，收到「配对好了：…」即完成。
+4. 验证：
+   ```sh
+   python3 install.py --platform linux --check
+   ```
+   预期 6 行全是 ✅（开了 linger 的机器第 4 行为 `✅ 重启后自动拉起：systemd --user（lark-bridge-server.service）`）：
+   ```
+   ✅ 代码和配置在 ~/.local/share/lark-bridge-server/router/
+   ✅ 机器人凭据：<APP_ID>（~/.config/lark-bridge/server-app.json）
+   ✅ 已配对主人
+   ✅ 重启后自动拉起：crontab @reboot
+   ✅ 节点：<节点名>（主）：心跳 N 秒前，事件总线 running，pid N
+   ✅ 可以开会话了：在 HERDR_SESSION=<节点名> 的 herdr 里新开的会话会自动建群
+   ```
+   最后一行用来判断能不能开会话，第一次启动后约 1 分钟才变 ✅；变 ✅ 之前已在跑的会话不会自动建群，要补建请私信机器人 `/group <节点名>/<会话名>`。
+
+### 两边都装
+
+1. 先完成「只装 Mac」的准备工作，准备好第二个飞书应用的 `<SERVER_APP_ID>`（需要人操作），在 Mac 上配好 `router/clusters.json` 并确认 `clusters.py check` 通过（详见 [远端服务器与服务器桥](docs/setup-server.md)）。
+2. 在 Mac 的 `<CODE_DIR>` 下先预演再安装（`<集群名>` 必须是 `router/clusters.json` 中 `reach.server` 为 `local` 的集群；按提示在本终端粘贴服务器机器人的 App Secret，需要人操作；服务器机器人已配好可加 `--skip-bot-setup`）：
+   ```sh
+   python3 install.py --platform mac --server <集群名> --app-id <SERVER_APP_ID> --dry-run
+   python3 install.py --platform mac --server <集群名> --app-id <SERVER_APP_ID>
+   ```
+3. 配对（需要人操作）：在手机飞书把 8 位配对码私信给服务器机器人。
+4. 验证：在 Mac 上运行 `python3 install.py --platform mac --check`，在任一服务器节点运行 `python3 ~/.local/share/lark-bridge-server/router/server_bridge.py status`。
+
+再运行一次 `install.py` 就是升级（Linux 端先 `git pull`）：已完成的步骤会自动跳过，已加载且未变的 LaunchAgent 和在跑的服务器桥都不会被重启。Linux 端若装进去的文件有变化，会提示 `⚠️ 在跑的桥还是旧代码` 并给出 `pkill -TERM` 命令，等前台空闲时运行，重启循环会在旧进程退出 10 秒后用新代码拉起（详见 [远端服务器与服务器桥：只装 Linux](docs/setup-server.md#7-只装-linux不需要-mac)）。
+
+## 让你的 coding agent 来装
+
+把下面整段复制发给你的 coding agent（如 Claude Code、Codex），先把尖括号里的装法替换成你的选择：
+
+```text
+请帮我安装和配置 larkherd。
+
+1. 仓库地址：https://github.com/zengchang233/larkherd.git（私有仓库，需先有访问权限）。
+2. 先完整阅读 README.md 和 docs/agent-checklist.md，并严格按清单逐步执行。
+3. 本次装法：<只装 Mac / 只装 Linux / 两边都装>。
+4. 运行 install.py 之前，先带 --dry-run 跑一遍，把计划要做的步骤展示给我确认。
+5. 凡是标注「需要人操作」的步骤，立刻停下来说明需要我做什么，等我回复完成后再继续。
+6. 严禁把 App Secret、open_id 写进命令行参数、日志、仓库文件或聊天回复。
+7. 不要停止、也不要重启本机或服务器上已有的 herdr 会话。
+8. 安装完成后运行对应的 python3 install.py --platform <mac|linux> --check，把完整结果贴出来。
+```
+
+## 日常用法
+
+### 私信常用命令
+
+| 命令 | 行为 |
+|---|---|
+| `/ping` | 回复 `pong：通路正常。当前空闲。`／`当前有任务在跑。`（服务器机器人返回主节点名和前台状态） |
+| `/status` | 空闲显示排队数、前台引擎和会话号；忙碌显示已运行分钟数、引擎、前 80 字、最近动作、最近 300 字和排队数 |
+| `/new` | 清空当前引擎的会话号，下一条消息开新会话（不影响另一个引擎保存的会话号） |
+| `/cancel` | 向当前前台轮次的进程组发送 `SIGTERM`，回「正在取消当前任务。」 |
+| `/frontdesk` | 不带参数查看当前引擎与会话号；`/frontdesk agy` 或 `/frontdesk claude` 切换，当前轮次结束后生效 |
+| `/quota` | 查本机 Claude、Codex、Gemini（agy）每周剩余额度，不跑模型（没装的那家如实说明） |
+| `/groups` | 列出会话群（含群分享链接和工作文档链接，停用的标「（已停用）」） |
+
+### 会话群常用命令
+
+| 命令 | 行为 |
+|---|---|
+| `@机器人 <任务>` | 作为任务打进终端（卡菜单时发 `@机器人 2` 选第 N 项） |
+| `/status` | 状态、最近一轮实际模型与强度、会话号 + 屏幕最后 12 行（群主不用 `@`，他人要 `@`） |
+| `/screen` | 返回整屏（45 行）（群主不用 `@`，他人要 `@`） |
+| `/model` | 查看或以同一会话号安全重开切换模型（仅群主，不用 `@`） |
+| `/exit` | 优雅退出会话（最多等 20 秒）并解散群（仅群主，不用 `@`） |
+
+完整命令表、卡片规则与会话工具见 [日常使用与会话工具手册](docs/usage.md)。
 
 ## 术语与占位符约定
 
@@ -27,7 +175,7 @@
 | `<REPO_URL>` | 本仓库的 git 地址 |
 | `<CODE_DIR>` | 仓库 clone 到的目录 |
 | `<HOME>` | 家目录 |
-| `<APP_ID>` / `<APP_SECRET>` | Mac 机器人（第一个飞书应用）的 App ID / App Secret |
+| `<APP_ID>` / `<APP_SECRET>` | Mac 机器人（第一个飞书应用）的 App ID / App Secret；只装 Linux 时指这台 Linux 自己的机器人 |
 | `<SERVER_APP_ID>` | 服务器机器人（第二个飞书应用）的 App ID |
 | `<YOUR_OPEN_ID>` | 你在 Mac 机器人应用下的 open_id（`ou_` 开头） |
 | `<PROFILE>` | Mac 上 `lark-cli` 的 profile 名（等于 `config.LARK_PROFILE`） |
@@ -38,9 +186,9 @@
 
 ## 总体架构与消息流转
 
-整套系统由两个独立的飞书应用驱动：Mac 机器人负责 Mac 本机会话、Mac 前台以及 `groups_by: "mac"` 的远端主机；服务器机器人负责 `groups_by: "server"` 的集群主机。
+两边都装时，整套系统由两个独立的飞书应用驱动：Mac 机器人负责 Mac 本机会话、Mac 前台以及 `groups_by: "mac"` 的远端主机；服务器机器人负责 `groups_by: "server"` 的集群主机。只装 Mac 或只装 Linux 时只需要一个机器人。
 
-必须使用两个独立应用。飞书长连接采用集群模式而不广播，同一个应用开两条长连接时，事件只随机投给其中一条，两边都会丢消息。代码在配置凭据、渲染服务器配置和主节点选举时都会拒绝服务器复用 Mac 机器人的 App ID。
+两边都装时必须使用两个独立应用。飞书长连接采用集群模式而不广播，同一个应用开两条长连接时，事件只随机投给其中一条，两边都会丢消息。代码在配置凭据、渲染服务器配置和主节点选举时都会拒绝服务器复用 Mac 机器人的 App ID。
 
 ```mermaid
 flowchart TB
@@ -153,7 +301,7 @@ Mac 机器人和服务器机器人是两个独立的企业自建应用，后台�
 
 ### 各工具怎么装
 
-只列官方渠道，具体命令以各工具官方文档为准。服务器桥写死调用 `~/.local/bin/lark-cli` 和 `~/.local/bin/claude`（见 `router/server_bridge.py` 的 `render_config`）。
+只列官方渠道，具体命令以各工具官方文档为准。从 Mac 推代码时，服务器桥写死调用 `~/.local/bin/lark-cli` 和 `~/.local/bin/claude`（见 `router/server_bridge.py` 的 `render_config`）；只装 Linux 时，`install.py` 把本机找到的绝对路径写进配置。`install.py` 只检查工具，不自动下载。
 
 | 工具 | Mac | 服务器（Linux） |
 |---|---|---|
@@ -205,6 +353,8 @@ Mac 机器人和服务器机器人是两个独立的企业自建应用，后台�
 
 ## 启动与常驻
 
+推荐用仓库根目录的 `install.py` 一条命令完成安装与升级（只装 Mac：`python3 install.py --platform mac`；只装 Linux：`python3 install.py --platform linux --app-id <APP_ID>`；两边都装：`python3 install.py --platform mac --server <集群名> --app-id <SERVER_APP_ID>`；支持 `--dry-run` 与 `--check`）。下面列出的原有命令照样能单独使用。
+
 ### Mac 端
 
 在 `<CODE_DIR>` 下先建好虚拟环境、初始化 `lark-cli` profile、填好配置并跑离线测试，然后启动并装常驻：
@@ -236,9 +386,26 @@ router/start.sh
 
 随后在飞书里把 8 位配对码私信给服务器机器人（需要人操作）。完整部署、节点选举和跨集群网关说明见 [远端服务器与服务器桥](docs/setup-server.md)。
 
+### 只装 Linux（不需要 Mac）
+
+在 Linux 机器上 clone 仓库后，在仓库根目录执行（按提示从 stdin 粘贴 App Secret，需要人操作）：
+
+```sh
+python3 install.py --platform linux --app-id <APP_ID> --dry-run
+python3 install.py --platform linux --app-id <APP_ID>
+```
+
+把打印出的 8 位配对码私信给这个机器人（需要人操作），收到「配对好了：…」后验证：
+
+```sh
+python3 install.py --platform linux --check
+```
+
+升级时先 `git pull` 再运行一次 `python3 install.py --platform linux`，在跑的桥不会被重启；只有装进去的文件真的变了才会提示 `⚠️ 在跑的桥还是旧代码` 并给出 `pkill -TERM` 命令，等前台空闲时运行，重启循环会在旧进程退出 10 秒后用新代码拉起。完整参数、自启方式与注意事项见 [远端服务器与服务器桥：只装 Linux](docs/setup-server.md#7-只装-linux不需要-mac)。
+
 ## 验收清单
 
-按顺序执行下列检查，全部通过即完成端到端验收。只用 Mac 本机时做到第 18 项即可；远端都走 `groups_by: "mac"`、不部署服务器桥时，再做第 19 项（`clusters.py check`）。只有一台服务器时，把表里的 `server-b` 换成那台的标签，并把它写进 `clusters.json` 的 `auto_group`。
+按顺序执行下列检查，全部通过即完成端到端验收。只用 Mac 本机时做到第 18 项即可；远端都走 `groups_by: "mac"`、不部署服务器桥时，再做第 19 项（`clusters.py check`）；只装 Linux 时，第 1 项换成在 Linux 上跑 `./test.sh`，再跑 `python3 install.py --platform linux --check`，然后做服务器机器人那几项（第 23 项配对、第 24 项 `/ping`、第 25 项 `server_bridge.py status`）。只有一台服务器时，把表里的 `server-b` 换成那台的标签，并把它写进 `clusters.json` 的 `auto_group`。
 
 | # | 执行内容（命令或飞书消息） | 通过标准 |
 |---|---|---|
@@ -300,7 +467,7 @@ router/start.sh
 
 ## 哪些功能还在做
 
-截至 2026-11-26，以下项目仍在开发中或未验证：
+截至 2026-11-27，以下项目仍在开发中或未验证：
 
 - **服务器真实重启后的自启**：cron 下 `PATH` 只有 `/usr/bin:/bin`，`boot.sh` 和 `run-node.sh` 已在开头补上 `export PATH="$HOME/.local/bin:$PATH"`，并在模拟 cron 环境里验证过；机器真实重启后的自启还没验证过。
 - **服务器前台跟随主节点**：当前固定运行在 `FRONTDESK_NODE`（默认网关节点）。
@@ -308,6 +475,8 @@ router/start.sh
 - **凭据与 bypass 会话隔离**：计划将机器人凭据与 bypass 会话分离到不同账号或沙盒。
 - **无共享 `/home` 集群支持**：当前锁、中转和部署均假定本集群共用 `/home`（`shared_home` 字段暂无代码读取）。
 - **支持带口令的 ssh 私钥 + ssh-agent**：需要把 `SSH_AUTH_SOCK` 加进环境白名单（`router/envpolicy.py`），目前没有改，还在讨论。
+- **只装 Linux 的多节点与网关支持**：第一版只支持单台 Linux；共享 `/home` 的多节点集群和经网关连集群外主机放在第二步（现在要用需手写 `router/clusters.json`，按 [远端服务器与服务器桥](docs/setup-server.md) 的从 Mac 部署流程执行）。
+- **按平台安装还有几处只在单元测试里验证过**：用真实机器人核对凭据、配对、收发消息（只装 Linux）；`systemd --user` 分支；真机写 crontab；Mac 的 `--server` 三步；新建 `.venv`。只装 Linux 的其余步骤已在真实的 Ubuntu 24.04 上用临时 HOME 隔离验证过；Mac 的 `--check` 已在真实的 Mac 上跑过。
 
 ## 文档索引
 
@@ -334,7 +503,7 @@ scripts/sync-export.sh --src <桥的源码目录> --blocklist <本地禁词清�
 脚本按顺序执行六步，任一步失败即中止提交：
 
 1. `rsync -a --delete --exclude-from=scripts/export-exclude.txt <src>/ <repo>/`：同步代码，排除 venv、日志、本地配置（`config.py`、`herdr.local.json`、`clusters.json`、`asr_local.py`）、运行状态目录、凭据文件，以及仓库自身维护的 overlay（`/scripts/`、`/.gitignore`、`/*.example.json`、`docs/`、`README.md`、`frontdesk/` 等）；rsync 之后（非 `--dry-run`）再从源码目录复制 `docs/lark-permissions-full.json`、`docs/lark-permissions-dm.json` 到仓库 `docs/`。
-2. 顶层白名单与泄露检查：顶层只允许 `router tools tests assets scripts docs frontdesk README.md .gitignore check.sh test.sh check-bot.sh herdr.example.json LICENSE` 及 `*.example.json`（`LICENSE` 目前还没有，开源时再加），并禁止出现待提交的本地状态或配置文件。
+2. 顶层白名单与泄露检查：顶层只允许 `router tools tests assets scripts docs frontdesk README.md README.en.md install.py .gitignore check.sh test.sh check-bot.sh herdr.example.json LICENSE` 及 `*.example.json`（`LICENSE` 目前还没有，开源时再加），并禁止出现待提交的本地状态或配置文件。
 3. 禁词扫描：`python3 scripts/blockscan.py --blocklist <清单> <repo>`（不分大小写，`re:` 开头为正则，`#` 为注释；不打印命中原文；可加 `--summary` 仅看计数）。
 4. 密钥扫描：`python3 scripts/secretscan.py <repo>`（已安装 `gitleaks` 或 `trufflehog` 时一并运行）。
 5. 离线测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q`，结束后清理 `__pycache__`。

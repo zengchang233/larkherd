@@ -11,6 +11,20 @@
 
 ---
 
+## 阶段零：选装法
+
+开始前先确认本次装法（三选一）：
+
+| 装法 | 机器人个数 | 执行路径 |
+|---|---|---|
+| 只装 Mac | 1 个（Mac 机器人） | 按阶段一至阶段三执行，跳过阶段四（不需要服务器，不需要 `router/clusters.json`） |
+| 只装 Linux | 1 个（这台 Linux 自己的机器人） | 直接跳到文末「[只装 Linux（不需要 Mac）](#只装-linux不需要-mac)」阶段 |
+| 两边都装 | 2 个（Mac 机器人 + 服务器机器人，必须为两个不同的飞书应用） | 按阶段一至阶段四执行 |
+
+两边都装必须使用两个不同的飞书应用：飞书长连接是集群模式，同一个应用起两个接收端时，事件只随机投给其中一个，两边都会丢消息。
+
+---
+
 ## 阶段一：Mac 基础环境与代码准备
 
 - [ ] **Mac 端**（缺工具时按 [README 各工具怎么装](../README.md#各工具怎么装) 安装，交互登录 **需要人操作**）：检查工具版本、路径与登录状态。
@@ -110,6 +124,8 @@
 
 ## 阶段三：Mac 桥启动、验收与常驻
 
+> 提示：本阶段的手动启动与安装常驻步骤，也可以直接改用统一入口 `python3 install.py --platform mac` 完成（先跑 `python3 install.py --platform mac --dry-run` 预演，再正式运行，并用 `python3 install.py --platform mac --check` 的 5 行 ✅ 作为通过标准之一）。前提是已完成阶段一的工具检查（`.venv` 不用手建，`install.py` 会自动建）以及阶段二的飞书应用、`lark-cli config init`、`router/config.py` 和 `herdr.local.json`。
+
 - [ ] **Mac 端**：启动 Mac 桥并检查日志。
   - 命令：
     ```sh
@@ -153,15 +169,21 @@
     1. 私信 Mac 机器人「用 agy 新开一个会话做 X」（前台调 `python3 router/spawn_session.py --kind agy ...`）。
     2. 测完在群里发 `/exit`。
   - 通过标准：建群且群名带「（agy）」，一轮结束贴绿色结果卡。
-- [ ] **Mac 端 + 需要人操作（注销重登）**：安装 LaunchAgent 常驻。先运行 `router/stop.sh` 停掉手动启动的桥，并结束阶段二手动启动的 `HERDR_SESSION=lark herdr server`，再执行下面的命令。
-  - 命令：
+- [ ] **Mac 端 + 需要人操作（注销重登）**：安装 LaunchAgent 常驻。先运行 `router/stop.sh` 停掉手动启动的桥，并结束阶段二手动启动的 `HERDR_SESSION=lark herdr server`，再执行下面的命令（也可改用统一入口 `python3 install.py --platform mac`，先跑 `--dry-run` 预演，再正式运行并用 `--check` 验证）。
+  - 命令（方式一，`install.py`）：
+    ```sh
+    python3 install.py --platform mac --dry-run
+    python3 install.py --platform mac
+    python3 install.py --platform mac --check
+    ```
+  - 命令（方式二，原 `autostart.py`）：
     ```sh
     .venv/bin/python router/autostart.py install
     .venv/bin/python router/autostart.py status
     HERDR_SESSION=lark herdr workspace list
     ```
     若 `workspace list` 里没有白名单工作区，按阶段二建一个；ID 变化则同步更新 `herdr.local.json` 并重启桥。
-  - 通过标准：`local.lark-cc-bridge.herdr` 和 `local.lark-cc-bridge.bridge` 均显示 `installed: true`、`loaded: true`、`state: running` 且有 `pid`；人注销重登录后私信 `/ping` 仍正常。
+  - 通过标准：`local.lark-cc-bridge.herdr` 和 `local.lark-cc-bridge.bridge` 均显示 `installed: true`、`loaded: true`、`state: running` 且有 `pid`；`python3 install.py --platform mac --check` 输出 5 行全是 ✅（`✅ 工具：齐了`、`✅ 配置：填好了`、`✅ 桥用的 Python：<CODE_DIR>/.venv/bin/python`、`✅ 登录自启：herdr running；bridge running`、`✅ 桥：在跑（pid N）`）；人注销重登录后私信 `/ping` 仍正常。
 - [ ] **Mac 端（可选，需要人操作授权标签）**：补全已有群头像和标签。
   - 操作：`group_style.py backfill` 只处理状态为 active 的会话群（`router/group_style.py` `backfill`），做此项前要留一个会话群不 `/exit`。只有开了 `im:resource:upload` 才验收 `avatar: "ok"`，没开可跳过此项（不影响其他功能）。如需标签，先由人按 `lark-cli auth login --help` 完成用户身份授权；再执行：
     ```sh
@@ -223,6 +245,12 @@
   - 操作：与 Mac 机器人相同步骤创建全新企业自建应用、开启机器人与相同权限、配置长连接订阅 `im.message.receive_v1` 并发布。不得复用 Mac 机器人的 `<APP_ID>`。
   - 注意：若后台保存「使用长连接接收事件」时提示未检测到连接，先跳过，等后面的 `push` 和 `keepalive` 完成（主节点会起 `event consume`）后，再回后台保存事件订阅并发布新版本，然后再配对。
   - 通过标准：人提供新的 `<SERVER_APP_ID>` 和对应 App Secret。
+
+> 提示：下面「写入凭据 → 推代码 → 启动保活」三步，也可以在 Mac 上合成为一条 `install.py` 命令（先加 `--dry-run` 预演；`<集群名>` 必须是 `router/clusters.json` 里 `reach.server` 为 `local` 的集群；可按需加 `--bot-name`、`--frontdesk-node`、`--input-open`、`--brand lark|feishu`、`--skip-bot-setup`；期间仍**需要人操作**在本终端粘贴服务器机器人的 App Secret；已在跑的节点不会被重启）：
+> ```sh
+> python3 install.py --platform mac --server <集群名> --app-id <SERVER_APP_ID> --dry-run
+> python3 install.py --platform mac --server <集群名> --app-id <SERVER_APP_ID>
+> ```
 - [ ] **Mac 端 + 需要人操作（粘贴 Secret）**：写入服务器机器人凭据并拿到配对码。
   - 命令：
     ```sh
@@ -284,3 +312,72 @@
 - [ ] **（仅配了 `ACCESS_GATE` 时，需要人操作；没有访问控制工具即普通 ssh 时，`router/config.py` 保持 `ACCESS_GATE = {}`，跳过此项即 README 验收第 30 项）**：验证访问控制拒绝与恢复。
   - 操作：触发一次访问控制拒绝，查看服务器机器人私信，按提示处理后回复「好了」。
   - 通过标准：服务器机器人仅私信一次「【server-a 网关】…」和原话；回复「好了」后只再试一次连接。
+
+---
+
+## 只装 Linux（不需要 Mac）
+
+仅在一台 Linux 机器上独立部署时执行本阶段（不需要 Mac，只需要一个飞书机器人）。第一版只支持单台 Linux。
+
+- [ ] **Linux 端**（缺工具时按 [README 各工具怎么装](../README.md#各工具怎么装) 安装，交互登录 **需要人操作**）：检查必需工具并登录 `claude` 或 `agy`。
+  - 命令：
+    ```sh
+    python3 --version
+    which lark-cli herdr claude agy crontab systemctl
+    ```
+  - 人操作（**需要人操作**）：在终端交互运行一次 `claude --dangerously-skip-permissions` 或 `agy --dangerously-skip-permissions`，完成登录与首次提示确认后退出。
+  - 通过标准：具备 python3 ≥ 3.9、`lark-cli`、`herdr`，`claude` 和 `agy` 至少一个，以及 `crontab` 或 `systemd --user`；且 `claude` 或 `agy` 已完成交互登录。
+- [ ] **需要人操作（浏览器 / 开发者后台）**：创建飞书应用（这台 Linux 自己的机器人）。
+  - 操作：按 [Mac 端搭建指南第 1 阶段](setup-mac.md#第-1-阶段创建飞书应用与取-open_id) 创建企业自建应用、启用机器人、导入 18 项 tenant 权限（要头像加 `im:resource:upload`，要标签加 `im:feed_group_v1:read` 和 `im:feed_group_v1:write`）、配置长连接订阅 `im.message.receive_v1` 并发布版本。（若保存长连接时提示未检测到连接，先跳过，等正式安装启动桥后再回后台保存事件订阅并发布新版本，然后配对。）
+  - 通过标准：人提供 `<APP_ID>`（`cli_` 开头），并准备好 App Secret 供安装时从 stdin 粘贴。
+- [ ] **Linux 端**：clone 仓库并进入目录（若已在仓库内跳过 clone）。
+  - 命令：
+    ```sh
+    git clone <REPO_URL> <CODE_DIR>
+    cd <CODE_DIR>
+    ```
+  - 通过标准：`<CODE_DIR>/install.py`、`<CODE_DIR>/router/` 和 `<CODE_DIR>/tests/` 存在。
+- [ ] **Linux 端**：运行离线测试与 Linux 预检。
+  - 命令：
+    ```sh
+    ./test.sh
+    ./check.sh --platform linux
+    ```
+  - 通过标准：`./test.sh` 退出码 0，输出里有 `Ran N tests` 和 `OK`；`./check.sh --platform linux`（不要求 Mac 的 `router/config.py`）检查工具通过。
+- [ ] **Linux 端**：先跑 `--dry-run` 预演，把输出给用户确认。
+  - 命令：
+    ```sh
+    python3 install.py --platform linux --app-id <APP_ID> --dry-run
+    ```
+    （按需可加 `--node`、`--cluster`、`--bot-name`、`--brand lark|feishu`、`--input-open`、`--no-autostart`、`--no-start`。）
+  - 通过标准：无缺工具报错，清晰列出节点名、自启方式与将执行的步骤。
+- [ ] **Linux 端 + 需要人操作（粘贴 Secret）**：运行正式安装。
+  - 命令：
+    ```sh
+    python3 install.py --platform linux --app-id <APP_ID>
+    ```
+    （带上与 `--dry-run` 相同的可选参数；App Secret 从 stdin 隐式输入，绝不写在命令行参数里；安装全程不用 sudo，不停止或重启已有的 `herdr server`。）
+  - 通过标准：凭据核对通过写入 `~/.config/lark-bridge/server-app.json`（0600），代码和渲染配置装到 `~/.local/share/lark-bridge-server/router/`，终端打印 8 位配对码（30 分钟有效）。
+- [ ] **需要人操作（手机飞书）**：发送 8 位配对码认主人。
+  - 操作：在手机飞书私信这个机器人，发送上一步终端打印的 8 位配对码（过期可用 `python3 install.py --platform linux --pair` 换新码）。
+  - 通过标准：机器人回复「配对好了：…」。
+- [ ] **Linux 端**：运行 `--check` 验证安装与运行状态。
+  - 命令：
+    ```sh
+    python3 install.py --platform linux --check
+    ```
+  - 通过标准：输出 6 行全是 ✅（开了 linger 的机器第 4 行为 `✅ 重启后自动拉起：systemd --user（lark-bridge-server.service）`；第 6 行在首次启动后约 1 分钟才变 ✅，未就绪时为 `❌ 先别开会话：桥还没拿到这台的第一份会话列表（启动后约 1 分钟）…`）：
+    ```
+    ✅ 代码和配置在 ~/.local/share/lark-bridge-server/router/
+    ✅ 机器人凭据：<APP_ID>（~/.config/lark-bridge/server-app.json）
+    ✅ 已配对主人
+    ✅ 重启后自动拉起：crontab @reboot
+    ✅ 节点：<节点名>（主）：心跳 N 秒前，事件总线 running，pid N
+    ✅ 可以开会话了：在 HERDR_SESSION=<节点名> 的 herdr 里新开的会话会自动建群
+    ```
+- [ ] **需要人操作（手机飞书）**：验证私信 `/ping`。
+  - 操作：在手机飞书私信机器人 `/ping`。
+  - 通过标准：回复 `pong：服务器桥正常，主节点是 <节点名>。前台空闲。`。
+- [ ] **Linux 端 + 需要人操作**：验证在专用 herdr 会话里自动建群。
+  - 操作：先确认 `python3 install.py --platform linux --check` 的最后一行已变成 `✅ 可以开会话了：在 HERDR_SESSION=<节点名> 的 herdr 里新开的会话会自动建群`（不要用 `remote-links.json` 判断，它 60 秒才写一次；变 ✅ 之前已在跑的会话算基线，不会自动建群，要补建请私信机器人 `/group <节点名>/<会话名>`），再在 `HERDR_SESSION=<节点名>` 的 herdr 会话里开一个 claude 会话（例如运行 `HERDR_SESSION=<节点名> herdr`，新开标签页执行 `claude`，新目录在终端选「Yes, I trust this folder」；桥只看得到 `HERDR_SESSION=<节点名>` 里的会话，看不到用户默认的 herdr 会话）。
+  - 通过标准：机器人自动为该会话建立飞书私有群。

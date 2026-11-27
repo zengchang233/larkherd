@@ -231,7 +231,13 @@ flowchart TB
 
 ### 5.2 从零部署顺序
 
-以下步骤在 Mac 的 `<CODE_DIR>` 中执行（前提：`router/clusters.json` 已配好且 `clusters.py check` 通过）：
+下面的步骤 2–4（写入凭据、推代码、启动保活）也可以在 Mac 的 `<CODE_DIR>` 中用统一入口一条命令完成（先完成 Mac 部分，再依次执行 `server_bot_setup.py`、`server_deploy.py push`、`server_deploy.py keepalive`；期间仍**需要人操作**在本终端粘贴服务器机器人的 App Secret；`<集群名>` 必须是 `router/clusters.json` 中 `reach.server` 为 `local` 的集群，否则报错并给出正确集群名；可按需加 `--bot-name`、`--frontdesk-node`、`--input-open`、`--brand lark|feishu`、`--skip-bot-setup`、`--dry-run`；已在跑的节点不会被重启，要让新代码生效按安静窗口先非主节点、最后主节点逐台重启；这条路径的三步顺序和参数只在单元测试里核对过）：
+
+```sh
+python3 install.py --platform mac --server <集群名> --app-id <SERVER_APP_ID>
+```
+
+也可以按下面分步在 Mac 的 `<CODE_DIR>` 中执行（前提：`router/clusters.json` 已配好且 `clusters.py check` 通过）：
 
 1. **创建第二个飞书应用（需要人操作）**：在开发者后台新建企业自建应用并发布，权限与长连接设置同 [Mac 端搭建指南](setup-mac.md#第-1-阶段创建飞书应用与取-open_id)（要群头像加 `im:resource:upload`，要标签再加两个用户身份权限）。记下 `<SERVER_APP_ID>`，绝对不能等于 Mac 机器人的 `<APP_ID>`。若保存长连接时提示未检测到连接，等第 4 步 keepalive 后主节点的接收进程起来，再回后台保存事件订阅并发布版本。
 2. **存凭据并拿配对码（需要人操作粘贴 Secret）**：
@@ -388,3 +394,84 @@ python3 ~/.local/share/lark-bridge-server/router/server_bridge.py sessions
 2. 服务器机器人只私信你一次：「【{节点} 网关】<通知>」及访问控制原话。
 3. **需要人操作**：若为 `renew_required` 类，私信 `/renew` 获取链接并按提示批准；若为 `signed_out` / `client_outdated`，在电脑上 `ssh <网关>` 重新登录或更新。
 4. **需要人操作**：处理完成后私信服务器机器人「好了」或 `/approved`。桥清除网关暂停并将 `approved.json` 计数器加一，每条等待中的连接最多约 2 分钟内（120 秒轮询周期）只再试**一次**。服务器侧不会自动重试或自己批准。
+
+---
+
+## 7. 只装 Linux（不需要 Mac）
+
+不需要 Mac，只建一个飞书机器人。它在 Linux 上直接跑服务器桥（`server_bridge.py`），把这台机器当成单节点集群，前台也跑在这台机器上（目录 `~/lark-bridge-frontdesk`，Claude 或 agy）。
+
+### 7.1 安装命令与参数
+
+在 Linux 机器上 `git clone` 仓库后，在仓库根目录运行：
+
+```sh
+python3 install.py --platform linux --app-id <APP_ID> --dry-run
+python3 install.py --platform linux --app-id <APP_ID>
+```
+
+App Secret 从 stdin 读取：终端里是看不见输入的提示，也可用管道传入，不接受写在命令行上（**需要人操作**）。
+
+可用参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--app-id <APP_ID>` | 这台 Linux 机器人的 App ID |
+| `--node <节点名>` | 本机节点名（默认由主机名得出） |
+| `--cluster <集群名>` | 集群名（默认同节点名） |
+| `--bot-name <显示名>` | 机器人显示名 |
+| `--brand lark\|feishu` | 飞书或 Lark 国际版；默认为空（再装时不带就沿用已存凭据里的，从没存过当作 `lark`；`--brand feishu` 会写进服务器 config 的 `LARK_BRAND`） |
+| `--input-open` | 会话群一开始就能派活（默认只出不进） |
+| `--no-autostart` | 不安装重启后自动拉起 |
+| `--no-start` | 装完先不启动 |
+| `--pair` | 只换一个新的配对码 |
+| `--dry-run` | 只说要做什么，不改任何东西 |
+| `--check` | 只报告装了什么、在不在跑，不改任何东西 |
+
+### 7.2 安装执行的七个步骤
+
+再运行一次时，已完成的步骤会自动跳过：
+
+1. **检查工具**：python3 ≥ 3.9、`lark-cli`、`herdr`，`claude` 和 `agy` 至少一个，以及 `crontab` 或 `systemd --user`。缺什么就列出官方安装方法，不自动下载。
+2. **机器人凭据**：向飞书核对 App ID 和 Secret，存入 `~/.config/lark-bridge/server-app.json`（权限 0600）。
+3. **生成 `router/clusters.json`**：把这台机器写成单节点集群；已有且包含这台就沿用；已有但不包含这台就停下，不覆盖用户的文件。
+4. **生成服务器 `config.py`**：`lark-cli`、`claude`、`agy` 填找到的绝对路径；代码装到 `~/.local/share/lark-bridge-server/router/`（与从 Mac 推代码时的位置一致）。
+5. **重启后自启**：这台机器开了 linger（`loginctl enable-linger`）就用 `systemd --user`（单元名 `lark-bridge-server.service`），没开就写一行 `@reboot` crontab。已经用 cron 装过、后来又开了 linger 的机器，再运行一次仍用 cron，不会再加一份 systemd（免得重启后起两份）。若重启后的 `PATH` 里找不到 `herdr` 或 `python3`，或者 `python3` 低于 3.9，安装时会提示并给出 `ln -s` 命令。安装全程不用 sudo（开 linger 通常需要管理员）。
+6. **现在启动**：`herdr server` 没在跑才起一个无界面的（绝不停止或重启已有的 `herdr server`），再在单独的标签页里起自动重启循环。
+7. **认主人（需要人操作）**：打印 8 位配对码（30 分钟有效），在手机飞书里私信发给这个机器人，收到「配对好了：…」即完成。
+
+### 7.3 文件位置、验证与升级
+
+- **文件位置**：代码与渲染配置在 `~/.local/share/lark-bridge-server/router/`，机器人凭据在 `~/.config/lark-bridge/server-app.json`（0600），前台目录在 `~/lark-bridge-frontdesk`。
+- **离线预检**：`tools/preflight.py --platform linux`（或 `./check.sh --platform linux`）在 Linux 上不要求 Mac 的 `router/config.py`。
+- **状态验证**：
+  ```sh
+  python3 install.py --platform linux --check
+  ```
+  装好后预期 6 行全是 ✅（开了 linger 的机器第 4 行为 `✅ 重启后自动拉起：systemd --user（lark-bridge-server.service）`；心跳超过 60 秒算没在跑）：
+  ```
+  ✅ 代码和配置在 ~/.local/share/lark-bridge-server/router/
+  ✅ 机器人凭据：<APP_ID>（~/.config/lark-bridge/server-app.json）
+  ✅ 已配对主人
+  ✅ 重启后自动拉起：crontab @reboot
+  ✅ 节点：<节点名>（主）：心跳 N 秒前，事件总线 running，pid N
+  ✅ 可以开会话了：在 HERDR_SESSION=<节点名> 的 herdr 里新开的会话会自动建群
+  ```
+  最后一行读的是 `baseline_done`，用于判断能不能开会话；还没好时显示 `❌ 先别开会话：桥还没拿到这台的第一份会话列表（启动后约 1 分钟）…`。
+- **升级**：`git pull` 后再运行一次 `python3 install.py --platform linux`，在跑的桥不会被重启。只有装进去的文件真的变了，才会提示 `⚠️ 在跑的桥还是旧代码`，并给出命令：
+  ```sh
+  pkill -TERM -u "$(id -u)" -f '^python3 server_bridge.py run --node <节点名>$'
+  ```
+  等空闲时（前台没在处理任务）再运行；重启循环在旧进程退出 10 秒后用新代码拉起。单节点时大约 30–60 秒收不到新消息（旧进程收到 SIGTERM 后约 17 秒退干净，加重启循环的 10 秒，新进程当上主节点后约 14 秒事件总线才连上）；新进程会从上次在线的时间补收私信和群消息，不会丢，只是晚到。
+
+### 7.4 注意事项、限制与验证情况
+
+- **herdr 会话名**：桥只看得到这台机器上 herdr 会话「`<节点名>`」里的会话（`HERDR_SESSION=<节点名>`）。用户自己默认的 herdr 会话它看不到，也不会去动。要让桥接管一个会话，需在这个 herdr 会话里打开（例如 `HERDR_SESSION=<节点名> herdr`）。
+- **什么时候可以开会话（基线说明）**：桥拿到这台机器的第一份会话列表时，正在跑的会话都算「开启前就在跑」，不会自动建群；要给它们建群，私信机器人 `/group <节点名>/<会话名>` 补建。基线记在 `~/.local/share/lark-bridge-server/router/remote_state.json` 的 `<节点名>.baseline_done` 里，只在第一次装好启动时发生一次；以后重启或升级，桥停着的那段时间里新开的会话照样会自动建群。判断能不能开会话看 `python3 install.py --platform linux --check` 的最后一行；`remote-links.json` 里也有本机这一项，但它 60 秒才写一次，不要用它判断。
+- **主机名限制**：主机名带下划线，或超过 63 个字符而且短主机名也不行时，桥认不出这台机器，`install.py` 一开始就停下，不存凭据也不写 `clusters.json`。主机名太长但短主机名能用时，用短主机名。
+- **功能差异**：只装 Linux 时没有语音消息，也没有 `spawn_worker.py`（服务器桥本身没有这两样）。
+- **单机限制**：第一版只支持单台 Linux。共享 `/home` 的多节点集群和经网关连集群外主机放在第二步；当前要用需手写 `router/clusters.json`，并按第 5 节的从 Mac 部署流程执行。
+- **验证情况**：
+  - 在真实的 Ubuntu 24.04 上用临时 HOME 隔离验证过：依赖检测、节点名、自启方式判断为 cron、装代码（config 里是找到的绝对路径）、起隔离的 herdr 和重启循环、单节点当上主节点、没有凭据时报 `no_lark_credentials` 退出、`--check`、`preflight --platform linux`。之后为审阅意见做的修改只有单元测试覆盖。
+  - 只在单元测试里验证过：用真实机器人核对凭据、配对、收发消息；`systemd --user` 分支；真机写 crontab；Mac 的 `--server` 三步；新建 `.venv`。
+  - Mac 的 `--check` 5 行在真实的 Mac 上跑过。
