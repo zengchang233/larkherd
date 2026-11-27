@@ -270,7 +270,12 @@ class CodexTracker:
 class AgyTracker:
     """agy transcript_full.jsonl: a turn starts at USER_INPUT; the first PLANNER_RESPONSE with text and no tool call
     is the reply and ends it (the model stops when it calls no tool). agy writes no end-of-turn line, so a turn
-    that never got such a response is closed by flush() once herdr says the session is idle."""
+    that never got such a response is closed by flush() once herdr says the session is idle.
+
+    A failed tool step (a GENERIC step with status ERROR, e.g. "file does not exist" or a refused permission) does not
+    end the turn: the model reads the error and goes on. Ending the turn there posted a red card with the bare error,
+    then the real reply a few seconds later. Only a failed model response ends it as an error; a tool error is kept
+    for flush(), in case the session stops without replying."""
 
     def __init__(self):
         self._reset()
@@ -278,6 +283,7 @@ class AgyTracker:
     def _reset(self):
         self.prompts: List[str] = []
         self.after_tool: List[str] = []
+        self.tool_error: Optional[str] = None
         self.active = False
         self.started: Optional[float] = None
 
@@ -309,13 +315,16 @@ class AgyTracker:
             return None
         if entry.get("error") or entry.get("status") in ("ERROR", "FAILED"):
             if self.active:
-                return self._finish(str(entry.get("error") or entry.get("status")), error=True)
+                self.tool_error = str(entry.get("error") or entry.get("status"))
         return None
 
     def flush(self) -> Optional[Turn]:
         if not self.active:
             return None
-        return self._finish("\n\n".join(x for x in self.after_tool if x.strip()) or "（这一轮没有文字回复）")
+        text = "\n\n".join(x for x in self.after_tool if x.strip())
+        if self.tool_error and not text:
+            return self._finish(f"（这一轮没有文字回复，停下前最后一步出错：{self.tool_error}）", error=True)
+        return self._finish(text or "（这一轮没有文字回复）")
 
 
 def tracker_for(kind: str = "claude"):

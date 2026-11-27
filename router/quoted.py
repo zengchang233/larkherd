@@ -1,4 +1,5 @@
-"""Private chat: what a message quotes, and the cards the user forwards, go to the front desk with the user's words.
+"""What a message quotes, and the cards the user forwards, go along with the user's words: to the front desk in the
+private chat (DmQuotes), and into the session in a session group (quote_of, called by groups.py).
 
 Lark's "reply" quotes a message (the event's reply_to, the history's parent_id); "forward with a comment" sends the
 card, then a text that quotes it. Before, the forwarded card was refused ("目前支持文字…") and the text reached the
@@ -91,6 +92,25 @@ def block(text: str, what: str, limit: int = QUOTE_LIMIT) -> str:
     return f"【{what}。{NOTE}】\n{OPEN}\n{text}\n{CLOSE}"
 
 
+def label(items: list, who: str = "用户") -> str:
+    """How a quoted message is introduced: who sent it (a bot or a person) and what it is."""
+    head = items[0]
+    bot = (head.get("sender") or {}).get("sender_type") == "app"
+    return f"{who}引用回复的" + ("机器人发的" if bot else "") + {
+        "interactive": "卡片", "merge_forward": "聊天记录"}.get(head.get("msg_type"), "消息")
+
+
+def quote_of(mid: str, api: Callable = common.api, who: str = "用户", limit: int = QUOTE_LIMIT,
+             log: Callable = common.log) -> str:
+    """The marked block for the message `mid` a reply quotes; a short note when it cannot be read."""
+    try:
+        items = fetch(mid, api)
+    except Exception as exc:
+        log(f"quoted message {mid} not read: {exc!r}")
+        return f"【{who}引用了一条消息回复，但没读到那条消息的内容。】"
+    return block(message_text(items), label(items, who), limit)
+
+
 def title_of(text: str) -> str:
     first = next((l.strip() for l in (text or "").splitlines() if l.strip()), "")
     return first if len(first) <= 30 else first[:30] + "…"
@@ -149,13 +169,5 @@ class DmQuotes:
             what = "用户转发来的聊天记录" if c.get("merged") else "用户转发来的卡片"
             blocks.append(block(c["text"], what + ("，上面的话是引用它说的" if c["mid"] == parent else "")))
         if parent and parent not in {c["mid"] for c in cards}:
-            items = self.read(parent)
-            if items is None:
-                blocks.append("【用户引用了一条消息回复，但没读到那条消息的内容。】")
-            else:
-                head = items[0]
-                bot = (head.get("sender") or {}).get("sender_type") == "app"
-                what = "用户引用回复的" + ("机器人发的" if bot else "") + {
-                    "interactive": "卡片", "merge_forward": "聊天记录"}.get(head.get("msg_type"), "消息")
-                blocks.append(block(message_text(items), what))
+            blocks.append(quote_of(parent, self.api, log=self.log))
         return text + "\n\n" + "\n\n".join(blocks) if blocks else text

@@ -24,6 +24,7 @@ from typing import Callable, Dict, Optional
 
 import attachments
 import levels
+import quoted
 import remote_agent
 import testdirs
 import common
@@ -794,6 +795,9 @@ class GroupManager:
             if not d.owner:
                 who = names.get(ev.get("sender_id")) or ("机器人" if not d.human else "同事")
                 text = f"【来自 {who}】{text}"
+            if d.human and ev.get("reply_to"):  # a reply quoting a card or message: its text goes along, as reference
+                text += "\n\n" + quoted.quote_of(ev["reply_to"], self.api, who="群里", limit=self.QUOTE_LIMIT,
+                                                   log=self.log)
             text, files = self._with_images(g, ev, d, text, prefix)
             self._deliver(key, g, binding, text, origin="group", mention=d.mention_back,
                           message_id=ev.get("message_id"), busy=(status == "working"), notice=prefix, files=files)
@@ -1485,6 +1489,7 @@ class GroupManager:
         self._post(g, f"✅ 这是按你的指令新开的会话，已替你选了「信任这个文件夹」（{rec['cwd']}），不用再选。", level=levels.RECORD)
         return True
 
+    QUOTE_LIMIT = 2000  # characters of a quoted message typed into a session along with the reply
     MENU_REPOST_GAP = 15  # seconds before a second, different menu while the session never left its menus
     MENU_REPOST_MAX = 300  # the gap doubles with each further one, up to this
 
