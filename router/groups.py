@@ -12,9 +12,11 @@ GroupManager is driven by bridge.py threads:
 Nothing here ever types into a pane that is not the same bound Claude session in an allowlisted workspace.
 """
 import hashlib
+import inspect
 import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -23,10 +25,12 @@ from pathlib import Path
 from typing import Callable, Dict, Optional
 
 import attachments
+import identity
 import levels
 import platforms
 import quoted
 import remote_agent
+import server_frontdesk_exec as fdexec
 import testdirs
 import common
 import registry
@@ -54,16 +58,16 @@ SYNC_EVERY = 60
 
 GROUP_HELP = (
     "这个群对应一个 Claude Code 会话。\n"
-    "· @机器人 加内容：打进它的终端执行（谁 @ 都算；不是群主发的会注明来源）\n"
-    "· 它卡在选项上：@机器人 数字 选第几项；/type 内容 填自定义答案；/esc 取消\n"
-    "· /status 状态、模型、会话号和屏幕最后 12 行；/screen 整屏\n"
-    "· /esc 中断  /enter 回车  /keys Down Enter 按键\n"
-    "· /compact、/clear 原样交给 Claude Code；//status、//help 发它自己的 /status、/help\n"
-    "· /bots on|off 开关机器人派活（仅群主）  /exit 结束会话并解散群（仅群主）\n"
-    "· /model 名字、/effort 级别：换这个会话的模型和推理强度（仅群主；用同一个会话号重开，上下文不丢）；不带参数看当前\n"
-    "· 发图片或文件：群主先发，再 @机器人 说要做什么，10 分钟内的下一条会带上（文件最大 100MB；"
+    "· @机器人 加内容：打进它的终端执行（本机群同事和机器人只能发普通文字任务；不是群主发的会注明来源）\n"
+    "· 以下操作仅群主本人可用（群主发斜杠命令不用 @）：\n"
+    "  · 它卡在选项上：@机器人 数字 选第几项；/type 内容 填自定义答案；/esc 取消\n"
+    "  · /status 状态、模型、会话号和屏幕最后 12 行；/screen 整屏；/help 查看帮助\n"
+    "  · /esc 中断  /enter 回车  /keys Down Enter 按键\n"
+    "  · /compact、/clear 原样交给 Claude Code；//status、//help 发它自己的 /status、/help\n"
+    "  · /bots on|off 开关机器人派活  /exit 结束会话并解散群\n"
+    "  · /model 名字、/effort 级别：换这个会话的模型和推理强度（用同一个会话号重开，上下文不丢）；不带参数看当前\n"
+    "  · 发图片或文件：群主先发，再 @机器人 说要做什么，10 分钟内的下一条会带上（最多 9 个，图片最大 10MB、文件最大 100MB；"
     "不收可执行程序和安装包，暂不支持视频）\n"
-    "群主发斜杠命令不用 @。\n"
     "消息分三级：🔴 要你处理（红色卡片，会 @ 你：等你选、卡住、要你动手）；🟢 结果（绿色卡片，一轮做完的结论，不 @）；"
     "⚪ 记录（灰色小字，派活转贴、系统提示、中途进度，连着的会合成一条，长原文点「展开全文」看）。\n"
 )
@@ -72,16 +76,16 @@ GROUP_HELP = (
 KIND_LABEL = {"claude": "Claude Code", "codex": "Codex", "agy": "agy（Antigravity）"}
 KIND_HELP = (
     "这个群对应一个 {label} 会话（本机 herdr 里）。\n"
-    "· @机器人 加内容：打进它的终端执行（谁 @ 都算；不是群主发的会注明来源）\n"
-    "· 它卡在选项上：@机器人 数字 选第几项；/type 内容 填自定义答案；/esc 取消\n"
-    "· /status 状态、模型、会话号和屏幕最后 12 行；/screen 整屏\n"
-    "· /esc 中断  /enter 回车  /keys Down Enter 按键\n"
-    "· //命令 原样发给 {label}（如 //status、//compact）\n"
-    "· /bots on|off 开关机器人派活（仅群主）  /exit 结束会话并解散群（仅群主）\n"
-    "· /model 名字、/effort 级别：换这个会话的模型和推理强度（仅群主；用同一个会话号重开，上下文不丢）；不带参数看可选项\n"
-    "· 发图片或文件：群主先发，再 @机器人 说要做什么，10 分钟内的下一条会带上（存到本机，路径写进任务里，由它自己去读；"
-    "文件最大 100MB，不收可执行程序和安装包，暂不支持视频）\n"
-    "群主发斜杠命令不用 @。\n"
+    "· @机器人 加内容：打进它的终端执行（本机群同事和机器人只能发普通文字任务；不是群主发的会注明来源）\n"
+    "· 以下操作仅群主本人可用（群主发斜杠命令不用 @）：\n"
+    "  · 它卡在选项上：@机器人 数字 选第几项；/type 内容 填自定义答案；/esc 取消\n"
+    "  · /status 状态、模型、会话号和屏幕最后 12 行；/screen 整屏；/help 查看帮助\n"
+    "  · /esc 中断  /enter 回车  /keys Down Enter 按键\n"
+    "  · //命令 原样发给 {label}（如 //status、//compact）\n"
+    "  · /bots on|off 开关机器人派活  /exit 结束会话并解散群\n"
+    "  · /model 名字、/effort 级别：换这个会话的模型和推理强度（用同一个会话号重开，上下文不丢）；不带参数看可选项\n"
+    "  · 发图片或文件：群主先发，再 @机器人 说要做什么，10 分钟内的下一条会带上（存到本机，路径写进任务里，由它自己去读；"
+    "最多 9 个，图片最大 10MB、文件最大 100MB，不收可执行程序和安装包，暂不支持视频）\n"
     "消息分三级：🔴 要你处理（红色卡片，会 @ 你）；🟢 结果（绿色卡片，一轮做完的结论）；⚪ 记录（灰色小字）。\n"
 )
 # A remote session started straight in an ssh window (neither herdr nor tmux): the bridge can read its transcript but
@@ -98,6 +102,23 @@ BARE_REFUSAL = ("这个会话直接开在 ssh 窗口里（不在 herdr，也不�
                 "在群里发 /move-herdr，桥会把它搬到 herdr（用原会话号接回，还是这个群）；搬好后再发 /input on。")
 
 
+class _AttachmentRefused(Exception):
+    """Attachment admission or byte-budget refusal: aborts delivery with no terminal writes."""
+
+
+def _call_opt(fn, *args, **kw):
+    """Pass optional keyword arguments only when `fn` accepts them (keeps single-arg test doubles working)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kw)
+    accepted = {k: v for k, v in kw.items() if k in params}
+    return fn(*args, **accepted)
+
+
 def _sid_resolver(pid):
     """Native identity of the foreground claude: its sessionId, or a provisional pid identity while it still sits
     on a startup dialog (no session file yet). The adapter re-checks it before every read and keystroke."""
@@ -105,6 +126,7 @@ def _sid_resolver(pid):
     return ("id", info["sessionId"]) if info else ("pid", str(pid))
 
 
+ALLOWED_HOOK_SOURCES = frozenset({"claude-hook"})
 NOTE_LIMIT = 200    # front desk's own note shown in the group after the user's words
 NOTICE_LIMIT = 600  # a front desk task without the user's words
 
@@ -116,33 +138,37 @@ def _short(text: str, limit: int) -> str:
 
 def frontdesk_notice(text: str, quote: str = None) -> str:
     """Group post for a front desk task: the user's own words first, the front desk's note short and after."""
-    if quote:
-        lines = ["↪ Lark 前台派来", f"用户原话：「{quote}」"]
-        note = (text or "").replace(quote, "（同上）") if quote in (text or "") else (text or "")
+    safe_text = common.redact(text or "")
+    safe_quote = common.redact(quote) if quote else None
+    if safe_quote:
+        lines = ["↪ Lark 前台派来", f"用户原话：「{safe_quote}」"]
+        note = safe_text.replace(safe_quote, "（同上）") if safe_quote in safe_text else safe_text
         if note.strip():
             lines.append("前台补充：" + _short(note, NOTE_LIMIT))
         return "\n".join(lines)
-    if len(text or "") > NOTICE_LIMIT:
-        return "↪ Lark 前台派来：\n" + _short(text, NOTICE_LIMIT)
-    return f"↪ Lark 前台派来：\n{text}"
+    if len(safe_text) > NOTICE_LIMIT:
+        return "↪ Lark 前台派来：\n" + _short(safe_text, NOTICE_LIMIT)
+    return f"↪ Lark 前台派来：\n{safe_text}"
 
 
 def _first_line(text: str, limit: int = 60) -> str:
-    """One line for a summary: the first sentence or line, cut at `limit` characters."""
-    flat = " ".join((text or "").split())
+    """One line for a summary: redact full text first, then take the first sentence or line cut at `limit` chars."""
+    flat = " ".join(common.redact(text or "").split())
     m = re.match(r"^(.+?[。！？!?；;]|.+?$)", flat)
     first = m.group(1) if m else flat
     return first if len(first) <= limit else first[:limit] + "…"
 
 
 def frontdesk_summary(text: str, quote: str = None):
-    """(one line, full text or None) for a front desk dispatch: the group shows the user's words and the task in
-    one line; everything else goes in the collapsed panel."""
-    note = (text or "").replace(quote, "（同上）") if quote and quote in (text or "") else (text or "")
-    if quote:
-        line = f"前台派活：「{_first_line(quote, 80)}」"
+    """(one line, full text or None) for a front desk dispatch: redacts full display copies before any truncation so
+    secrets spanning cut boundaries never leak partial fragments; execution text remains separate."""
+    safe_text = common.redact(text or "")
+    safe_quote = common.redact(quote) if quote else None
+    note = safe_text.replace(safe_quote, "（同上）") if safe_quote and safe_quote in safe_text else safe_text
+    if safe_quote:
+        line = f"前台派活：「{_first_line(safe_quote, 80)}」"
         task = _first_line(note.replace("（同上）", ""), 50) if note.strip() else ""
-        full = f"用户原话：「{quote}」" + (f"\n\n前台补充：{note}" if note.strip() else "")
+        full = f"用户原话：「{safe_quote}」" + (f"\n\n前台补充：{note}" if note.strip() else "")
     else:
         line, task = f"前台派活：{_first_line(note, 80)}", ""
         full = note
@@ -337,20 +363,25 @@ class GroupManager:
                  store: Path = STORE, asks_dir: Path = ASKS, registry_path: Path = None,
                  session_file: Callable = transcript.session_file, projects_root: Path = transcript.PROJECTS,
                  log: Callable = common.log, images: Callable = None, send_card: Callable = None,
-                 patch_card: Callable = None):
+                 patch_card: Callable = None, commit_writer: Optional[Callable] = None, defer_load: bool = False):
         self.adapter, self.owner, self.bot_name = adapter, owner, bot_name
         self.send, self.api, self.lark, self.clock, self.sleep = send, api, lark, clock, sleep
         self.transcribe, self.store, self.asks_dir = transcribe, Path(store), Path(asks_dir)
         self.registry_path, self.session_file, self.projects_root, self.log = (
             Path(registry_path or registry.PATH), session_file, Path(projects_root), log)
+        self._commit_writer = commit_writer
+        self._bg_lock = threading.Lock()
+        self._bg_closed = False
+        self._bg_threads = []
         self.images = images or attachments.images_of  # message id -> local paths of its pictures
+        self.download_images = attachments.download     # message id, keys -> local paths (with byte caps)
         self.image_refs = attachments.image_refs        # message id -> references a remote host fetches itself
         self.file_ref = attachments.file_ref            # message id -> its file as a reference (nothing downloaded)
         self.post_files = attachments.post_file_refs    # message id -> (files inside a post, refused), nothing downloaded
         self.download_file = attachments.download_file  # reference -> downloaded into router/inbox (local sessions)
         self.cleanup_test = testdirs.cleanup             # (folder, host) -> removes a finished test session's folder
         self.close_tab = testdirs.close_herdr_tab        # pane id -> closes the herdr tab a test session leaves
-        self.background = lambda fn: threading.Thread(target=fn, daemon=True).start()
+        self.background = self._spawn_bg
         self.style = None  # group_style.Style (avatar and Lark tags); set by bridge.py / server_bridge.py
         self.pending_images: Dict[str, tuple] = {}       # chat id -> (paths, when): the owner's, for the next task
         self.lock = threading.RLock()
@@ -358,7 +389,7 @@ class GroupManager:
         self.poster = levels.Poster(send, send_card, patch_card, owner=owner, root=self.store.parent / "grouplog",
                                     clock=clock, log=log)
         self.repeats = levels.repeats  # (notes, reply) -> the final reply only repeats this turn's notify.py posts
-        data = common.read_json(self.store, {})
+        data = {} if defer_load else (common.read_json(self.store, {}) or {})
         self.groups: Dict[str, dict] = data.get("groups", {})
         self.bot_open_id = data.get("bot_open_id", "")
         self.limiter = rules.BotLimiter(clock=clock)
@@ -377,19 +408,144 @@ class GroupManager:
         self.last_create = 0.0
         self.last_sync = 0.0
         self.warned = set()
+        if not defer_load and self._migrate_pending_all() and self.store.exists():
+            self.save()
+
+    def _spawn_bg(self, fn):
+        with self._bg_lock:
+            if self._bg_closed:
+                return None
+            self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
+            t = threading.Thread(target=fn, daemon=True)
+            self._bg_threads.append(t)
+            t.start()
+            return t
+
+    def load_snapshot(self, data: dict):
+        """Hydrate full groups.json state in memory (used by server promotion under the shared fence)."""
+        with self.lock:
+            data = data if isinstance(data, dict) else {}
+            groups_val = data.get("groups")
+            self.groups = dict(groups_val) if isinstance(groups_val, dict) else {}
+            self.bot_open_id = data.get("bot_open_id") or ""
+            self.limiter = rules.BotLimiter(clock=self.clock)
+            self.limiter.load(data.get("limiter"))
+            self.resumed_boot = data.get("resumed_boot")
+            self.resumed_herdr = data.get("resumed_herdr")
+            self.resume_history = list(data.get("resume_history") or [])
+            self._migrate_pending_all()
+
+    def set_owner(self, owner: str):
+        with self.lock:
+            self.owner = owner
+            if self.poster is not None:
+                self.poster.owner = owner
+        backend = getattr(getattr(self.adapter, "remote", None), "backend", None)
+        if backend is not None:
+            backend.owner = owner
+
+    def stop_and_join(self, timeout: float = 10.0) -> bool:
+        ok = True
+        eff = 10.0 if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + eff
+        with self._bg_lock:
+            self._bg_closed = True
+            threads = list(self._bg_threads)
+        if self.style is not None and hasattr(self.style, "stop_and_join"):
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                if self.style.stop_and_join(timeout=rem) is False:
+                    ok = False
+            except TypeError:
+                try:
+                    if self.style.stop_and_join() is False:
+                        ok = False
+                except Exception:
+                    ok = False
+            except Exception:
+                ok = False
+        backend = getattr(getattr(self.adapter, "remote", None), "backend", None)
+        if backend is not None and hasattr(backend, "stop_and_join"):
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                if backend.stop_and_join(timeout=rem) is False:
+                    ok = False
+            except TypeError:
+                try:
+                    if backend.stop_and_join() is False:
+                        ok = False
+                except Exception:
+                    ok = False
+            except Exception:
+                ok = False
+        cur = threading.current_thread()
+        for t in threads:
+            if t is not cur and t.ident is not None:
+                try:
+                    t.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if t.is_alive():
+                        ok = False
+                except Exception:
+                    ok = False
+        return ok
+
+    @staticmethod
+    def _migrate_pending_entry(entry) -> bool:
+        """Idempotently replace legacy plaintext `probe` with irreversible prefix digest metadata and strip any
+        untrusted `preview` derived from truncated legacy probes. Never promotes a prefix digest to
+        `prompt_full_sha256`."""
+        if not isinstance(entry, dict):
+            return False
+        changed = False
+        if "probe" in entry:
+            raw_probe = entry.pop("probe", None)
+            changed = True
+            if isinstance(raw_probe, str):
+                norm = remote_agent.normalize_prompt(raw_probe)
+                if (norm and not entry.get("prompt_full_sha256") and not entry.get("probe_sha256")
+                        and not entry.get("legacy_probe_sha256")):
+                    entry["legacy_probe_sha256"] = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+                    entry["legacy_probe_len"] = len(norm)
+            if "preview" in entry:
+                entry.pop("preview", None)
+        elif entry.get("legacy_probe_sha256") and "preview" in entry:
+            entry.pop("preview", None)
+            changed = True
+        return changed
+
+    @classmethod
+    def _migrate_pending_list(cls, pending) -> bool:
+        if not isinstance(pending, list):
+            return False
+        changed = False
+        for entry in pending:
+            if cls._migrate_pending_entry(entry):
+                changed = True
+        return changed
+
+    def _migrate_pending_all(self) -> bool:
+        changed = False
+        for g in self.groups.values():
+            if isinstance(g, dict) and self._migrate_pending_list(g.get("pending")):
+                changed = True
+        return changed
 
     # ------------------------------------------------------------ persistence
     def save(self):
         with self.lock:
+            self._migrate_pending_all()
             for key, tail in self.tails.items():
                 if key in self.groups:
                     self.groups[key]["offset"] = tail.offset
                     if getattr(tail, "fgen", None):
                         self.groups[key]["fgen"] = tail.fgen
-            common.write_json(self.store, {"groups": self.groups, "bot_open_id": self.bot_open_id,
-                                           "limiter": self.limiter.state(), "resumed_boot": self.resumed_boot,
-                                           "resumed_herdr": self.resumed_herdr,
-                                           "resume_history": self.resume_history})
+            payload = {"groups": self.groups, "bot_open_id": self.bot_open_id,
+                       "limiter": self.limiter.state(), "resumed_boot": self.resumed_boot,
+                       "resumed_herdr": self.resumed_herdr, "resume_history": self.resume_history}
+            if self._commit_writer is not None:
+                self._commit_writer(self.store, payload)
+            else:
+                common.write_json(self.store, payload)
 
     def active(self):
         return {k: g for k, g in self.groups.items() if g.get("status") == "active" and g.get("chat_id")}
@@ -447,10 +603,97 @@ class GroupManager:
                 path = agent.get("transcript") or info.get("transcript") or ""
                 if not path:  # codex / agy write it from the first prompt on: look again soon, not in a minute
                     self.last_sync = min(self.last_sync, self.clock() - SYNC_EVERY + 10)
-            found.append((key, {"name": name, "workspace_id": binding.workspace_id, "pane_id": binding.pane_id,
-                                "pid": binding.pid, "session_id": sid, "cwd": cwd, "kind": kind,
-                                "agent_status": agent.get("agent_status"), "remote": bool(agent.get("remote")),
-                                "bare": bool(agent.get("bare")), "transcript": path}, binding))
+            rec = {"name": name, "workspace_id": binding.workspace_id, "pane_id": binding.pane_id,
+                   "pid": binding.pid, "session_id": sid, "cwd": cwd, "kind": kind,
+                   "agent_status": agent.get("agent_status"), "remote": bool(agent.get("remote")),
+                   "bare": bool(agent.get("bare")), "transcript": path}
+            if not rec["remote"]:
+                snap = fdexec.process_snapshot(binding.pid)
+                my_host = socket.gethostname()
+                snap_comm = os.path.basename(str((snap or {}).get("comm") or "").strip())
+                snap_ok = bool(
+                    snap and snap.get("uid") == os.getuid()
+                    and isinstance(snap.get("process_start"), str) and snap["process_start"].strip()
+                    and snap_comm == kind
+                )
+                if kind == "claude":
+                    # Explicitly classify local Claude identity observation into three states:
+                    # "conflict" (explicit contradiction across observed evidence), "unknown" (missing/unverifiable
+                    # live snapshot), or "consistent" (live snapshot valid AND all observed evidence consistent).
+                    info_sid = (info.get("sessionId").strip() if isinstance(info, dict)
+                                and isinstance(info.get("sessionId"), str) and info["sessionId"].strip() else None)
+                    binding_sid = (binding.native_session_value.strip() if binding.native_session_kind == "id"
+                                   and isinstance(binding.native_session_value, str)
+                                   and binding.native_session_value.strip() else None)
+                    agent_sess = agent.get("agent_session")
+                    hook_sid = (agent_sess.get("value").strip() if isinstance(agent_sess, dict)
+                                and agent_sess.get("agent") == "claude" and agent_sess.get("kind") == "id"
+                                and isinstance(agent_sess.get("value"), str) and agent_sess["value"].strip()
+                                else None)
+                    hook_src = agent_sess.get("source") if isinstance(agent_sess, dict) else None
+                    trusted_hook_sid = (hook_sid if hook_sid and isinstance(hook_src, str)
+                                        and hook_src in ALLOWED_HOOK_SOURCES else None)
+                    observed_sids = {s for s in (info_sid, binding_sid, hook_sid) if s}
+                    sid_conflict = len(observed_sids) > 1
+                    agent_sess_conflict = (isinstance(agent_sess, dict)
+                                           and agent_sess.get("agent") not in (None, "claude"))
+                    meta_conflict = bool(snap_ok and info and identity.native_session_metadata_conflicts(
+                        info, binding.pid, snap, my_host))
+                    if sid_conflict or meta_conflict or agent_sess_conflict:
+                        conflict_sources = []
+                        if info:
+                            conflict_sources.append("native")
+                        if binding_sid:
+                            conflict_sources.append("binding")
+                        if trusted_hook_sid:
+                            conflict_sources.extend(("trusted_hook", "hook"))
+                        elif hook_sid:
+                            conflict_sources.append("hook")
+                        if agent_sess_conflict:
+                            conflict_sources.append("agent_session")
+                        rec["identity_state"] = "conflict"
+                        rec["identity_conflict"] = {
+                            "host": my_host,
+                            "pid": binding.pid,
+                            "process_start": snap["process_start"] if snap_ok else None,
+                            "reason": "session_id_conflict" if sid_conflict else "metadata_conflict",
+                            "sources": sorted(set(conflict_sources)),
+                        }
+                    elif not snap_ok:
+                        rec["identity_state"] = "unknown"
+                    else:
+                        rec["identity_state"] = "consistent"
+                        rec["host"] = my_host
+                        rec["process_start"] = snap["process_start"]
+                        rec["comm"] = snap_comm
+                        hook_proven = bool(
+                            trusted_hook_sid
+                            and binding_sid == trusted_hook_sid
+                            and sid == trusted_hook_sid
+                        )
+                        native_proven = bool(info) and identity.native_session_has_lifecycle_proof(
+                            info, binding.pid, snap, my_host, expected_sid=sid)
+                        # Only positively trusted, allowlist-verified evidence satisfies conflict-resolution channels.
+                        # Untrusted/missing-source agent_session replacements never satisfy hook/trusted_hook/binding.
+                        consistent_sources = []
+                        if info and info_sid and not meta_conflict and info_sid == sid:
+                            consistent_sources.append("native")
+                        if hook_proven:
+                            consistent_sources.extend(("trusted_hook", "hook", "binding", "agent_session"))
+                        elif binding_sid and not isinstance(agent_sess, dict) and binding_sid == sid:
+                            consistent_sources.append("binding")
+                        rec["identity_consistent_sources"] = sorted(set(consistent_sources))
+                        if hook_proven or native_proven:
+                            rec["identity_provenance"] = "herdr_hook" if hook_proven else "native_lifecycle"
+                elif snap_ok:
+                    rec["identity_state"] = "consistent"
+                    rec["host"] = my_host
+                    rec["process_start"] = snap["process_start"]
+                    rec["comm"] = snap_comm
+                    rec["identity_provenance"] = "herdr_foreground"
+                else:
+                    rec["identity_state"] = "unknown"
+            found.append((key, rec, binding))
         return found
 
     def sync(self, force: bool = False) -> None:
@@ -548,7 +791,7 @@ class GroupManager:
         old_state, new_state = (state_dir / (re.sub(r"[^\w.-]", "_", n) + ".json") for n in (old_name, new_name))
         if old_state.exists() and not new_state.exists():
             old_state.rename(new_state)
-        name = f"{new_name} · {title}"[:60] if title else new_name[:60]
+        name = common.redact(f"{new_name} · {title}" if title else new_name)[:60]
         ok, _, err = self.api("PUT", f"/open-apis/im/v1/chats/{g['chat_id']}", data={"name": name})
         if ok:
             g["group_name"] = name
@@ -569,7 +812,67 @@ class GroupManager:
             argv = argv_of(rec["pid"])  # kept so that after a Mac restart it starts again the same way
             if argv:
                 g["start_argv"], g["argv_pid"] = argv, rec["pid"]
+        prev_pid, prev_start = g.get("pid"), g.get("process_start")
         g.update({k: rec[k] for k in ("pane_id", "pid", "workspace_id", "agent_status")})
+        g.pop("identity_state", None)
+        g.pop("identity_consistent_sources", None)
+        if not rec.get("remote"):
+            state = rec.get("identity_state")
+            if state == "conflict" or rec.get("identity_conflict"):
+                for k in ("host", "process_start", "comm", "identity_provenance"):
+                    g.pop(k, None)
+                new_c = dict(rec["identity_conflict"])
+                old_c = g.get("identity_conflict")
+                same_old = (isinstance(old_c, dict)
+                            and old_c.get("host") == new_c.get("host")
+                            and old_c.get("pid") == new_c.get("pid"))
+                if same_old:
+                    merged_sources = sorted(set(old_c.get("sources") or ()) | set(new_c.get("sources") or ()))
+                    if merged_sources:
+                        new_c["sources"] = merged_sources
+                    # Keep prior live-token conflict start if this conflict observation lacked a snapshot.
+                    if not new_c.get("process_start") and old_c.get("process_start"):
+                        new_c["process_start"] = old_c["process_start"]
+                g["identity_conflict"] = new_c
+            elif state == "unknown":
+                # Unverifiable process snapshot is NOT resolution evidence: retain any unresolved conflict and revoke
+                # positive provenance until a consistent verified observation is obtained.
+                for k in ("host", "process_start", "comm", "identity_provenance"):
+                    g.pop(k, None)
+            elif state == "consistent":
+                old_c = g.get("identity_conflict")
+                old_start = old_c.get("process_start") if isinstance(old_c, dict) else None
+                new_start = rec.get("process_start")
+                confirmed_new_lifecycle = bool(
+                    isinstance(old_c, dict)
+                    and (old_c.get("host") != rec.get("host")
+                         or old_c.get("pid") != rec.get("pid")
+                         or (old_start and new_start and old_start != new_start))
+                )
+                same_conflict_lifecycle = isinstance(old_c, dict) and not confirmed_new_lifecycle
+                if same_conflict_lifecycle:
+                    default_sources = ("native",) if old_c.get("reason") == "metadata_conflict" else ("native", "hook")
+                    required_sources = set(old_c.get("sources") or default_sources)
+                else:
+                    required_sources = set()
+                observed_sources = set(rec.get("identity_consistent_sources") or ())
+                if same_conflict_lifecycle and not required_sources.issubset(observed_sources):
+                    # Same live lifecycle missing one or more original conflict evidence channels: retain conflict.
+                    for k in ("host", "process_start", "comm", "identity_provenance"):
+                        g.pop(k, None)
+                else:
+                    g.pop("identity_conflict", None)
+                    if (prev_pid != rec.get("pid") or prev_start != rec.get("process_start")
+                            or not rec.get("identity_provenance")):
+                        for k in ("host", "process_start", "comm", "identity_provenance"):
+                            g.pop(k, None)
+                    if rec.get("identity_provenance"):
+                        for k in ("host", "process_start", "comm", "identity_provenance"):
+                            if rec.get(k):
+                                g[k] = rec[k]
+            else:
+                for k in ("host", "process_start", "comm", "identity_provenance"):
+                    g.pop(k, None)
         g["kind"] = rec.get("kind") or g.get("kind") or "claude"
         if rec.get("remote"):
             g["remote"] = True
@@ -604,7 +907,7 @@ class GroupManager:
         kind = g.get("kind") or "claude"
         if kind != "claude":
             shown += f"（{kind}）"  # the group name says which agent it is
-        name = f"{shown} · {title}" if title else shown
+        name = common.redact(f"{shown} · {title}" if title else shown)
         seed = uuid.uuid5(uuid.NAMESPACE_URL, f"lark-cc-bridge:{key}:{g.get('session_id')}").hex
         ok, data, err = self.api("POST", "/open-apis/im/v1/chats",
                                  params={"uuid": seed[:50], "set_bot_manager": True, "user_id_type": "open_id"},
@@ -696,6 +999,80 @@ class GroupManager:
             raise AdapterError("not_bound")
         return common.redact(self.adapter.read(binding, lines))
 
+    def _is_owner_event(self, ev: dict) -> bool:
+        return ev.get("sender_type") == "user" and ev.get("sender_id") == self.owner
+
+    def _handle_decision(self, g: dict, d: rules.Decision, ev: dict, caught_up: str = "", *,
+                         blocked: bool = False) -> Optional[str]:
+        """Centralized authorization, catch-up replay and remote-input gate for group events."""
+        is_owner = self._is_owner_event(ev)
+        if d.kind in ("ignore", "reject"):
+            return None
+        if not d.human and d.kind != "task":
+            return "机器人只能派文字任务，不能按键、选菜单或发斜杠命令。"
+        if not is_owner and rules.is_owner_only(d, blocked=blocked):
+            return "菜单选择和审批只有群主本人能用。" if d.kind == "keys" and d.command == "choose" else "这个命令只有群主本人能用。"
+        gone = (d.kind == "command" and d.command == "exit" and g.get("missing_told") and not caught_up
+                and self.key_of(g) not in self.bindings and is_owner)
+        if g.get("remote") and not gone:
+            refusal = self._remote_gate(g, d, caught_up, is_owner=is_owner)
+            if refusal:
+                return refusal
+        if caught_up:
+            refusal = rules.catchup_refusal(d, remote=bool(g.get("remote")))
+            if refusal:
+                return refusal
+        return None
+
+    def _send_keys(self, key, g, binding, keys, *, owner: bool, require_blocked: bool = False,
+                   allow_system: bool = False):
+        """Execution-boundary gate for terminal keystrokes."""
+        if not allow_system and not owner:
+            raise AdapterError("owner_required")
+        if self.bindings.get(key) is not binding:
+            raise AdapterError("agent_identity_changed")
+        if g.get("remote") and not allow_system and not input_open(g):
+            raise AdapterError("remote_read_only")
+        if require_blocked and self.adapter.status(binding) != "blocked":
+            raise AdapterError("not_in_menu")
+        if require_blocked:
+            return _call_opt(self.adapter.send_keys, binding, keys, human=True, require_blocked=True)
+        return self.adapter.send_keys(binding, keys, human=True)
+
+    def _post_has_attachments(self, ev: dict) -> bool:
+        """Metadata-only check (zero downloads) for whether a post message carries images or files."""
+        if ev.get("message_type") != "post":
+            return False
+        if rules.has_image_placeholder(ev.get("content") or ""):
+            return True
+        mid = ev.get("message_id")
+        if not mid:
+            return False
+        if self.image_refs is attachments.image_refs and self.post_files is attachments.post_file_refs:
+            try:
+                item = attachments.message(mid, self.api)
+            except Exception:
+                return False
+            content = attachments._content(item)
+            return bool(attachments.image_keys(item.get("msg_type"), content) or content.get("files"))
+        try:
+            refs, refused = _call_opt(self.post_files, mid, api=self.api, owner=self.owner)
+            if refs or refused:
+                return True
+        except attachments.Refused:
+            return True
+        except Exception:
+            pass
+        try:
+            irefs = _call_opt(self.image_refs, mid, api=self.api, owner=self.owner)
+            if irefs:
+                return True
+        except attachments.Refused:
+            return True
+        except Exception:
+            pass
+        return False
+
     # ------------------------------------------------------------ incoming group messages
     def handle(self, ev: dict, caught_up: str = "") -> bool:
         """True if the event belongs to one of our groups (handled or deliberately ignored)."""
@@ -707,20 +1084,31 @@ class GroupManager:
         if ev.get("sender_id") != self.bot_open_id:
             self.poster.reset(g["chat_id"])  # someone spoke: the next record line starts a new card
         humans, names = self.humans(g["chat_id"])
+        is_owner = self._is_owner_event(ev)
         d = rules.decide(ev, owner=self.owner, bot_open_id=self.bot_open_id, bot_name=self.bot_name,
                          humans_in_group=humans)
         if d.kind == "ignore":
             self.log(f"group {key}: ignored ({d.reason})")
             return True
-        self.log(f"group {key}: {d.kind} {d.command} from {'owner' if d.owner else 'human' if d.human else 'bot'}")
+        self.log(f"group {key}: {d.kind} {d.command} from {'owner' if is_owner else 'human' if d.human else 'bot'}")
         prefix = caught_up
         if d.kind == "reject":
             self._post(g, prefix + d.reason)
+            return True
+        if not is_owner and self._post_has_attachments(ev):
+            self._post(g, prefix + "只有群主本人可以在群里发送图片或文件，这条没有下载，也没有交给会话。")
+            return True
+        refusal = self._handle_decision(g, d, ev, caught_up, blocked=False)
+        if refusal:
+            self._post(g, prefix + refusal)
             return True
         binding = self.bindings.get(key)
         files = None  # pictures going to a remote host with this task
         try:
             if d.kind == "voice":
+                if not is_owner:
+                    self._post(g, prefix + "语音只接受群主本人。")
+                    return True
                 if not self.transcribe:
                     self._post(g, "语音转写没有配置，请发文字。")
                     return True
@@ -730,10 +1118,7 @@ class GroupManager:
                     return True
                 self._post(g, f"听到的是：「{heard}」")
                 d = rules.Decision("task", text=heard, human=True, owner=True, mention_back=ev.get("sender_id"))
-            gone = (d.kind == "command" and d.command == "exit" and g.get("missing_told") and not caught_up
-                    and key not in self.bindings and d.owner)  # nothing is written: the group is just closed
-            if g.get("remote") and not gone:
-                refusal = self._remote_gate(g, d, caught_up)
+                refusal = self._handle_decision(g, d, ev, caught_up, blocked=False)
                 if refusal:
                     self._post(g, prefix + refusal)
                     return True
@@ -744,7 +1129,7 @@ class GroupManager:
                 self._on_file(g, ev, prefix)
                 return True
             if d.kind == "command":
-                return self._command(key, g, binding, d, ev, prefix) or True
+                return self._command(key, g, binding, d, ev, prefix, caught_up=caught_up) or True
             if not binding and g.get("restarting") and self.clock() - g["restarting"] < RESTART_GRACE:
                 self._post(g, prefix + self._wait_text(g, "会话正在重开（切换模型或推理强度），这条没有打进去，过十几秒再发。"))
                 return True
@@ -755,19 +1140,31 @@ class GroupManager:
                 self._post(g, prefix + self._wait_text(g, "会话暂时没有绑定到终端（可能刚换了 pane），稍后再发。"))
                 return True
             status = self.adapter.status(binding)
-            if d.kind == "keys" and d.command == "choose" and status != "blocked":
-                d = rules.Decision("task", text=d.text or d.keys[0], human=d.human, owner=d.owner,
-                                   mention_back=d.mention_back)  # no menu on screen: "2" is just an answer
-            if d.kind == "keys":
-                if d.command == "choose":
-                    self._choose(key, g, binding, d.keys[0], d, ev, prefix)
+            if d.kind == "keys" and d.command == "choose":
+                if status != "blocked":
+                    d = rules.Decision("task", text=d.text or d.keys[0], human=d.human, owner=is_owner,
+                                       mention_back=d.mention_back)  # no menu on screen: "2" is just an answer
+                    refusal = self._handle_decision(g, d, ev, caught_up, blocked=False)
+                    if refusal:
+                        self._post(g, prefix + refusal)
+                        return True
+                else:
+                    refusal = self._handle_decision(g, d, ev, caught_up, blocked=True)
+                    if refusal:
+                        self._post(g, prefix + refusal)
+                        return True
+                    self._choose(key, g, binding, d.keys[0], d, ev, prefix, caught_up=caught_up)
                     return True
-                self.adapter.send_keys(binding, d.keys, human=d.human)
+            if d.kind == "keys":
+                if not is_owner or caught_up:
+                    self._post(g, prefix + ("按键操作只有群主本人能用。" if not is_owner else "补收消息不执行按键操作。"))
+                    return True
+                self._send_keys(key, g, binding, d.keys, owner=is_owner)
                 self._menu_answered(g)
                 self._react(ev.get("message_id"))
                 return True
             if d.kind == "type":
-                self._type_in_menu(key, g, binding, d, ev)
+                self._type_in_menu(key, g, binding, d, ev, prefix, caught_up=caught_up)
                 return True
             # task
             if not d.human:
@@ -781,11 +1178,18 @@ class GroupManager:
                     self.save()
                     return True
             if status == "blocked":
+                if not is_owner:
+                    if d.human:
+                        self._post(g, f"{prefix}会话正在等待审批/选择，只有群主本人可以操作，这条没有打进去。")
+                    return True
+                if caught_up:
+                    self._post(g, f"{prefix}会话正在等待审批/选择，补收消息不自动确认菜单，请确认当前状态后重新操作。")
+                    return True
                 screen = self.adapter.read(binding, 45)
                 labels = menu_labels(screen)
-                digit = menu_answer(d.text, labels) if d.human else None
+                digit = menu_answer(d.text, labels)
                 if digit:
-                    self._choose(key, g, binding, digit, d, ev, prefix, screen=screen)
+                    self._choose(key, g, binding, digit, d, ev, prefix, screen=screen, caught_up=caught_up)
                 elif labels:
                     listing = "  ".join(f"{i}. {label}" for i, label in enumerate(labels, 1))
                     self._post(g, f"{prefix}它停在选项上，没看懂要选哪一项，这条没有打进去。请回「@机器人 数字」：{listing}")
@@ -793,18 +1197,35 @@ class GroupManager:
                     self._post_menu(key, g, force=True)
                 return True
             text = d.text
-            if not d.owner:
+            if not is_owner:
                 who = names.get(ev.get("sender_id")) or ("机器人" if not d.human else "同事")
                 text = f"【来自 {who}】{text}"
             if d.human and ev.get("reply_to"):  # a reply quoting a card or message: its text goes along, as reference
                 text += "\n\n" + quoted.quote_of(ev["reply_to"], self.api, who="群里", limit=self.QUOTE_LIMIT,
                                                    log=self.log)
-            text, files = self._with_images(g, ev, d, text, prefix)
+            try:
+                text, files = self._with_images(g, ev, d, text, prefix)
+            except _AttachmentRefused as exc:
+                self._post(g, prefix + str(exc))
+                return True
             self._deliver(key, g, binding, text, origin="group", mention=d.mention_back,
                           message_id=ev.get("message_id"), busy=(status == "working"), notice=prefix, files=files)
         except AdapterError as exc:
             if exc.code == "model_command_refused":
                 self._post(g, prefix + "换模型或推理强度请直接发 /model、/effort（不用 @，仅群主）。")
+                return True
+            if exc.code == "not_in_menu":
+                self._post(g, prefix + "现在没有停在菜单上，这项操作只能在菜单确认界面使用，这条没有打进去。")
+                return True
+            if exc.code in ("control_characters", "shell_mode_refused", "slash_command_refused"):
+                self._post(g, prefix + rules._type_rejection_reason(exc.code) if exc.code != "control_characters"
+                           else prefix + "内容包含不允许的控制字符，这条没有打进去。")
+                return True
+            if exc.code == "owner_required":
+                self._post(g, prefix + "这项操作只有群主本人能用，这条没有打进去。")
+                return True
+            if exc.code.startswith("delivery_unknown:") and not g.get("remote"):
+                self._post(g, prefix + f"⚠️ 不确定这条操作有没有生效（{exc.code.split(':', 1)[1]}）。请先发 /screen 看一下，别急着重发。")
                 return True
             if g.get("remote"):
                 kept = ""
@@ -820,15 +1241,34 @@ class GroupManager:
 
     def _deliver(self, key, g, binding, text, *, origin, mention=None, message_id=None, busy=False, notice="",
                  label="", files=None, who="群主"):
-        text = rules.shell_safe(text)
-        if (text.strip().split(None, 1) or [""])[0].lower() in ("/model", "/effort"):
-            raise AdapterError("model_command_refused")  # Claude Code's own: it would change every new session too
+        try:
+            text = remote_agent.sanitize_terminal_text(text, action="prompt")
+        except ValueError as exc:
+            code = str(exc)
+            raise AdapterError("invalid_prompt" if code == "empty_text" else code) from None
+        if g.get("status") != "active" or self.bindings.get(key) is not binding:
+            raise AdapterError("agent_identity_changed")
+        if g.get("remote") and not input_open(g):
+            raise AdapterError("remote_read_only")
         tail = self.tails.get(key)
         start = tail.offset if tail else None
         # files: local pictures for a remote host (they travel with the prompt); local sessions get paths in the text
         result = self.adapter.prompt(binding, text, files=files, who=who) if files else self.adapter.prompt(binding, text)
-        g.setdefault("pending", []).append({"probe": " ".join(text.split())[:60], "origin": origin,
-                                            "mention": mention, "label": label, "at": int(self.clock())})
+        full_h, probe_h = remote_agent.prompt_digests(text)
+        if isinstance(result, dict):
+            if isinstance(result.get("prompt_full_sha256"), str) and len(result["prompt_full_sha256"]) == 64:
+                full_h = result["prompt_full_sha256"]
+            if isinstance(result.get("probe_sha256"), str) and len(result["probe_sha256"]) == 64:
+                probe_h = result["probe_sha256"]
+        g.setdefault("pending", []).append({
+            "prompt_full_sha256": full_h,
+            "probe_sha256": probe_h,
+            "preview": _first_line(" ".join(common.redact(text).split()), 50),
+            "origin": origin,
+            "mention": mention,
+            "label": label,
+            "at": int(self.clock()),
+        })
         g["pending"] = g["pending"][-20:]
         self.save()
         if busy:
@@ -842,8 +1282,7 @@ class GroupManager:
                               "别急着重发。")
             return
         if g.get("transcript") and start is not None:
-            threading.Thread(target=self._confirm, args=(g, Path(g["transcript"]), start, text, message_id),
-                             daemon=True).start()
+            self._spawn_bg(lambda: self._confirm(g, Path(g["transcript"]), start, text, message_id))
 
     def _confirm(self, g, path, start, text, message_id, wait=8.0):
         probe_tail = transcript.Tail(path, start)
@@ -860,17 +1299,41 @@ class GroupManager:
                 return False
             self.sleep(1)
 
-    def _type_in_menu(self, key, g, binding, d, ev):
+    def _type_in_menu(self, key, g, binding, d, ev, prefix="", caught_up=""):
+        is_owner = self._is_owner_event(ev)
+        if not is_owner or caught_up:
+            raise AdapterError("owner_required")
+        try:
+            text = remote_agent.sanitize_terminal_text(d.text, action="type")
+        except ValueError as exc:
+            code = str(exc)
+            raise AdapterError("invalid_prompt" if code == "empty_text" else code) from None
+        if self.bindings.get(key) is not binding:
+            raise AdapterError("agent_identity_changed")
+        if self.adapter.status(binding) != "blocked":
+            raise AdapterError("not_in_menu")
         screen = self.adapter.read(binding, 45)
         m = re.search(r"(\d)[.)]\s*Type something", screen)
-        if self.adapter.status(binding) == "blocked" and m:
-            self.adapter.send_keys(binding, [m.group(1)], human=d.human)
+        if m:
+            self._send_keys(key, g, binding, [m.group(1)], owner=is_owner, require_blocked=True)
             self.sleep(0.6)
-        self.adapter.type_text(binding, d.text, human=d.human)
+            if self.bindings.get(key) is not binding:
+                raise AdapterError("delivery_unknown:agent_identity_changed")
+            if self.adapter.status(binding) != "blocked":
+                raise AdapterError("delivery_unknown:left_menu_before_type")
+        self.adapter.type_text(binding, text, human=True)
         self._menu_answered(g)
         self._react(ev.get("message_id"))
 
-    def _command(self, key, g, binding, d, ev, prefix):
+    def _command(self, key, g, binding, d, ev, prefix, caught_up=""):
+        if not self._is_owner_event(ev):
+            self._post(g, prefix + "这个命令只有群主本人能用。")
+            return
+        if caught_up:
+            refusal = rules.catchup_refusal(d, remote=bool(g.get("remote")))
+            if refusal:
+                self._post(g, prefix + refusal)
+                return
         cmd = d.command
         if cmd == "help":
             self._post(g, self._help(g))
@@ -902,7 +1365,8 @@ class GroupManager:
                 return
             try:
                 res = self.adapter.clear_draft(binding)
-                self._post(g, prefix + f"已清掉输入框里的草稿：「{res.get('dropped') or ''}」。现在可以重新发了。")
+                dropped = common.redact(res.get("dropped") or "")
+                self._post(g, prefix + f"已清掉输入框里的草稿：「{dropped}」。现在可以重新发了。")
             except AdapterError as exc:
                 reason = exc.code.split(":", 1)[-1]
                 self._post(g, prefix + ("输入框是空的，不用清。" if reason == "no_draft" else remote_error_text(exc.code)))
@@ -1025,12 +1489,12 @@ class GroupManager:
         if cmd == "model":
             model = remote_agent.kind_resolve_model(kind, arg)
             if not model:
-                self._post(g, f"{prefix}不认识的模型「{arg[:40]}」。\n{self._switch_options(g)}")
+                self._post(g, f"{prefix}不认识的模型「{common.redact(arg)[:40]}」。\n{self._switch_options(g)}")
                 return
         else:
             allowed = remote_agent.kind_efforts(kind, model)
             if arg.lower() not in allowed:
-                self._post(g, f"{prefix}推理强度只能是 {'、'.join(allowed)}，「{arg[:40]}」不行。")
+                self._post(g, f"{prefix}推理强度只能是 {'、'.join(allowed)}，「{common.redact(arg)[:40]}」不行。")
                 return
             effort = arg.lower()
         if kind != "claude" and effort and effort not in remote_agent.kind_efforts(kind, model):
@@ -1150,7 +1614,7 @@ class GroupManager:
             except OSError:
                 pass
             self.save()
-        self.log(f"group {key}: moved to herdr ({res.get('pane')}): {res.get('command')}")
+        self.log(f"group {key}: moved to herdr ({res.get('pane')}): {common.redact(res.get('command') or '')}")
         how = "用原会话号接回了" if res.get("resumed") else "它还没跑过一轮，没有可接回的记录，按原来的参数新开了一个同名会话"
         self._post(g, f"✅ 已搬到 {g.get('workspace_id')} 的 herdr（窗格 {res.get('pane')}）：ssh 窗口里的旧进程已经结束，"
                       f"{how}。还是这个群；要在群里派活，发 /input on。", level=levels.RECORD)
@@ -1360,7 +1824,7 @@ class GroupManager:
             note, self.up_note = self.up_note, None
             self.send("\n".join(([note] if note else []) + [
                 f"⚠️ {what}。半小时内已经自动接回过 {RESUME_LIMIT} 次，这次停了自动接回：{names}。"
-                "各自的群里写了手动接回的命令。herdr 可能在反复重启，先看看 ~/work/lark-cc-bridge/router/herdr-server.out。"]),
+                f"各自的群里写了手动接回的命令。herdr 可能在反复重启，先看看 {HERE / 'herdr-server.out'}。"]),
                 user_id=self.owner)
             return
         self.resume_history.append(int(now))
@@ -1439,14 +1903,21 @@ class GroupManager:
         g.pop("menu_at", None)
         g.pop("menu_reposts", None)
 
-    def _choose(self, key, g, binding, digit, d, ev, prefix="", screen=None):
-        screen = screen if screen is not None else self.adapter.read(binding, 45)
+    def _choose(self, key, g, binding, digit, d, ev, prefix="", screen=None, caught_up=""):
+        is_owner = self._is_owner_event(ev)
+        if not is_owner or caught_up:
+            raise AdapterError("owner_required")
+        if self.bindings.get(key) is not binding:
+            raise AdapterError("agent_identity_changed")
+        if self.adapter.status(binding) != "blocked":
+            raise AdapterError("not_in_menu")
+        screen = self.adapter.read(binding, 45)
         keys = choice_keys(screen, digit)
         if not keys:
             self._post(g, f"{prefix}菜单里没有第 {digit} 项。")
             return
         labels = menu_labels(screen)
-        self.adapter.send_keys(binding, keys, human=d.human)
+        self._send_keys(key, g, binding, keys, owner=is_owner, require_blocked=True)
         self._menu_answered(g)
         self._react(ev.get("message_id"))
         label = labels[int(digit) - 1] if int(digit) <= len(labels) else ""
@@ -1626,16 +2097,61 @@ class GroupManager:
     def key_of(self, g):
         return next((k for k, v in self.groups.items() if v is g), None)
 
+    @staticmethod
+    def _legacy_pending_matches(p: dict, turn_probes: set, turn_norms: list) -> bool:
+        lh = p.get("legacy_probe_sha256")
+        if not isinstance(lh, str) or len(lh) != 64:
+            return False
+        if lh in turn_probes:
+            return True
+        ln = p.get("legacy_probe_len")
+        if isinstance(ln, int) and not isinstance(ln, bool) and 1 <= ln <= 200:
+            for norm in turn_norms:
+                if len(norm) >= ln and hashlib.sha256(norm[:ln].encode("utf-8")).hexdigest() == lh:
+                    return True
+        return False
+
     def _post_turn(self, key, g, turn: transcript.Turn):
         pending = g.get("pending") or []
+        self._migrate_pending_list(pending)
+        turn_digests = (list(turn.prompt_digests) if getattr(turn, "prompt_digests", None)
+                        else [remote_agent.prompt_digests(pr) for pr in turn.prompts])
+        turn_fulls = [f for f, _ in turn_digests if isinstance(f, str) and len(f) == 64]
+        turn_probes = [pr for _, pr in turn_digests if isinstance(pr, str) and len(pr) == 64]
+        turn_norms = [remote_agent.normalize_prompt(pr) for pr in turn.prompts if pr]
         match = None
-        for p in pending:
-            if any(p["probe"] and p["probe"] in " ".join((pr or "").split()) for pr in turn.prompts):
-                match = p
-                break
+        ambiguous = False
+        # 1) Exact full-prompt SHA-256 match first (FIFO for duplicate identical prompts).
+        if turn_fulls:
+            full_set = set(turn_fulls)
+            for p in pending:
+                if p.get("prompt_full_sha256") in full_set:
+                    match = p
+                    break
+        # 2) Unified candidate set across compatible modern prefix-only entries AND migrated legacy entries.
+        #    Candidates already ruled out by a conflicting prompt_full_sha256 on both sides are excluded.
+        if match is None and (turn_probes or turn_norms):
+            probe_set = set(turn_probes)
+            candidates = []
+            for p in pending:
+                p_full = p.get("prompt_full_sha256")
+                p_probe = p.get("probe_sha256")
+                if p_probe:
+                    if turn_fulls and p_full:
+                        continue  # both sides carry full digests and already disagreed in full-hash pass
+                    if p_probe in probe_set:
+                        candidates.append(p)
+                elif p.get("legacy_probe_sha256"):
+                    if self._legacy_pending_matches(p, probe_set, turn_norms):
+                        candidates.append(p)
+            if len(candidates) == 1:
+                match = candidates[0]
+            elif len(candidates) > 1:
+                ambiguous = True
+                self.log(f"group {key}: ambiguous pending attribution match ({len(candidates)} candidates); leaving unattributed")
         if match:
             pending.remove(match)
-        preview = " ".join((turn.prompt or "").split())
+        preview = " ".join(common.redact(turn.prompt or "").split())
         preview = _first_line(re.sub(r"^Lark 前台转达用户原话：", "", preview), 50)
         label, mention = "", None
         if match and match["origin"] == "group":
@@ -1645,11 +2161,11 @@ class GroupManager:
                 f"↪ Lark 前台派来：{preview}\n\n"
         elif match and match["origin"] == "netretry":
             label = "↪ 网络恢复后续上：\n\n"
-        elif turn.origin == "peer":
+        elif not ambiguous and turn.origin == "peer":
             label = f"↪ 某会话发来：{preview}\n\n"
-        elif turn.prompt is not None:
+        elif not ambiguous and turn.prompt is not None:
             label = f"↪ 终端输入：{preview}\n\n"
-        reply = turn.reply or "（这一轮没有文字回复）"
+        reply = common.redact(turn.reply or "") or "（这一轮没有文字回复）"
         if len(reply) > REPLY_LIMIT:
             reply = reply[:REPLY_LIMIT] + "\n\n……（太长已截断，完整内容在终端里）"
         g["last_reply"] = reply[:4000]
@@ -1753,8 +2269,10 @@ class GroupManager:
                 if frontdesk:
                     summary, full = frontdesk_summary(text, req.get("quote"))
                 else:
-                    summary = f"【来自 {sender}】{'（仅通知）' if req.get('info') else ''}{_first_line(text)}"
-                    full = text if len(text) > len(_first_line(text)) else None
+                    safe_text = common.redact(text)
+                    first = _first_line(safe_text)
+                    summary = f"【来自 {common.redact(sender)}】{'（仅通知）' if req.get('info') else ''}{first}"
+                    full = safe_text if len(safe_text) > len(first) else None
                 self._post(g, summary + clip, level=levels.RECORD, summary=summary + clip,
                            full=(full + clip) if full else None)
                 req["announced"] = True
@@ -1824,7 +2342,7 @@ class GroupManager:
             self._post(g, "（用户经前台要求关闭这个会话，但它是只出不进的远端会话，没有动它的终端。"
                           "要关的话群主发 /input on 再发 /exit，或者在服务器上自己退出。）", level=levels.RECORD)
             return "refused:remote_read_only"
-        quote = (req.get("quote") or "").strip()
+        quote = common.redact((req.get("quote") or "").strip())
         self._post(g, "🛑 用户在私信里让前台关闭这个会话" + (f"，原话：「{quote[:300]}」" if quote else "") +
                    "。现在退出它并解散这个群。", level=levels.RECORD)
         try:
@@ -1866,10 +2384,68 @@ class GroupManager:
             self._post(g, remote_error_text(exc.code), level=levels.RECORD)
             return f"failed:{exc.code}"
 
+    def _peek_pending(self, g):
+        """(unexpired pending items, staged local byte total) without popping."""
+        old, when = self.pending_images.get(g["chat_id"], ([], 0))
+        fresh = list(old) if self.clock() - when < attachments.GROUP_WAIT else []
+        staged = sum(attachments.item_size(it) for it in fresh)
+        return fresh, staged
+
+    @staticmethod
+    def _cleanup_downloaded(items) -> None:
+        paths = []
+        for it in items or []:
+            p = it.get("path") if isinstance(it, dict) else (it if isinstance(it, str) else None)
+            if p and attachments.in_inbox(p):
+                paths.append(Path(p))
+        attachments._unlink_all(paths)
+
     def _on_image(self, g, ev, prefix=""):
+        if not self._is_owner_event(ev):
+            return
         remote = bool(g.get("remote"))
+        cap = attachments.MAX_REMOTE_FILES if remote else attachments.MAX_ATTACHMENTS
+        fresh, staged = self._peek_pending(g)
+        mid = ev.get("message_id")
         try:  # remote: only the image keys are read here; the server downloads the picture from Lark itself
-            items = (self.image_refs if remote else self.images)(ev.get("message_id"))
+            if remote:
+                items = _call_opt(self.image_refs, mid, api=self.api, owner=self.owner)
+                if items and len(fresh) + len(items) > cap:
+                    self._post(g, prefix + attachments.reason_text("too_many_files"))
+                    return
+            elif self.images is attachments.images_of:
+                refs = attachments.image_refs(mid, api=self.api, owner=self.owner)
+                if not refs:
+                    self._post(g, prefix + "图片没下载下来，没有交给会话。请再发一次，或者用文字描述。")
+                    return
+                if len(fresh) + len(refs) > cap:
+                    self._post(g, prefix + attachments.reason_text("too_many_files"))
+                    return
+                remaining = attachments.TOTAL_ATTACH_CAP - staged
+                items = self.download_images(mid, [r["file_key"] for r in refs], remaining_bytes=remaining)
+            else:
+                if len(fresh) >= cap:
+                    self._post(g, prefix + attachments.reason_text("too_many_files"))
+                    return
+                remaining = attachments.TOTAL_ATTACH_CAP - staged
+                items = _call_opt(self.images, mid, owner=self.owner, remaining_bytes=remaining)
+                if items:
+                    if len(fresh) + len(items) > cap:
+                        self._cleanup_downloaded(items)
+                        self._post(g, prefix + attachments.reason_text("too_many_files"))
+                        return
+                    sizes = [attachments.item_size(p) for p in items]
+                    if any(s > attachments.IMAGE_CAP for s in sizes):
+                        self._cleanup_downloaded(items)
+                        self._post(g, prefix + attachments.reason_text("image_too_large"))
+                        return
+                    if staged + sum(sizes) > attachments.TOTAL_ATTACH_CAP:
+                        self._cleanup_downloaded(items)
+                        self._post(g, prefix + attachments.reason_text("attachments_too_large"))
+                        return
+        except attachments.Refused as exc:
+            self._post(g, prefix + attachments.reason_text(str(exc)))
+            return
         except Exception as exc:
             self.log(f"group image {'lookup' if remote else 'download'} failed: {exc!r}")
             items = None
@@ -1881,21 +2457,42 @@ class GroupManager:
         if remote:
             where = (f"下一条 @ 任务打进去时，{g.get('workspace_id')} 会自己从飞书把它取到 `~/.lark-inbox/` 里"
                      "（不经过电脑）")
-        old, when = self.pending_images.get(g["chat_id"], ([], 0))
-        fresh = old if self.clock() - when < attachments.GROUP_WAIT else []
+        fresh, _ = self._peek_pending(g)
         self.pending_images[g["chat_id"]] = (fresh + items, self.clock())
         self._post(g, prefix + f"📎 收到图片，{where}。接下来 @机器人 说要做什么，{attachments.GROUP_WAIT // 60} 分钟内的"
                                "下一条会带上它。")
 
     def _on_file(self, g, ev, prefix=""):
         """The owner's file: remote groups keep only its reference (the server fetches it); local ones download it."""
+        if not self._is_owner_event(ev):
+            return
         remote = bool(g.get("remote"))
+        cap = attachments.MAX_REMOTE_FILES if remote else attachments.MAX_ATTACHMENTS
+        fresh, staged = self._peek_pending(g)
+        if len(fresh) + 1 > cap:
+            self._post(g, prefix + attachments.reason_text("too_many_files"))
+            return
+        mid = ev.get("message_id")
         try:
-            ref = self.file_ref(ev.get("message_id"))
-            item = ref if remote else self.download_file(ref)
+            ref = _call_opt(self.file_ref, mid, api=self.api, owner=self.owner)
+            if remote:
+                item = ref
+            else:
+                remaining = attachments.TOTAL_ATTACH_CAP - staged
+                if remaining <= 0:
+                    raise attachments.Refused("attachments_too_large")
+                item = _call_opt(self.download_file, ref, remaining_bytes=remaining)
+                sz = attachments.item_size(item)
+                if sz > attachments.FILE_CAP:
+                    self._cleanup_downloaded([item])
+                    raise attachments.Refused("file_too_large")
+                if staged + sz > attachments.TOTAL_ATTACH_CAP:
+                    self._cleanup_downloaded([item])
+                    raise attachments.Refused("attachments_too_large")
         except attachments.Refused as exc:
             self._post(g, prefix + attachments.reason_text(str(exc))
-                       + ("" if str(exc) == "file_refused:video" else "没有交给会话。"))
+                       + ("" if str(exc) in ("file_refused:video", "too_many_files", "image_too_large",
+                                             "attachments_too_large") else "没有交给会话。"))
             return
         except Exception as exc:
             self.log(f"group file {'lookup' if remote else 'download'} failed: {exc!r}")
@@ -1908,64 +2505,164 @@ class GroupManager:
                      "（不经过电脑，最大 100MB）")
         else:
             where = f"{what}，{remote_agent.human_size(item['size'])}），已存到本机"
-        old, when = self.pending_images.get(g["chat_id"], ([], 0))
-        fresh = old if self.clock() - when < attachments.GROUP_WAIT else []
+        fresh, _ = self._peek_pending(g)
         self.pending_images[g["chat_id"]] = (fresh + [item], self.clock())
         self._post(g, prefix + f"📎 收到文件{where}。接下来 @机器人 说要做什么，{attachments.GROUP_WAIT // 60} 分钟内的"
                                "下一条会带上它。")
 
     def _with_images(self, g, ev, d, text, prefix=""):
-        """Pictures inside this message (a post) and, for the owner, the pictures sent just before it."""
-        paths = []
+        """Pictures and files inside this message (a post) and, for the owner, attachments sent just before it.
+        Role and count admission happen before any download; single-file and aggregate byte caps roll back newly
+        downloaded files and abort delivery on refusal."""
+        is_owner = self._is_owner_event(ev) and bool(d.owner)
+        if not is_owner:
+            if self._post_has_attachments(ev):
+                raise _AttachmentRefused("只有群主本人可以在群里发送图片或文件，这条没有下载，也没有交给会话。")
+            return text, None
         remote = bool(g.get("remote"))
+        cap = attachments.MAX_REMOTE_FILES if remote else attachments.MAX_ATTACHMENTS
+        held, staged_bytes = self._peek_pending(g)
+        paths, newly_written = [], []
         if ev.get("message_type") == "post":
-            try:
-                paths += (self.image_refs if remote else self.images)(ev.get("message_id"))
-            except Exception as exc:
-                self.log(f"post image lookup failed: {exc!r}")
-                self._post(g, prefix + "这条消息里的图片（如果有的话）没取到，只把文字发了进去。")
-            try:  # files sent inside the post (its "files" list, new Lark clients)
-                refs, refused = self.post_files(ev.get("message_id"))
-                for r in refused:
-                    self._post(g, prefix + (f"「{r['name']}」：" if r.get("name") else "")
-                               + attachments.reason_text(r["code"]) + "这个文件没有交给会话。")
-                for r in refs:  # remote: the host fetches it from Lark itself; local: downloaded here
-                    paths.append(r if remote else self.download_file(r))
-            except attachments.Refused as exc:
-                self._post(g, prefix + attachments.reason_text(str(exc)) + "这个文件没有交给会话。")
-            except Exception as exc:
-                self.log(f"post file lookup failed: {exc!r}")
-                self._post(g, prefix + "这条消息里的文件（如果有的话）没取到，只把文字发了进去。")
-        if d.owner:
-            held, when = self.pending_images.pop(g["chat_id"], ([], 0))
-            if self.clock() - when < attachments.GROUP_WAIT:
-                paths += held
+            mid = ev.get("message_id")
+            if remote:
+                img_refs, file_refs, refused = [], [], []
+                try:
+                    img_refs = _call_opt(self.image_refs, mid, api=self.api, owner=self.owner)
+                    file_refs, refused = _call_opt(self.post_files, mid, api=self.api, owner=self.owner)
+                except attachments.Refused as exc:
+                    raise _AttachmentRefused(attachments.reason_text(str(exc)))
+                except Exception as exc:
+                    self.log(f"post attachment lookup failed: {exc!r}")
+                    raise _AttachmentRefused(f"这条消息里的附件校验失败（{type(exc).__name__}），没有交给会话。请再发一次。")
+                if refused:
+                    msgs = [(f"「{r['name']}」：" if r.get("name") else "") + attachments.reason_text(r["code"])
+                            for r in refused]
+                    raise _AttachmentRefused("；".join(msgs) + "这条没有交给会话。")
+                if len(held) + len(img_refs) + len(file_refs) > cap:
+                    raise _AttachmentRefused(attachments.reason_text("too_many_files"))
+                paths = list(img_refs) + list(file_refs)
+            elif self.images is attachments.images_of and self.post_files is attachments.post_file_refs:
+                try:
+                    img_refs, file_refs, refused = attachments.post_attachments(mid, api=self.api, owner=self.owner)
+                except attachments.Refused as exc:
+                    raise _AttachmentRefused(attachments.reason_text(str(exc)))
+                except Exception as exc:
+                    self.log(f"post attachment lookup failed: {exc!r}")
+                    raise _AttachmentRefused(f"这条消息里的附件校验失败（{type(exc).__name__}），没有交给会话。请再发一次。")
+                if refused:
+                    msgs = [(f"「{r['name']}」：" if r.get("name") else "") + attachments.reason_text(r["code"])
+                            for r in refused]
+                    raise _AttachmentRefused("；".join(msgs) + "这条没有交给会话。")
+                if len(held) + len(img_refs) + len(file_refs) > cap:
+                    raise _AttachmentRefused(attachments.reason_text("too_many_files"))
+                remaining = attachments.TOTAL_ATTACH_CAP - staged_bytes
+                try:
+                    if img_refs:
+                        got_imgs = self.download_images(mid, [r["file_key"] for r in img_refs],
+                                                        remaining_bytes=remaining)
+                        newly_written.extend(got_imgs)
+                        paths.extend(got_imgs)
+                        remaining -= sum(attachments.item_size(p) for p in got_imgs)
+                    for r in file_refs:
+                        if remaining <= 0:
+                            raise attachments.Refused("attachments_too_large")
+                        item = _call_opt(self.download_file, r, remaining_bytes=remaining)
+                        newly_written.append(item)
+                        sz = attachments.item_size(item)
+                        if sz > attachments.FILE_CAP:
+                            raise attachments.Refused("file_too_large")
+                        if sz > remaining:
+                            raise attachments.Refused("attachments_too_large")
+                        remaining -= sz
+                        paths.append(item)
+                except attachments.Refused as exc:
+                    self._cleanup_downloaded(newly_written)
+                    raise _AttachmentRefused(attachments.reason_text(str(exc)))
+                except Exception as exc:
+                    self._cleanup_downloaded(newly_written)
+                    self.log(f"post attachment download failed: {exc!r}")
+                    raise _AttachmentRefused(f"这条消息里的附件下载或校验失败（{type(exc).__name__}），已清理临时文件，没有交给会话。请再发一次。")
+            else:
+                file_refs, refused = [], []
+                try:
+                    file_refs, refused = _call_opt(self.post_files, mid, api=self.api, owner=self.owner)
+                except attachments.Refused as exc:
+                    raise _AttachmentRefused(attachments.reason_text(str(exc)))
+                except Exception as exc:
+                    self.log(f"post file lookup failed: {exc!r}")
+                    raise _AttachmentRefused(f"这条消息里的附件校验失败（{type(exc).__name__}），没有交给会话。请再发一次。")
+                if refused:
+                    msgs = [(f"「{r['name']}」：" if r.get("name") else "") + attachments.reason_text(r["code"])
+                            for r in refused]
+                    raise _AttachmentRefused("；".join(msgs) + "这条没有交给会话。")
+                if len(held) + len(file_refs) > cap or (
+                        rules.has_image_placeholder(ev.get("content") or "") and len(held) + len(file_refs) >= cap):
+                    raise _AttachmentRefused(attachments.reason_text("too_many_files"))
+                remaining = attachments.TOTAL_ATTACH_CAP - staged_bytes
+                try:
+                    got_imgs = _call_opt(self.images, mid, owner=self.owner, remaining_bytes=remaining) or []
+                    newly_written.extend(got_imgs)
+                    if len(held) + len(got_imgs) + len(file_refs) > cap:
+                        raise attachments.Refused("too_many_files")
+                    img_sizes = [attachments.item_size(p) for p in got_imgs]
+                    if any(s > attachments.IMAGE_CAP for s in img_sizes):
+                        raise attachments.Refused("image_too_large")
+                    if sum(img_sizes) > remaining:
+                        raise attachments.Refused("attachments_too_large")
+                    remaining -= sum(img_sizes)
+                    paths.extend(got_imgs)
+                    for r in file_refs:
+                        if remaining <= 0:
+                            raise attachments.Refused("attachments_too_large")
+                        item = _call_opt(self.download_file, r, remaining_bytes=remaining)
+                        newly_written.append(item)
+                        sz = attachments.item_size(item)
+                        if sz > attachments.FILE_CAP:
+                            raise attachments.Refused("file_too_large")
+                        if sz > remaining:
+                            raise attachments.Refused("attachments_too_large")
+                        remaining -= sz
+                        paths.append(item)
+                except attachments.Refused as exc:
+                    self._cleanup_downloaded(newly_written)
+                    raise _AttachmentRefused(attachments.reason_text(str(exc)))
+                except Exception as exc:
+                    self._cleanup_downloaded(newly_written)
+                    self.log(f"post attachment download failed: {exc!r}")
+                    raise _AttachmentRefused(f"这条消息里的附件下载或校验失败（{type(exc).__name__}），已清理临时文件，没有交给会话。请再发一次。")
+        if len(paths) + len(held) > cap:
+            self._cleanup_downloaded(newly_written)
+            raise _AttachmentRefused(attachments.reason_text("too_many_files"))
+        if held:
+            self.pending_images.pop(g["chat_id"], None)
+            paths += held
         if not paths:
             return text, None
-        if remote:  # only the owner gets this far (remote gate); paths are references here
-            if len(paths) > attachments.MAX_REMOTE_FILES:
-                self._post(g, prefix + f"一次最多带 {attachments.MAX_REMOTE_FILES} 个附件，只把文字打了进去。")
-                return text, None
+        if remote:
             return text, paths
-        return f"{text}\n\n{attachments.note(paths, '群主' if d.owner else '发消息的人')}", None
+        return f"{text}\n\n{attachments.note(paths, '群主')}", None
 
-    def _remote_gate(self, g, d, caught_up=""):
-        """The one check every write to a remote terminal passes."""
-        if d.kind == "command" and d.command == "move-herdr":  # the bridge's own step, owner only (rules.OWNER_ONLY)
-            return "这条是断线或重启期间发的，不补执行。需要的话请再发一次 /move-herdr。" if caught_up else None
+    def _remote_gate(self, g, d, caught_up="", *, is_owner=None):
+        """The one check every remote group operation passes (role first, then replay, then input_open)."""
+        owner_ok = d.owner if is_owner is None else bool(is_owner)
+        if not owner_ok:
+            return "远端会话只认群主本人，这条没有执行。"
+        if caught_up:
+            refusal = rules.catchup_refusal(d, remote=True)
+            if refusal:
+                return refusal
+        if d.kind == "command" and d.command == "move-herdr":  # the bridge's own step, owner only
+            return None
         write = d.kind in ("task", "keys", "type", "image", "file") or (
             d.kind == "command" and (d.command in ("exit", "discard") or d.command.startswith("passthrough:")
                                      or (d.command in ("model", "effort") and d.arg)))
         if not write:
             return None
-        if caught_up:
-            return "这条是断线或重启期间发的，远端会话不补执行。请先发 /status 看看现在的状态，需要的话再发一次。"
         if g.get("bare"):
             return BARE_REFUSAL
         if not input_open(g):
             return "这个远端会话现在只出不进，群里的消息不会打进它的终端。群主发 /input on 可以开放。"
-        if not d.owner:
-            return "远端会话只认群主本人，这条没有打进终端。"
         return None
 
     # ------------------------------------------------------------ exit / finalize
@@ -1999,7 +2696,7 @@ class GroupManager:
         doc = common.read_json(HERE / "workdocs" / (re.sub(r"[^\w.-]", "_", g["name"]) + ".json"), {})
         lines = [f"【{g['name']}】已结束（{reason}）。"]
         if g.get("last_reply"):
-            lines.append("最后的结论：\n" + g["last_reply"][:1500])
+            lines.append("最后的结论：\n" + common.redact(g["last_reply"])[:1500])
         if doc.get("doc_url"):
             lines.append(f"工作文档：{doc['doc_url']}")
         test = bool(g.get("cwd")) and testdirs.is_test_path(g["cwd"], bool(g.get("remote")))
@@ -2039,7 +2736,7 @@ class GroupManager:
             res = self.cleanup_test(g["cwd"], host)
         except Exception as exc:
             res = {"ok": False, "reason": type(exc).__name__}
-        self.log(f"group {key}: test folder cleanup {g['cwd']}: {json.dumps(res, ensure_ascii=False)[:300]}")
+        self.log(f"group {key}: test folder cleanup {g['cwd']}: {common.redact(json.dumps(res, ensure_ascii=False))[:300]}")
         if not res.get("ok"):
             self.send(f"【{g.get('name') or key}】测试目录 {g['cwd']} 没能自动清理（{res.get('reason')}），"
                       f"可以运行 router/testdirs.py cleanup {g['cwd']}" + (f" --host {host}" if host else "") + "。",
@@ -2092,7 +2789,9 @@ class GroupManager:
         """Pull recent history of every active group; feed unseen messages through handle(). Returns count."""
         count = 0
         now_ms = int(self.clock() * 1000)
-        for key, g in list(self.active().items()):
+        with self.lock:
+            active_items = [(key, dict(g)) for key, g in self.active().items()]
+        for key, g in active_items:
             params = {"container_id_type": "chat", "container_id": g["chat_id"],
                       "start_time": str(max(0, since_ms // 1000 - 30 * 60)), "sort_type": "ByCreateTimeAsc",
                       "page_size": 50}

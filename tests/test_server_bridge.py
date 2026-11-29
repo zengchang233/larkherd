@@ -44,13 +44,26 @@ class Base(unittest.TestCase):
         time.sleep(0.15)
         self.tmp.cleanup()
 
+    def write_leader(self, node="node7", epoch=None):
+        import server_frontdesk_exec as sfx
+        ep = epoch or f"{node}:{os.getpid()}:e1"
+        relay.private_dir(self.root)
+        sfx.secure_write_atomic(
+            self.root / "leader.json",
+            (json.dumps({"version": 1, "node": node, "pid": os.getpid(), "epoch": ep,
+                         "since": time.time(), "active": True}) + "\n").encode("utf-8"),
+            mode=0o600, check_parent_private=True,
+        )
+        relay.write_heartbeat(self.root, node, leader=True, bus="running")
+        return ep
+
     def serve(self, node="node8", script=ECHO, argv=None, beat=True):
         stop = threading.Event()
         self.stops.append(stop)
         if beat:
             relay.write_heartbeat(self.root, node, leader=False, bus="stopped")
         r = relay.Relay(self.root, node, argv=argv or (lambda: [sys.executable, "-u", "-c", script]),
-                        poll_every=0.03)
+                        nodes=NODES, owned_hosts={n: n for n in NODES}, poll_every=0.03)
         threading.Thread(target=r.serve, args=(stop,), daemon=True).start()
         return r
 
@@ -61,19 +74,28 @@ class Base(unittest.TestCase):
 class RelayTests(Base):
     def test_one_shot_runs_on_the_other_node_and_leaves_nothing_behind(self):
         self.serve()
-        res = self.transport().run(remote.command("node8"), input=b"a\nb\n", timeout=10)
-        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, b"A\nB\n", b"bye\n"))
+        probe = (json.dumps({"op": "hello", "mode": "probe", "label": "node8"}) + "\n").encode("utf-8")
+        res = self.transport().run(remote.command("node8"), input=probe, timeout=10)
+        self.assertEqual((res.returncode, res.stderr), (0, b"bye\n"))
+        self.assertIn(b'"MODE":"PROBE"', res.stdout.upper())
         self.assertEqual(os.listdir(relay.node_dir(self.root, "node8") / "conn"), [])
+        # Raw unauthenticated bytes without valid hello fail admission with rc 125
+        bad = self.transport().run(remote.command("node8"), input=b"a\nb\n", timeout=10)
+        self.assertEqual(bad.returncode, 125)
 
     def test_streaming_connection_reads_lines_as_they_come(self):
         self.serve()
-        p = self.transport().popen(remote.command("node8"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE)
-        p.stdin.write(b"hello\n")
+        ep = self.write_leader("node7")
+        p = self.transport(epoch=ep).popen(remote.command("node8"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE)
+        watch = (json.dumps({"op": "hello", "mode": "watch", "label": "node8"}) + "\n").encode("utf-8")
+        ping = (json.dumps({"op": "ping"}) + "\n").encode("utf-8")
+        p.stdin.write(watch)
         p.stdin.flush()
-        self.assertEqual(p.stdout.readline(), b"HELLO\n")
-        p.stdin.write(b"again\n")
-        self.assertEqual(p.stdout.readline(), b"AGAIN\n")
+        self.assertIn(b"WATCH", p.stdout.readline().upper())
+        p.stdin.write(ping)
+        p.stdin.flush()
+        self.assertIn(b"PING", p.stdout.readline().upper())
         p.stdin.close()
         self.assertEqual(p.stdout.readline(), b"")
         self.assertEqual(p.wait(5), 0)
@@ -82,7 +104,10 @@ class RelayTests(Base):
 
     def test_kill_reaches_the_process_on_the_node(self):
         self.serve(script=SLEEPER)
-        p = self.transport().popen(remote.command("node8"))
+        ep = self.write_leader("node7")
+        p = self.transport(epoch=ep).popen(remote.command("node8"))
+        p.stdin.write((json.dumps({"op": "hello", "mode": "watch", "label": "node8"}) + "\n").encode("utf-8"))
+        p.stdin.flush()
         deadline = time.time() + 5
         while not (p.dir / "claimed").exists() and time.time() < deadline:
             time.sleep(0.02)
@@ -97,40 +122,72 @@ class RelayTests(Base):
         self.assertIn("没有接这个连接", p.stderr.read().decode())
 
     def test_node_whose_heartbeat_stops_fails_the_connection(self):
+        import server_frontdesk_exec as sfx
         self.serve(script=SLEEPER)
-        p = self.transport().popen(remote.command("node8"))
+        ep = self.write_leader("node7")
+        p = self.transport(epoch=ep).popen(remote.command("node8"))
+        p.stdin.write((json.dumps({"op": "hello", "mode": "watch", "label": "node8"}) + "\n").encode("utf-8"))
+        p.stdin.flush()
         deadline = time.time() + 5
         while not (p.dir / "claimed").exists() and time.time() < deadline:
             time.sleep(0.02)
         hb = relay.node_dir(self.root, "node8") / "heartbeat.json"
-        hb.write_text(json.dumps({"node": "node8", "at": time.time() - 3600}))
+        sfx.secure_write_atomic(hb, json.dumps({"node": "node8", "at": time.time() - 3600}).encode("utf-8"),
+                                mode=0o600, check_parent_private=True)
         self.assertEqual(p.wait(5), 255)
         self.assertIn("没有心跳", p.stderr.read().decode())
 
     def test_timeout_kills_and_raises(self):
         self.serve(script=SLEEPER)
+        probe = (json.dumps({"op": "hello", "mode": "probe", "label": "node8"}) + "\n").encode("utf-8")
         with self.assertRaises(subprocess.TimeoutExpired):
-            self.transport().run(remote.command("node8"), input=b"", timeout=0.5)
+            self.transport().run(remote.command("node8"), input=probe, timeout=0.5)
 
     def test_real_agent_bootstrap_travels_through_the_relay(self):
-        self.serve(argv=relay.agent_argv)
-        hello = json.dumps({"op": "hello", "mode": "lark_setup", "file": "../x", "app_id": NEW_APP,
-                            "app_secret": "s3cr3t-value-123"}) + "\n"
-        res = self.transport().run(remote.command("node8"), input=remote.payload() + hello.encode(), timeout=30)
+        started = []
+
+        def tracked_argv():
+            started.append(1)
+            return relay.agent_argv()
+        self.serve(argv=tracked_argv)
+        # Disallowed provisioning mode (lark_setup) fails transport admission with rc 125 and zero child starts
+        hello_bad = json.dumps({"op": "hello", "mode": "lark_setup", "file": "../x", "app_id": NEW_APP,
+                                "app_secret": "s3cr3t-value-123"}) + "\n"
+        bad = self.transport().run(remote.command("node8"), input=remote.payload() + hello_bad.encode(), timeout=30)
+        self.assertEqual(bad.returncode, 125)
+        self.assertEqual(started, [])
+        self.assertNotIn(b"s3cr3t", bad.stdout + bad.stderr)
+        # Allowed probe still runs the real agent through bootstrap stripping
+        hello_ok = json.dumps({"op": "hello", "mode": "probe", "label": "node8"}) + "\n"
+        res = self.transport().run(remote.command("node8"), input=remote.payload() + hello_ok.encode(), timeout=30)
         self.assertEqual(res.returncode, 0, res.stderr)
         events = [json.loads(l) for l in res.stdout.decode().splitlines()]
         self.assertEqual(events[0]["ev"], "hello")
-        self.assertEqual(events[-1], {"ok": False, "reason": "bad_input", "ev": "result"})
-        self.assertNotIn(b"s3cr3t", res.stdout + res.stderr)
+        self.assertEqual(len(started), 1)
 
     def test_hostlink_runs_unchanged_over_the_relay(self):
-        self.serve(script="print('{\"ev\": \"hello\", \"version\": 1}', flush=True)\n"
+        self.serve(script="import sys\n"
+                          "data = sys.stdin.read()\n"
+                          "print('{\"ev\": \"hello\", \"version\": 1}', flush=True)\n"
                           "print('{\"ev\": \"sessions\", \"sessions\": []}', flush=True)\n")
         seen = []
+        eof_seen = []
+        orig_popen = self.transport().popen
+
+        def wrap_popen(*a, **kw):
+            proc = orig_popen(*a, **kw)
+            orig_close = proc.stdin.close
+
+            def track_close():
+                eof_seen.append(True)
+                return orig_close()
+            proc.stdin.close = track_close
+            return proc
         link = remote.HostLink("node8", "node8", lambda lb, ev: seen.append((lb, ev["ev"])), log=lambda m: None,
-                               popen=self.transport().popen)
+                               popen=wrap_popen)
         kind, _ = link.run_once(mode="probe")
         self.assertIsNone(kind)  # not a gatectl refusal: an ordinary end
+        self.assertTrue(eof_seen)  # probe explicitly closed stdin so delayed-EOF never deadlocks
         self.assertEqual(seen, [("node8", "hello"), ("node8", "sessions")])
         self.assertEqual(link.stats["state"], "connected")
 
@@ -151,12 +208,17 @@ class TransportRuleTests(Base):
         def local_run(argv, **kw):
             calls.append((argv, kw))
             return subprocess.CompletedProcess(argv, 0, b"ok", b"")
+        # Arbitrary non-hello input must fail before local_run
+        refused = self.transport(me="node8", local_run=local_run).run(remote.command("node8"), input=b"x", timeout=5)
+        self.assertEqual(refused.returncode, 125)
+        self.assertEqual(calls, [])
+        probe = (json.dumps({"op": "hello", "mode": "probe", "label": "node8"}) + "\n").encode("utf-8")
         with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "TMUX": "/tmp/x", "CLAUDECODE": "1", "KEEP_ME": "1"}):
-            res = self.transport(me="node8", local_run=local_run).run(remote.command("node8"), input=b"x", timeout=5)
+            res = self.transport(me="node8", local_run=local_run).run(remote.command("node8"), input=probe, timeout=5)
         self.assertEqual(res.stdout, b"ok")
         argv, kw = calls[0]
         self.assertEqual(argv, relay.entry_argv("agent"))  # a fixed entrypoint, never remote.BOOT
-        self.assertEqual(kw["input"], b"x")
+        self.assertEqual(json.loads(kw["input"].decode("utf-8")), {"op": "hello", "mode": "probe", "label": "node8"})
         env = kw["env"]
         self.assertEqual(env[ra.CRED_ENV], "server")
         self.assertEqual(env.get("KEEP_ME"), "1")
@@ -205,9 +267,15 @@ class LockTests(Base):
 
 class BusTests(Base):
     def hb(self, node, age, bus):
-        relay.private_dir(relay.node_dir(self.root, node))
-        (relay.node_dir(self.root, node) / "heartbeat.json").write_text(
-            json.dumps({"node": node, "at": time.time() - age, "bus": bus}))
+        import server_frontdesk_exec as sfx
+        relay.private_dir(self.root)
+        relay.private_dir(self.root / "nodes")
+        d = relay.private_dir(relay.node_dir(self.root, node))
+        sfx.secure_write_atomic(
+            d / "heartbeat.json",
+            json.dumps({"node": node, "at": time.time() - age, "bus": bus}).encode("utf-8"),
+            mode=0o600, check_parent_private=True,
+        )
 
     def test_leader_waits_while_any_other_bus_may_run(self):
         self.assertEqual(sb.others_quiet(self.root, "node7", NODES), (True, []))  # never started: no heartbeat
@@ -320,10 +388,18 @@ class ConfigTests(Base):
             self.assertEqual(ns["SERVER_NODES"]["node8"], "h-node8")
             self.assertEqual((ns["APP_ID"], ns["USER_OPEN_ID"], ns["BOT_NAME"]), (NEW_APP, "", "server-bot"))
             self.assertEqual(ns["NEW_CODEX_MODEL"], config.NEW_CODEX_MODEL)
-            (home / ".config" / "lark-bridge" / "server-owner.json").write_text('{"open_id": "ou_new"}')
+            # Generated server config starts USER_OPEN_ID empty; promotion's secure owner read is authority
+            lb = home / ".config" / "lark-bridge"
+            os.chmod(lb, 0o700)
+            owner_p = lb / "server-owner.json"
+            owner_p.write_text(json.dumps({"version": 1, "open_id": "ou_new", "chat_id": "oc_dm", "paired_at": 1000}))
+            os.chmod(owner_p, 0o600)
             ns = {}
             exec(compile(text, "config.py", "exec"), ns)
-            self.assertEqual(ns["USER_OPEN_ID"], "ou_new")
+            self.assertEqual(ns["USER_OPEN_ID"], "")
+            lead = sb.Leader("node8", NODES, self.root, stop=threading.Event(), transport=None,
+                             log=lambda m: None, home=home)
+            self.assertEqual(lead.owner, "ou_new")
 
     def test_macbot_and_bad_values_are_refused(self):
         for app, nodes in ((config.APP_ID, sb.CLUSTER_NODES), ("x", sb.CLUSTER_NODES), (NEW_APP, {}),
@@ -420,7 +496,18 @@ class LeaderTests(Base):
         send.start()
         self.addCleanup(send.stop)
 
-    def leader(self, events, **kw):
+    def _write_owner(self, home: Path, open_id="ou_owner", chat_id="oc_dm"):
+        import server_frontdesk_exec as sfx
+        lb = home / ".config" / "lark-bridge"
+        lb.mkdir(parents=True, exist_ok=True)
+        os.chmod(lb, 0o700)
+        sfx.secure_write_atomic(
+            lb / "server-owner.json",
+            (json.dumps({"version": 1, "open_id": open_id, "chat_id": chat_id, "paired_at": 1000}) + "\n").encode(),
+            mode=0o600, check_parent_private=True,
+        )
+
+    def leader(self, events, *, paired=True, consumer_wait=None, **kw):
         stop = threading.Event()
         self.stops.append(stop)
         self.gm = FakeGM()
@@ -428,11 +515,24 @@ class LeaderTests(Base):
 
         def popen(argv, **k):
             self.popened.append(argv)
+            if consumer_wait is not None:
+                class WaitingConsumer(FakeConsumer):
+                    def wait(self_c):
+                        consumer_wait()
+                        stop.set()
+                        return 0
+                return WaitingConsumer([json.dumps(e) + "\n" for e in events], stop)
             return FakeConsumer([json.dumps(e) + "\n" for e in events], stop)
         import server_pairing
         self.desk = FakeDesk()
-        kw.setdefault("pairing", server_pairing.Desk(home=Path(self.tmp.name) / "home"))
+        home = Path(self.tmp.name) / ("home" if paired else "unpaired_home")
+        if paired:
+            self._write_owner(home)
+        kw.setdefault("pairing", server_pairing.Desk(home=home))
         kw.setdefault("frontdesk", lambda: self.desk)
+        kw.setdefault("groups_store", Path(self.tmp.name) / "groups.json")
+        kw.setdefault("remote_state_path", Path(self.tmp.name) / "remote_state.json")
+        kw.setdefault("style_state_path", Path(self.tmp.name) / "group_style.json")
         lead = sb.Leader("node7", NODES, self.root, stop=stop, transport=None, log=lambda m: None, popen=popen,
                          build=lambda t, s, l, o=None: self.gm, quiet=lambda *a: (True, []), sleep=lambda s: None,
                          **kw)
@@ -443,10 +543,15 @@ class LeaderTests(Base):
         events = [group, group, {"message_id": "om_d1", "chat_type": "p2p", "sender_id": "ou_owner",
                                  "chat_id": "oc_dm", "message_type": "text", "content": "/ping"},
                   {"message_id": "om_x", "chat_type": "p2p", "sender_id": "ou_someone", "content": "/ping"}]
-        lead, stop = self.leader(events)
+
+        def wait_handled():
+            deadline = time.time() + 5
+            while "om_g1" not in self.gm.handled and time.time() < deadline:
+                time.sleep(0.02)
+        lead, stop = self.leader(events, consumer_wait=wait_handled)
         with patch.object(sb, "ensure_profile", return_value=""), patch.object(sb, "stop_bus") as stop_bus:
             self.assertEqual(lead.run(), "stopped")
-        time.sleep(1.2)  # the group worker picks the queued event up
+        # By the time run() returns, quiescence has completed — no post-shutdown worker delay needed
         self.assertEqual(self.gm.handled, ["om_g1"])
         self.assertEqual(len(self.sent), 1)
         self.assertIn("pong", self.sent[0][0])
@@ -457,7 +562,7 @@ class LeaderTests(Base):
         self.assertEqual(state["p2p_chat_id"], "oc_dm")
         self.assertIn("om_g1", state["seen"])
         info = json.loads((self.root / "leader.json").read_text())
-        self.assertEqual(info["node"], "node7")
+        self.assertEqual((info["node"], info["active"]), ("node7", False))
 
     def test_never_leads_as_macbot_and_waits_for_quiet_buses(self):
         lead, _ = self.leader([])
@@ -470,24 +575,28 @@ class LeaderTests(Base):
         self.assertEqual(self.popened, [])  # no Lark connection while another bus may be up
 
     def test_unpaired_leader_keeps_groups_off(self):
-        with patch.object(config, "USER_OPEN_ID", ""):
-            lead, _ = self.leader([{"message_id": "om_d", "chat_type": "p2p", "sender_id": "ou_owner",
-                                    "content": "/ping"}])
-            with patch.object(sb, "ensure_profile", return_value=""), patch.object(sb, "stop_bus"):
-                lead.run()
+        lead, _ = self.leader([{"message_id": "om_d", "chat_type": "p2p", "sender_id": "ou_owner",
+                                "content": "/ping"}], paired=False)
+        with patch.object(sb, "ensure_profile", return_value=""), patch.object(sb, "stop_bus"):
+            lead.run()
         self.assertEqual(self.gm.synced, 0)
         import server_pairing
         self.assertEqual(self.sent, [(server_pairing.NOT_PAIRED, {"user_id": "ou_owner"})])  # no groups, no desk
 
     def test_stepping_down_ends_a_consumer_that_waits_for_events(self):
         lead, stop = self.leader([])
+        reading = threading.Event()
         ended = threading.Event()
 
         class Blocking:
             pid = None
 
             def __init__(self):
-                self.stdout = iter(lambda: ended.wait() and "", "")
+                def _next():
+                    reading.set()
+                    ended.wait()
+                    return ""
+                self.stdout = iter(_next, "")
 
             def poll(self):
                 return 0 if ended.is_set() else None
@@ -502,18 +611,25 @@ class LeaderTests(Base):
         with patch.object(sb, "ensure_profile", return_value=""), patch.object(sb, "stop_bus"):
             t = threading.Thread(target=lambda: out.setdefault("why", lead.run()), daemon=True)
             t.start()
-            time.sleep(0.3)
+            self.assertTrue(reading.wait(5))
             stop.set()  # what maintenance does when leader.json names someone else
             t.join(5)
         self.assertEqual(out.get("why"), "stopped")
         self.assertTrue(ended.is_set())
 
     def test_steps_down_when_another_leader_claimed(self):
+        import server_frontdesk_exec as sfx
         lead, stop = self.leader([])
         lead.claim()
         self.assertTrue(lead.still_leading())
-        relay.write_atomic(self.root / "leader.json", json.dumps({"node": "node8", "epoch": "node8:1:2"}).encode())
+        sfx.secure_write_atomic(
+            self.root / "leader.json",
+            (json.dumps({"version": 1, "node": "node8", "pid": os.getpid(), "epoch": "node8:1:2",
+                         "since": time.time(), "active": True}) + "\n").encode("utf-8"),
+            mode=0o600, check_parent_private=True,
+        )
         self.assertFalse(lead.still_leading())
+        lead.quiesce()
 
 
 class NodeTests(Base):
@@ -570,17 +686,39 @@ class NodeTests(Base):
     def test_crash_or_step_down_ends_the_process_for_the_restart_loop(self):
         stop = threading.Event()
         self.stops.append(stop)
+        worker_entered = threading.Event()
+        release_worker = threading.Event()
+        quiesce_called = threading.Event()
 
         class Crashing:
             def __init__(self, *a, **k):
-                pass
+                self.worker = None
 
             def run(self):
+                def slow_worker():
+                    worker_entered.set()
+                    release_worker.wait(5)
+                self.worker = threading.Thread(target=slow_worker, daemon=True)
+                self.worker.start()
+                worker_entered.wait(5)
                 raise RuntimeError("boom")
+
+            def quiesce(self):
+                quiesce_called.set()
+                if self.worker is not None:
+                    self.worker.join(5)
+                return self.worker is None or not self.worker.is_alive()
+
         t, out = self.node(stop, Crashing)
+        self.assertTrue(quiesce_called.wait(5))
+        # Lifetime leader lock must remain held while the blocked worker is still finishing quiescence
+        probe_lock = sb.leader_lock(self.root)
+        self.assertFalse(probe_lock.try_acquire())
+        release_worker.set()
         t.join(5)
         self.assertEqual(out["rc"], 1)
-        self.assertTrue(sb.leader_lock(self.root).try_acquire())  # released for the other nodes
+        self.assertTrue(probe_lock.try_acquire())  # released only after worker quiescence completed
+        probe_lock.release()
 
     def test_misconfigured_node_serves_but_never_leads(self):
         stop = threading.Event()

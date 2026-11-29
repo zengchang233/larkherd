@@ -14,6 +14,7 @@ With --server <cluster> --app-id <server bot> it also sets up that cluster's ser
 server_bot_setup.py (the second bot's App Secret, pasted in this Terminal; skipped with --skip-bot-setup), then
 server_deploy.py push and keepalive. Those three commands still work on their own.
 """
+import ast
 import json
 import os
 import plistlib
@@ -132,9 +133,242 @@ def autostart_result(res) -> tuple:
                                  for k, v in agents.items())
 
 
+_MANIFEST_CONFIG_KEYS = ("CLAUDE", "AGY", "WORKDIR")
+
+
+def _is_path_ctor(func) -> bool:
+    return (
+        (isinstance(func, ast.Name) and func.id == "Path")
+        or (isinstance(func, ast.Attribute) and func.attr == "Path"
+            and isinstance(func.value, ast.Name) and func.value.id == "pathlib")
+    )
+
+
+def _eval_path_ast(node, *, home: Path):
+    """Restricted static AST path evaluator for Mac manifest settings (never executes config.py).
+    Supports string literals, `~/`, `Path(...)`, `str(expr)`, `Path.home()`, `/` joins, and
+    `.expanduser()`, always expanding home against the supplied target `home`.
+    Returns `(ok, value_str, is_path_expr)`."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True, node.value, False
+
+    if isinstance(node, ast.Call):
+        if node.keywords:
+            return False, None, False
+        if isinstance(node.func, ast.Name) and node.func.id == "str" and len(node.args) == 1:
+            ok, val, _ = _eval_path_ast(node.args[0], home=home)
+            return (True, val, False) if ok else (False, None, False)
+        if (not node.args and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "home" and _is_path_ctor(node.func.value)):
+            return True, str(Path(home)), True
+        if node.args and _is_path_ctor(node.func):
+            parts = []
+            for arg in node.args:
+                ok, val, _ = _eval_path_ast(arg, home=home)
+                if not ok or not isinstance(val, str) or not val:
+                    return False, None, False
+                parts.append(val)
+            acc = parts[0]
+            for seg in parts[1:]:
+                if seg.startswith("/"):
+                    acc = seg
+                elif acc == "~" or acc.startswith("~/"):
+                    acc = acc.rstrip("/") + "/" + seg.lstrip("/")
+                else:
+                    acc = str(Path(acc) / seg)
+            return True, acc, True
+        if not node.args and isinstance(node.func, ast.Attribute) and node.func.attr == "expanduser":
+            ok, val, is_p = _eval_path_ast(node.func.value, home=home)
+            if not ok or not is_p or not isinstance(val, str):
+                return False, None, False
+            if val == "~":
+                return True, str(Path(home)), True
+            if val.startswith("~/"):
+                return True, str(Path(home) / val[2:]), True
+            return True, val, True
+        return False, None, False
+
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        ok_l, val_l, is_p_l = _eval_path_ast(node.left, home=home)
+        ok_r, val_r, _ = _eval_path_ast(node.right, home=home)
+        if not ok_l or not is_p_l or not ok_r or not val_l or not val_r:
+            return False, None, False
+        if val_r.startswith("/"):
+            joined = val_r
+        elif val_l == "~" or val_l.startswith("~/"):
+            joined = val_l.rstrip("/") + "/" + val_r.lstrip("/")
+        else:
+            joined = str(Path(val_l) / val_r)
+        return True, joined, True
+
+    return False, None, False
+
+
+def _mark_nested_stores(node, seen: dict) -> None:
+    """Mark any module-level conditional/dynamic assignment to manifest keys as unverifiable."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in _MANIFEST_CONFIG_KEYS:
+        seen[node.id] = ("unverifiable", None, False)
+    for child in ast.iter_child_nodes(node):
+        _mark_nested_stores(child, seen)
+
+
+def _parse_manifest_path_settings(cfg_path: Path, *, home: Path) -> dict:
+    """Parse explicit CLAUDE/AGY/WORKDIR assignments from `cfg_path` without executing it.
+    Returns `{key: ('ok', value_str, is_path_expr) | ('unverifiable', None, False)}` for explicitly assigned keys."""
+    tree = ast.parse(Path(cfg_path).read_text(encoding="utf-8"))
+    seen = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            matched = [t.id for t in stmt.targets if isinstance(t, ast.Name) and t.id in _MANIFEST_CONFIG_KEYS]
+            if matched:
+                ok, val, is_p = _eval_path_ast(stmt.value, home=home)
+                entry = ("ok", val, is_p) if ok else ("unverifiable", None, False)
+                for key in matched:
+                    seen[key] = entry
+            for t in stmt.targets:
+                if not isinstance(t, ast.Name):
+                    _mark_nested_stores(t, seen)
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.target.id in _MANIFEST_CONFIG_KEYS:
+                if stmt.value is not None:
+                    ok, val, is_p = _eval_path_ast(stmt.value, home=home)
+                    seen[stmt.target.id] = ("ok", val, is_p) if ok else ("unverifiable", None, False)
+        elif isinstance(stmt, ast.AugAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.target.id in _MANIFEST_CONFIG_KEYS:
+                seen[stmt.target.id] = ("unverifiable", None, False)
+        else:
+            _mark_nested_stores(stmt, seen)
+    return seen
+
+
+def _resolve_local_tool(raw_val, default_name: str, *, home: Path, which: Callable,
+                        required_if_set: bool = True, is_path_expr: bool = False) -> str:
+    """Resolve one configured local tool setting into a normalized manifest path.
+    Bare command names explicitly configured in config.py are resolved once during install and frozen as absolute
+    paths; missing resolution fails installation. An empty/unset optional tool freezes locally discovered path or
+    the absolute local ~/.local/bin/<name> fallback."""
+    sys.path.insert(0, str(HERE))
+    import server_frontdesk_exec as sfx
+    val = str(raw_val or "").strip() if raw_val is not None else ""
+    if val and ".." in val.split("/"):
+        raise ValueError(f"工具路径不能包含上级目录跳转：{val!r}")
+    if not val:
+        if required_if_set:
+            raise ValueError(f"{default_name.upper()} 显式赋值为空，安装已拒绝")
+        found = which(default_name)
+        cand = os.path.normpath(os.path.abspath(found)) if found else str((home / ".local" / "bin" / default_name).absolute())
+    elif val.startswith("~/"):
+        cand = val
+    elif val.startswith("/"):
+        cand = os.path.normpath(val)
+    elif not is_path_expr and "/" not in val:
+        found = which(val)
+        if not found:
+            if required_if_set:
+                raise ValueError(f"无法解析本地命令 {val!r}（请安装或在 router/config.py 里写绝对路径）")
+            cand = str((home / ".local" / "bin" / default_name).absolute())
+        else:
+            cand = os.path.normpath(os.path.abspath(found))
+    else:
+        raise ValueError(f"工具路径必须是绝对路径、~/ 开头或命令名：{val!r}")
+    if not sfx.validate_manifest_path(cand):
+        raise ValueError(f"工具路径格式不合法：{cand!r}")
+    return cand
+
+
+def build_local_manifest(cfg_path: Path, *, home: Path = None, which: Callable = shutil.which) -> dict:
+    """Build the Mac frontdesk-exec.json manifest from actual local CLAUDE/AGY/WORKDIR settings in config.py
+    using restricted AST evaluation (never executes config.py and never silently falls back on unverifiable settings)."""
+    sys.path.insert(0, str(HERE))
+    import server_frontdesk_exec as sfx
+    target_home = Path(home or Path.home())
+    parsed = _parse_manifest_path_settings(cfg_path, home=target_home)
+
+    for key in _MANIFEST_CONFIG_KEYS:
+        if key in parsed and parsed[key][0] != "ok":
+            raise ValueError(f"{key} 使用了无法静态验证的表达式，安装已拒绝（请改写为绝对路径、~/、Path(...) 或 Path.home() / ...）")
+
+    if "CLAUDE" in parsed:
+        _, claude_raw, claude_is_p = parsed["CLAUDE"]
+        claude_bin = _resolve_local_tool(
+            claude_raw, "claude", home=target_home, which=which,
+            required_if_set=True, is_path_expr=claude_is_p,
+        )
+    else:
+        claude_bin = _resolve_local_tool(None, "claude", home=target_home, which=which, required_if_set=False)
+
+    if "AGY" in parsed:
+        _, agy_raw, agy_is_p = parsed["AGY"]
+        agy_empty_allowed = (not agy_is_p) and (str(agy_raw or "").strip() == "")
+        agy_bin = _resolve_local_tool(
+            agy_raw, "agy", home=target_home, which=which,
+            required_if_set=not agy_empty_allowed, is_path_expr=agy_is_p,
+        )
+    else:
+        agy_bin = _resolve_local_tool(None, "agy", home=target_home, which=which, required_if_set=False)
+
+    if "WORKDIR" in parsed:
+        _, raw_wd, _ = parsed["WORKDIR"]
+        wd_str = str(raw_wd or "").strip()
+        if not wd_str:
+            raise ValueError("WORKDIR 不能为空")
+        if ".." in wd_str.split("/"):
+            raise ValueError(f"WORKDIR 不能包含上级目录跳转：{wd_str!r}")
+        if wd_str.startswith("~/"):
+            workdir = wd_str
+        elif wd_str.startswith("/"):
+            workdir = os.path.normpath(wd_str)
+        else:
+            raise ValueError(f"WORKDIR 必须是绝对路径或 ~/ 开头：{wd_str!r}")
+    else:
+        workdir = str((target_home / "lark-cc-bridge" / "frontdesk").absolute())
+
+    manifest = {
+        "version": sfx.MANIFEST_VERSION,
+        "claude_bin": claude_bin,
+        "agy_bin": agy_bin,
+        "workdir": workdir,
+        "allowed_env_keys": list(sfx.DEFAULT_ALLOWED_ENV_KEYS),
+    }
+    ok, norm, why = sfx.validate_manifest(manifest)
+    if not ok:
+        raise ValueError(f"frontdesk-exec.json 校验失败：{why}")
+    resolved_wd = sfx.resolve_manifest_path(norm["workdir"], str(target_home))
+    if (resolved_wd == "/" or os.path.realpath(resolved_wd) == "/"
+            or os.path.abspath(resolved_wd) == os.path.abspath(str(target_home))
+            or os.path.realpath(resolved_wd) == os.path.realpath(str(target_home))):
+        raise ValueError("WORKDIR 不能是根目录或家目录本身")
+    return norm
+
+
+def provision_manifest(root: Path = ROOT, *, home: Path = None, which: Callable = shutil.which,
+                       dry_run: bool = False) -> dict:
+    """Provision <root>/router/frontdesk-exec.json (0600) from <root>/router/config.py under frontdesk-exec.lock."""
+    sys.path.insert(0, str(HERE))
+    import server_frontdesk_exec as sfx
+    cfg = Path(root) / "router" / "config.py"
+    try:
+        manifest = build_local_manifest(cfg, home=home, which=which)
+        raw = sfx.canonical_manifest_bytes(manifest)
+    except (OSError, ValueError, SyntaxError) as exc:
+        return {"ok": False, "reason": str(exc)}
+    path = Path(root) / "router" / sfx.MANIFEST_NAME
+    if dry_run:
+        return {"ok": True, "path": str(path), "manifest": manifest, "dry_run": True}
+    lock_path = Path(root) / "router" / sfx.MANIFEST_LOCK_NAME
+    try:
+        with sfx.secure_file_lock(lock_path, shared=False, check_parent_private=False):
+            sfx.secure_write_atomic(path, raw, mode=0o600, check_parent_private=False, reject_unsafe_existing=True)
+    except (OSError, PermissionError) as exc:
+        return {"ok": False, "reason": f"写 frontdesk-exec.json 失败：{exc}"}
+    return {"ok": True, "path": str(path), "manifest": manifest}
+
+
 def install(server: str = "", app_id: str = "", bot_name: str = "", brand: str = "", frontdesk_node: str = "",
             input_open: bool = False, skip_bot_setup: bool = False, dry_run: bool = False, root: Path = ROOT,
-            run: Callable = subprocess.run, say: Callable = print) -> int:
+            run: Callable = subprocess.run, say: Callable = print, which: Callable = shutil.which) -> int:
     import preflight
     brand = brand or "lark"
     pre = preflight.check(root)
@@ -163,9 +397,14 @@ def install(server: str = "", app_id: str = "", bot_name: str = "", brand: str =
     if not py["ok"]:
         say("❌ " + py["reason"])
         return 2
+    mf = provision_manifest(root, which=which, dry_run=dry_run)
+    if not mf["ok"]:
+        say("❌ " + mf["reason"])
+        return 2
     if dry_run:
         say("演练（什么都不改）：\n- 桥用的 Python：" + (f"会新建：{py['would']}" if py.get("would") else py["path"]
                                                     + ("（LaunchAgent 里现有的）" if py.get("source") == "plist" else ""))
+            + f"\n- 前台执行清单：{mf['path']}（claude={mf['manifest']['claude_bin']}，agy={mf['manifest']['agy_bin']}）"
             + "\n- 登录自启：autostart.py install（已加载且没变的 LaunchAgent 不动）"
             + (f"\n- 服务器 {server}（{'、'.join(cl['nodes'])}）："
                + ("" if skip_bot_setup else "server_bot_setup.py（要你粘贴 App Secret）→ ")
@@ -173,6 +412,7 @@ def install(server: str = "", app_id: str = "", bot_name: str = "", brand: str =
         return 0
     if py.get("made"):
         say(f"✅ 新建了 {root / '.venv'}（桥只用标准库，没装任何包）。")
+    say(f"✅ 前台执行清单已写好：{mf['path']}（0600）")
     keep = dict(os.environ, BRIDGE_PYTHON=py["path"]) if py.get("source") == "plist" else None
     res = run(_py("autostart.py", "install"), capture_output=True, text=True, timeout=120, env=keep)
     ok, line = autostart_result(res)

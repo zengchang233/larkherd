@@ -11,21 +11,16 @@ The turns run on one fixed node (config.FRONTDESK_NODE, the gateway node by defa
 place. When the leader is another node, the turn goes through the shared-folder relay with server_frontdesk_exec.py
 as the payload; the session itself is on the shared /home either way.
 """
-import json
+import copy
 import os
 import re
-import shutil
 import signal
-import socket
-import subprocess
 import threading
 import time
 from pathlib import Path
 
 import common
-import envpolicy
 import frontdesk_engine as fde
-import remote
 import server_relay as relay
 
 HERE = common.HERE
@@ -76,28 +71,42 @@ class FrontDeskDown(RuntimeError):
     pass
 
 
-def spawner(transport, node, root=relay.ROOT, log_path=None):
-    """argv, cwd -> a process object with .stdout (bytes lines), .wait(), .kill(): local on node, else the relay."""
-    def spawn(argv, cwd):
+def _exec_script(exec_path=None) -> Path:
+    if exec_path is not None:
+        return Path(exec_path)
+    default_exec = common.HERE / "server_frontdesk_exec.py"
+    return EXEC if EXEC != default_exec else (HERE / "server_frontdesk_exec.py")
+
+
+def spawner(transport, node, root=relay.ROOT, log_path=None, exec_path=None):
+    """req -> a process object with .stdin, .stdout, .wait(), .kill(): local fixed executor on node, else relay."""
+    def spawn(req):
+        fde.encode_request(req)  # fail closed on malformed requests before touching transport/process
+        cfg_fd_node = str(common.setting("FRONTDESK_NODE") or "")
+        nodes = list(getattr(transport, "nodes", None) or (common.setting("SERVER_NODES") or {}))
+        if not cfg_fd_node or cfg_fd_node != node or (nodes and node not in nodes):
+            return fde.RefusedProcess("frontdesk_node_mismatch", rc=125)
         if node == transport.me:
-            err = open(log_path or HERE / "frontdesk_stderr.log", "a")
-            try:
-                Path(cwd).mkdir(mode=0o700, parents=True, exist_ok=True)
-                proc = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=err, env=envpolicy.clean_env(), start_new_session=True)
-            finally:
-                err.close()
-            proc.kill = lambda p=proc: _killpg(p)
-            return proc
+            ok, why = relay.authorize_local_frontdesk(root, transport, node, req)
+            if not ok:
+                return fde.RefusedProcess(why or "unauthorized", rc=125)
+            errlog = Path(log_path or HERE / "frontdesk_stderr.log")
+            return fde.spawn_local_executor(_exec_script(exec_path), errlog)
         if not relay.alive(root, node):
             raise FrontDeskDown(node)
-        # the node starts its own deployed server_frontdesk_exec.py (a fixed entrypoint); only the request travels
-        proc = relay.FsProcess(root, node, poll_every=transport.poll_every, spec={"kind": "frontdesk"},
-                               epoch=getattr(transport, "epoch", None))
-        hello = json.dumps({"op": "hello", "mode": "frontdesk_turn", "argv": argv, "cwd": str(cwd)}) + "\n"
-        proc.stdin.write(hello.encode())
-        proc.stdin.close()
-        return proc
+        # the node starts its own deployed server_frontdesk_exec.py (a fixed entrypoint); only the v1 request travels
+        fp = relay.FsProcess(
+            root, node, poll_every=getattr(transport, "poll_every", relay.POLL),
+            spec={"version": 1, "kind": "frontdesk"},
+            epoch=getattr(transport, "epoch", None),
+            owner_node=getattr(transport, "me", None),
+            on_unconfirmed=getattr(transport, "_record_unconfirmed_remote", None),
+            on_confirmed=getattr(transport, "_clear_confirmed_remote", None),
+        )
+        tracker = getattr(transport, "_track_remote_proc", None)
+        if callable(tracker):
+            tracker(fp)
+        return fp
     return spawn
 
 
@@ -119,6 +128,17 @@ class FrontDesk:
         self.lock = threading.Lock()
         self.proc, self.started, self.cancelled = None, None, False
         self.preview, self.turn, self.kind = "", None, None  # kind: the engine of the running (or last) turn
+        self._proc_pgid = None
+        self._proc_done = None
+        self._launching = False
+        self._turn_gen = 0
+        self._active_gen = None
+        self._cancelled_gens = set()
+        self._closed = False
+        self._escalate_threads = []
+        self._idle_ev = threading.Event()
+        self._idle_ev.set()
+        self._last_cleanup_ok = True
 
     @property
     def last_text(self):
@@ -146,29 +166,90 @@ class FrontDesk:
                      memory_dir=memory, timeout_s=int(common.setting("FRONTDESK_AGY_TIMEOUT", 2 * 3600)),
                      router_md="SERVER_ROUTER.md", sessions_line=fde.SERVER_SESSIONS_LINE))
 
+    def _is_gen_cancelled_locked(self, gen: int) -> bool:
+        return self._closed or (gen in self._cancelled_gens) or (self._active_gen != gen)
+
+    def _is_gen_cancelled(self, gen: int) -> bool:
+        with self.lock:
+            return self._is_gen_cancelled_locked(gen)
+
     def status(self, queued: int) -> str:
         with self.lock:
-            if not self.proc:
+            if not self.proc and not self._launching:
                 kind = self.current_kind()
                 return (f"空闲（前台在 {self.node}，{fde.LABEL[kind]}）。排队 {queued} 条。"
                         f"会话：{fde.session_of(self.desk, kind) or '（下一条开新会话）'}")
-            mins = (self.clock() - self.started) / 60
+            mins = (self.clock() - (self.started or self.clock())) / 60
+            cur_kind = self.kind or self.current_kind()
             nxt = self.current_kind()
-            switch = f"（这一轮做完后换成 {fde.LABEL[nxt]}）" if nxt != self.kind else ""
-            return (f"正在处理（{mins:.0f} 分钟，在 {self.node}，{fde.LABEL[self.kind]}{switch}）：{self.preview}\n"
-                    f"最近动作：{self.last_tool or '—'}\n最近说的：{self.last_text[-300:] or '—'}\n排队 {queued} 条。")
+            switch = f"（这一轮做完后换成 {fde.LABEL[nxt]}）" if nxt != cur_kind else ""
+            return (f"正在处理（{mins:.0f} 分钟，在 {self.node}，{fde.LABEL[cur_kind]}{switch}）：{common.redact(self.preview)}\n"
+                    f"最近动作：{common.redact(self.last_tool) or '—'}\n最近说的：{common.redact(self.last_text)[-300:] or '—'}\n排队 {queued} 条。")
 
     def busy(self) -> str:
         with self.lock:
-            return self.preview if self.proc else ""
+            return self.preview if (self.proc or self._launching) else ""
 
     def cancel(self) -> bool:
         with self.lock:
-            if not self.proc:
+            if self._active_gen is None and self.proc is None:
                 return False
+            if self._active_gen is not None:
+                self._cancelled_gens.add(self._active_gen)
             self.cancelled = True
-            self.proc.kill()
-            return True
+            proc = self.proc
+            pgid = getattr(self, "_proc_pgid", None)
+            done_ev = getattr(self, "_proc_done", None)
+        if proc is not None:
+            th = fde.cancel_process_group(proc, pgid=pgid, done_ev=done_ev)
+            if th is not None:
+                with self.lock:
+                    self._escalate_threads.append(th)
+        return True
+
+    def close(self) -> bool:
+        """Irreversibly close turn admission and invalidate/cancel any launching or running turn."""
+        with self.lock:
+            self._closed = True
+            if self._active_gen is not None:
+                self._cancelled_gens.add(self._active_gen)
+            self.cancelled = True
+            proc = self.proc
+            pgid = getattr(self, "_proc_pgid", None)
+            done_ev = getattr(self, "_proc_done", None)
+        if proc is not None:
+            th = fde.cancel_process_group(proc, pgid=pgid, done_ev=done_ev)
+            if th is not None:
+                with self.lock:
+                    self._escalate_threads.append(th)
+        return True
+
+    def stop_and_join(self, timeout: float = 10.0) -> bool:
+        """Close admission, cancel any active/launching turn, wait until idle, join tracked escalation
+        threads within one monotonic deadline, and return True only when all frontdesk resources are confirmed stopped."""
+        eff = 10.0 if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + eff
+        self.close()
+        idle = self._idle_ev.wait(timeout=max(0.0, deadline - time.monotonic()))
+        with self.lock:
+            esc_threads = list(self._escalate_threads)
+        cur = threading.current_thread()
+        esc_ok = True
+        still_alive = []
+        for th in esc_threads:
+            if th is not cur and th.ident is not None and th.is_alive():
+                th.join(timeout=max(0.0, deadline - time.monotonic()))
+                if th.is_alive():
+                    esc_ok = False
+                    still_alive.append(th)
+        with self.lock:
+            self._escalate_threads = [
+                th for th in self._escalate_threads
+                if th.is_alive() or th in still_alive
+            ]
+            if not idle or not esc_ok:
+                self._last_cleanup_ok = False
+            return bool(idle and esc_ok and self._last_cleanup_ok and self.proc is None and self._active_gen is None)
 
     def new(self) -> str:
         """The current engine's next turn starts a new session; the other engine's session is kept. -> that engine."""
@@ -182,64 +263,176 @@ class FrontDesk:
         """/frontdesk [claude|agy] (owner only, checked by the caller) -> (reply, new kind or None)."""
         reply, new = fde.switch_text(self.desk, arg, busy=busy or bool(self.busy()), default=default_kind())
         if new:
-            self.desk["frontdesk_kind"] = new
+            with self.lock:
+                self.desk["frontdesk_kind"] = new
             self.save()
             self.log(f"server front desk: engine -> {new} (from the owner)")
         return reply, new
+
+    def request(self, text: str) -> dict:
+        return self.engine(self.current_kind()).build_request(text, self.desk)
 
     def command(self, text: str) -> list:
         return self.engine(self.current_kind()).command(text, self.desk)
 
     def run(self, text: str, _retried: bool = False) -> str:
-        kind = self.current_kind()  # read once: a switch during this turn applies to the next one
-        eng = self.engine(kind)
-        key = fde.STATE_KEY[kind]
-        prompt = eng.prepare(self.desk, text)  # agy: writes the rules file into the (shared) front desk folder
-        cmd = eng.command(prompt, self.desk)
-        turn = fde.Turn(resume=self.desk.get(key))
-        self.desk["fresh_next"] = False
-        try:
-            proc = self.spawn(cmd, workdir())
-        except FrontDeskDown as exc:
-            return (f"前台所在的 {exc} 现在没有响应（它的本机进程不在了），这条没有处理。"
-                    "等它恢复后请再发一次；会话群不受影响。")
         with self.lock:
-            self.proc, self.started, self.cancelled = proc, self.clock(), False
-            self.preview, self.turn, self.kind = text[:80], turn, kind
-        local_agy = kind != "claude" and isinstance(proc, subprocess.Popen)
-        if local_agy:  # through the relay the exec entrypoint writes this record on the node itself
-            common.write_json(RECORD, {"pid": proc.pid, "kind": kind, "cwd": str(workdir()), "comm": "agy",
-                                       "host": socket.gethostname(), "session": turn.resume})
-        bad = None
+            if self._closed:
+                self.cancelled = True
+                return "已取消当前任务。"
+            self._turn_gen += 1
+            gen = self._turn_gen
+            self._active_gen = gen
+            self._launching = True
+            self.cancelled = False
+            self.preview = common.redact(text)[:80]
+            self.started = self.clock()
+            self._idle_ev.clear()
+            kind = self.current_kind()  # frozen for this entire turn (including one agy retry)
+            desk_snap = dict(self.desk)
+            self.kind = kind
+
         try:
-            for raw in iter(proc.stdout.readline, b""):
-                ev = fde.parse_line(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw)
-                if ev is None:
-                    continue
-                if ev.get("type") == "bridge_error":
-                    bad = ev.get("code")
-                    continue
+            max_attempts = 1 if _retried else 2
+            if self._is_gen_cancelled(gen):
+                return "已取消当前任务。"
+            eng = self.engine(kind)
+            key = fde.STATE_KEY[kind]
+            was_fresh = bool(desk_snap.get("fresh_next"))
+            resume_id = None if was_fresh else desk_snap.get(key)
+            req = eng.build_request(text, desk_snap)
+            payload = fde.encode_request(req)
+            fresh_cleared = False
+
+            for attempt in range(max_attempts):
+                if self._is_gen_cancelled(gen):
+                    return "已取消当前任务。"
                 with self.lock:
-                    eng.on_event(ev, turn)
-                if turn.session_id and turn.session_id != self.desk.get(key):
-                    self.desk[key] = turn.session_id
-                    self.save()
-                    self.log(f"server front desk: {kind} session -> {turn.session_id}")
-            rc = proc.wait()
+                    self._launching = True
+                turn = fde.Turn(resume=resume_id)
+                if self._is_gen_cancelled(gen):
+                    return "已取消当前任务。"
+
+                proc = None
+                pgid = None
+                stderr_thread = None
+                stderr_stop = None
+                err_tail_box = None
+                stdin_thread = None
+                write_err_box = []
+                bad = None
+                rc = None
+                normal_exit = False
+                saw_engine_event = False
+                done_ev = threading.Event()
+                try:
+                    try:
+                        proc = self.spawn(copy.deepcopy(req))
+                    except FrontDeskDown as exc:
+                        if self._is_gen_cancelled(gen):
+                            return "已取消当前任务。"
+                        return (f"前台所在的 {exc} 现在没有响应（它的本机进程不在了），这条没有处理。"
+                                "等它恢复后请再发一次；会话群不受影响。")
+                    pgid = getattr(proc, "_managed_pgid", None)
+                    if pgid is None:
+                        pgid = fde.managed_pgid(proc)
+                    stderr_thread = getattr(proc, "_stderr_thread", None)
+                    stderr_stop = getattr(proc, "_stderr_stop", None)
+                    err_tail_box = getattr(proc, "_stderr_tail_box", None)
+                    with self.lock:
+                        if self._is_gen_cancelled_locked(gen):
+                            return "已取消当前任务。"
+                        self.proc, self._proc_pgid, self._proc_done = proc, pgid, done_ev
+                        self._launching = False
+                        self.started = self.clock()
+                        self.preview, self.turn, self.kind = common.redact(text)[:80], turn, kind
+                    if self._is_gen_cancelled(gen):
+                        return "已取消当前任务。"
+                    stdin_thread, write_err_box = fde.start_stdin_writer(
+                        proc, payload, cancelled_fn=lambda: self._is_gen_cancelled(gen),
+                    )
+                    for line in fde.iter_proc_stdout_lines(proc, cancelled_fn=lambda: self._is_gen_cancelled(gen)):
+                        ev = fde.parse_line(line)
+                        if ev is None:
+                            continue
+                        if ev.get("type") == "bridge_error":
+                            bad = ev.get("code")
+                            continue
+                        saw_engine_event = True
+                        if was_fresh and not fresh_cleared:
+                            self.desk["fresh_next"] = False
+                            fresh_cleared = True
+                        with self.lock:
+                            eng.on_event(ev, turn)
+                        if turn.session_id and turn.session_id != self.desk.get(key):
+                            self.desk[key] = turn.session_id
+                            self.save()
+                            self.log(f"server front desk: {kind} session -> {turn.session_id}")
+                    if not self._is_gen_cancelled(gen):
+                        rc = proc.wait()
+                        normal_exit = True
+                finally:
+                    cancelled = self._is_gen_cancelled(gen)
+                    if proc is not None:
+                        with self.lock:
+                            esc_threads = list(self._escalate_threads)
+                            self._escalate_threads = []
+                        try:
+                            turn_cleanup_ok = fde.cleanup_frontdesk_turn(
+                                proc, stderr_thread, None, RECORD,
+                                pgid=pgid, err_stop=stderr_stop,
+                                force_kill=cancelled or not normal_exit,
+                                stdin_thread=stdin_thread,
+                                escalate_threads=esc_threads,
+                                done_ev=done_ev,
+                            )
+                        except Exception:
+                            turn_cleanup_ok = False
+                        finally:
+                            if stderr_stop is not None:
+                                stderr_stop.set()
+                            done_ev.set()
+                            with self.lock:
+                                if not turn_cleanup_ok:
+                                    self._last_cleanup_ok = False
+                                if self.proc is proc:
+                                    self.proc = None
+                                    self._proc_pgid = None
+                                    self._proc_done = None
+                if cancelled:
+                    return "已取消当前任务。"
+                rejected_before_launch = (bad in fde.PRE_LAUNCH_ERROR_CODES) or (
+                    not saw_engine_event and (rc == 125 or bool(write_err_box))
+                )
+                if was_fresh and not fresh_cleared and not rejected_before_launch:
+                    self.desk["fresh_next"] = False
+                if not bad and write_err_box:
+                    bad = write_err_box[0]
+                if (attempt == 0 and not _retried and not bad and not write_err_box
+                        and getattr(eng, "retry_once", None) and eng.retry_once(turn)):
+                    if self._is_gen_cancelled(gen):
+                        return "已取消当前任务。"
+                    self.log(f"server front desk: {kind} conversation did not start; retrying once")
+                    continue
+                err_tail = f"（{bad}）" if bad else (err_tail_box[-1] if (turn.result is None and err_tail_box) else "")
+                reply, line = eng.outcome(turn, rc, err_tail)
+                self.log(f"server front desk: {common.redact(line)}")
+                return reply
+            return "已取消当前任务。"
         finally:
             with self.lock:
-                self.proc = None
-                cancelled = self.cancelled
-            if local_agy:
-                try:
-                    RECORD.unlink()
-                except OSError:
-                    pass
-        if cancelled:
-            return "已取消当前任务。"
-        if not _retried and getattr(eng, "retry_once", None) and eng.retry_once(turn):
-            self.log(f"server front desk: {kind} conversation did not start; retrying once")
-            return self.run(text, _retried=True)
-        reply, line = eng.outcome(turn, rc, f"（{bad}）" if bad else "")
-        self.log(f"server front desk: {line}")
-        return reply
+                esc_left = list(self._escalate_threads)
+                self._escalate_threads = []
+            cur = threading.current_thread()
+            for th in esc_left:
+                if th is not cur and th.ident is not None and th.is_alive():
+                    th.join(timeout=5.0)
+                    if th.is_alive():
+                        with self.lock:
+                            self._last_cleanup_ok = False
+            with self.lock:
+                self._launching = False
+                if self._active_gen == gen:
+                    self._active_gen = None
+                self._cancelled_gens.discard(gen)
+                self._idle_ev.set()

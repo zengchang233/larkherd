@@ -252,10 +252,14 @@ class NotifyTests(unittest.TestCase):
             def post(self, chat, level, text, session=""):
                 posted.append((chat, level, text, session))
                 return ["om_1"]
-        with patch.object(notify, "target_group", lambda sender: "oc_9"), patch.object(levels, "Poster", P), \
+        caller = {"role": "session", "name": "alpha", "sessionId": "sid-alpha", "pid": 4242, "kind": "claude"}
+        with patch.object(notify.identity, "calling_session", return_value=caller), \
+                patch.object(notify, "target_group", lambda sender, info=None: "oc_9"), \
+                patch.object(levels, "Poster", P), \
                 patch.object(levels, "note_sent", lambda chat, text, level: noted.append((chat, level))), \
                 patch.object(sys, "argv", ["notify.py", "--from", "alpha"] + list(argv)), \
-                patch("builtins.open", unittest.mock.mock_open()), patch("sys.stdout", new_callable=io.StringIO), \
+                patch.object(notify, "_open_log", lambda p: io.StringIO()), \
+                patch("sys.stdout", new_callable=io.StringIO), \
                 self.assertRaises(SystemExit):
             notify.main()
         return posted, noted

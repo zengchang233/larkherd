@@ -12,9 +12,10 @@
                                         into B as a task, and the group is told the user asked for it
 
 The bot cannot @ itself, so this goes through a local directory the bridge watches (asks/). --from must be your own
-session name: the script walks the process tree to the calling Claude session and refuses a mismatch. --frontdesk is
-accepted only from a session whose working directory is the front desk's (config.WORKDIR): only the bridge starts
-Claude there, and the front desk's session name changes every turn.
+session name: the script walks the process tree to the calling session and refuses a mismatch (interactive TTY fallback
+for --from guards only against non-interactive background misuse, not OS authentication against same-UID code).
+--frontdesk and --exit require an active frontdesk process record verified in the caller's ancestry and are never
+auto-allowed without a verified frontdesk identity (even with a TTY).
 Waits up to --wait seconds for the bridge to report delivered / posted / failed.
 """
 import argparse
@@ -96,15 +97,17 @@ def forward(a, request=None) -> int:
     return 0 if out.get("ok") else 1
 
 
-def is_frontdesk(info: dict) -> bool:
-    """The caller runs in the front desk's working directory (only the bridge starts Claude there)."""
-    workdir = common.setting("WORKDIR")
-    if not workdir or not info or not info.get("cwd"):
+def is_frontdesk(info: dict, *, record_path: Path = None, comm=None, snapshot=None, host: str = None) -> bool:
+    """True only when `info` came from a verified active frontdesk process record matching the live process."""
+    if not isinstance(info, dict) or info.get("role") != "frontdesk":
         return False
-    try:
-        return Path(info["cwd"]).resolve() == Path(workdir).resolve()
-    except OSError:
+    token = info.get("record_token")
+    pid = info.get("pid")
+    if not isinstance(token, tuple) or len(token) != 4 or isinstance(pid, bool) or not isinstance(pid, int):
         return False
+    live = identity._frontdesk_at(pid, record_path or identity.FRONTDESK_RECORD,
+                                  comm or identity.comm_of, snapshot=snapshot, host=host)
+    return bool(live and live.get("record_token") == token)
 
 
 def wait_outcome(path: Path, seconds: float, sleep=time.sleep):
@@ -143,19 +146,23 @@ def main(argv=None) -> int:
     if a.exit:
         a.wait = max(a.wait, 40)  # Esc, /exit and up to 20 s for the process to go
     info = identity.calling_session()
-    if info is not None:
-        if a.frontdesk:
-            if not is_frontdesk(info):
-                print(json.dumps({"ok": False, "error": "--frontdesk 只能由 Lark 前台调用"}, ensure_ascii=False))
-                return 2
-        else:
-            names = identity.names_for(info, common.read_json(HERE / "groups.json", {}).get("groups", {}))
-            if a.sender not in names:
-                print(json.dumps({"ok": False, "error": "--from 只能写自己的会话名",
-                                  "you_are": sorted(names)}, ensure_ascii=False))
-                return 2
+    if a.frontdesk:
+        if not is_frontdesk(info):
+            print(json.dumps({"ok": False, "error": "--frontdesk 只能由活跃的 Lark 前台进程调用"}, ensure_ascii=False))
+            return 2
+    elif info is not None:
+        if info.get("role") == "unverified":
+            print(json.dumps({"ok": False, "error": "无法核验调用会话身份（拒绝未绑定的会话或环境变量伪造）"},
+                             ensure_ascii=False))
+            return 2
+        names = identity.names_for(info, common.read_json(HERE / "groups.json", {}).get("groups", {}))
+        if a.sender not in names:
+            print(json.dumps({"ok": False, "error": "--from 只能写自己的会话名",
+                              "you_are": sorted(names)}, ensure_ascii=False))
+            return 2
     elif not sys.stdin.isatty():
-        print(json.dumps({"ok": False, "error": "找不到调用它的 Claude 会话"}, ensure_ascii=False))
+        # Interactive TTY fallback guards only against non-interactive background misuse, not malicious same-UID code.
+        print(json.dumps({"ok": False, "error": "找不到调用它的会话"}, ensure_ascii=False))
         return 2
     if a.frontdesk and not common.setting("SERVER_NODES") and to_server(a.to):
         return forward(a)

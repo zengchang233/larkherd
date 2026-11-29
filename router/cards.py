@@ -16,6 +16,12 @@ STATUSES = tuple(COLORS)
 def build(*, session: str, title: str, goal: str, summary: str, status: str, done: int, total: int,
           doc_url: str = "", maintainer: str = "", now=None) -> dict:
     status = status if status in COLORS else "进行中"
+    session = common.redact(session or "")
+    title = common.redact(title or "")
+    goal = common.redact(goal or "")
+    summary = common.redact(summary or "")
+    doc_url = common.redact(doc_url or "")
+    maintainer = common.redact(maintainer or "")
     stamp = time.strftime("%m-%d %H:%M", time.localtime(now))
     elements = [
         {"tag": "markdown", "content": f"**当前目标**\n{goal or '（未填写）'}"},
@@ -36,8 +42,9 @@ def pin(chat_id: str, message_id: str):
 
 def patch(message_id: str, card: dict):
     import json
+    safe_card = common.redact_obj(card)
     return common.api("PATCH", f"/open-apis/im/v1/messages/{message_id}",
-                      data={"content": json.dumps(card, ensure_ascii=False)})
+                      data={"content": json.dumps(safe_card, ensure_ascii=False)})
 
 
 def publish(chat_id: str, card: dict, message_id: str = None):
@@ -47,10 +54,10 @@ def publish(chat_id: str, card: dict, message_id: str = None):
         ok, _, err = patch(message_id, card)
         if ok:
             return message_id, notes
-        notes.append(f"卡片原地更新失败（{err}），改为重发")
+        notes.append(f"卡片原地更新失败（{common.redact(str(err))}），改为重发")
     mid, err = common.send_card(card, chat_id=chat_id)
     if not mid:
-        notes.append(f"卡片发送失败（{err}）")
+        notes.append(f"卡片发送失败（{common.redact(str(err))}）")
         return message_id, notes
     try:
         import levels
@@ -59,5 +66,5 @@ def publish(chat_id: str, card: dict, message_id: str = None):
         pass
     ok, _, err = pin(chat_id, mid)
     if not ok:
-        notes.append(f"群置顶失败（{err}）")
+        notes.append(f"群置顶失败（{common.redact(str(err))}）")
     return mid, notes

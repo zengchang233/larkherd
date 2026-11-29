@@ -2,19 +2,16 @@
 """Test hook: feed the bridge group events shaped like the ones lark-cli consume delivers, for tests that would
 otherwise need the owner to type in Lark (a bot cannot @ itself; slash commands only count from the owner).
 
-The events enter at the same place real ones do (the bridge's group work queue), so every rule still applies.
-Off unless router/inject/enabled.json exists with an "until" no more than 4 hours ahead; every injected event is
-logged in bridge.log as "injected test event". Nothing here can reach the front desk (private chat) or the asks.
-
-    inject.py enable --hours 3
-    inject.py send --group host-b/lark-test2 --text '跑一下 echo hi'
-    inject.py send --group host-b/lark-test2 --text '/esc' --no-at
-    inject.py send --group host-b/lark-test2 --type image --mid om_xxx      # a real image message (bot-sent is fine)
-    inject.py send --group host-b/lark-test2 --type file --mid om_xxx       # a real file message
-    inject.py disable
+The events enter at the same place real ones do (the bridge's group work queue), go through accept(mid) deduplication,
+and every rule still applies. Two prerequisites are required for consumption:
+  1. The bridge must be started with config.ENABLE_TEST_INJECTION = True (default False in production).
+  2. router/inject/enabled.json must exist with an "until" no more than 4 hours ahead.
+Running `inject.py enable` only opens the time window; it cannot enable polling in a production bridge.
+Every injected event is logged in bridge.log as "injected test event". Nothing here can reach the front desk.
 """
 import argparse
 import json
+import os
 import sys
 import time
 import uuid
@@ -32,7 +29,17 @@ MAX_WINDOW = 4 * 3600
 
 def enabled(now=None) -> bool:
     now = time.time() if now is None else now
-    until = (common.read_json(ENABLED, {}) or {}).get("until") or 0
+    try:
+        if ENABLED.is_symlink():
+            return False
+    except OSError:
+        return False
+    data = common.read_json(ENABLED, None)
+    if not isinstance(data, dict):
+        return False
+    until = data.get("until")
+    if isinstance(until, bool) or not isinstance(until, (int, float)):
+        return False
     return now < until <= now + MAX_WINDOW
 
 
@@ -64,7 +71,7 @@ def build(group: str, text: str = "", mtype: str = "text", mid: str = None, at: 
     return {"chat_id": g["chat_id"], "chat_type": "group", "message_id": mid or f"om_inject_{uuid.uuid4().hex[:16]}",
             "message_type": mtype, "content": content if mtype not in ("image", "file", "media") else "",
             "mentions": mentions if mtype not in ("image", "file", "media") else [],
-            "sender_id": sender or config.USER_OPEN_ID, "sender_type": "user",
+            "sender_id": sender or config.USER_OPEN_ID or common.load_server_owner(sync=True), "sender_type": "user",
             "create_time": str(int(time.time() * 1000))}
 
 

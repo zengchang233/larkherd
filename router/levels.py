@@ -62,6 +62,11 @@ def _save(path, data):
 def card(level, session, body, *, note="", mention_ids=(), full=None, full_title="展开全文"):
     """Lark card (JSON 2.0, see common.card_v2: headings, tables and code blocks render). body is markdown; note a
     small grey line above it; full goes in a collapsed panel."""
+    session = common.redact(session or "")
+    body = common.redact(body or "")
+    note = common.redact(note or "")
+    full = common.redact(full) if full is not None else None
+    full_title = common.redact(full_title or "展开全文")
     elements = []
     ats = " ".join(f"<at id={m}></at>" for m in mention_ids if m)
     if note:
@@ -106,6 +111,10 @@ class Poster:
         if not chat_id:
             return []
         text = common.redact(text or "")
+        note = common.redact(note or "")
+        session = common.redact(session or "")
+        summary = common.redact(summary) if summary is not None else None
+        full = common.redact(full) if full is not None else None
         if level == REPLY:
             self.reset(chat_id)
             return self.send(text, chat_id=chat_id, mention=mention)
@@ -125,7 +134,10 @@ class Poster:
         return self.send(f"{lead}\n{text}", chat_id=chat_id, mention=mentions[0] if mentions else None)
 
     def _record(self, chat_id, line, session, full=None):
-        line = " ".join((line or "").split()) if not full else (line or "").strip()
+        line = common.redact(line or "")
+        full = common.redact(full) if full is not None else None
+        session = common.redact(session or "")
+        line = " ".join(line.split()) if not full else line.strip()
         path = _path(chat_id, self.root)
         now = self.clock()
         with common.file_lock(path):
@@ -133,7 +145,7 @@ class Poster:
             rec = data.get("record") or {}
             if (not full and self.send_card and self.patch_card and rec.get("mid") and not rec.get("full")
                     and now - rec.get("at", 0) <= MERGE_WINDOW and len(rec.get("lines") or []) < MERGE_MAX_LINES):
-                lines = (rec.get("lines") or []) + [line]
+                lines = [common.redact(x) for x in (rec.get("lines") or [])] + [line]
                 ok, _, err = self.patch_card(rec["mid"], card(RECORD, session, self._lines(lines)))
                 if ok:
                     data["record"] = dict(rec, lines=lines, at=now)
@@ -176,7 +188,7 @@ def note_sent(chat_id, text, level, root=None, clock=time.time):
     with common.file_lock(path):
         data = _state(path)
         notes = [n for n in data.get("notes") or [] if now - n.get("at", 0) < NOTE_KEEP_SECONDS][-9:]
-        notes.append({"at": now, "level": level, "text": (text or "")[:20000]})
+        notes.append({"at": now, "level": level, "text": common.redact(text or "")[:20000]})
         data["notes"] = notes
         _save(path, data)
 

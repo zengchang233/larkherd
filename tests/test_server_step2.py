@@ -62,7 +62,9 @@ class PairingTests(Tmp):
         self.assertEqual(stat.S_IMODE(os.stat(owner).st_mode), 0o600)
         self.assertFalse((self.home / sp.PAIRING).exists())
         self.assertEqual(sp.read_owner(self.home), "ou_me")
-        self.assertEqual(self.desk(now).check("ou_other", "oc_x", code)[0], "wrong")  # used up
+        # Consumed code cannot pair another sender; already_paired reports the committed owner.
+        out2, rep2, own2 = self.desk(now).check_with_owner("ou_other", "oc_x", code)
+        self.assertEqual((out2, rep2, own2), ("already_paired", None, "ou_me"))
 
     def test_wrong_expired_and_spent_codes_all_get_the_same_answer(self):
         now = [1000.0]
@@ -70,26 +72,35 @@ class PairingTests(Tmp):
         desk = self.desk(now)
         wrong = "0" * 8 if code != "0" * 8 else "1" * 8
         replies = set()
-        for i in range(sp.MAX_ATTEMPTS):
+        for _ in range(sp.MAX_ATTEMPTS):
             now[0] += sp.REPLY_EVERY
-            outcome, reply = desk.check("ou_x", "oc", wrong)
+            outcome, reply = desk.check("ou_x", "oc_dm", wrong)
             self.assertEqual(outcome, "wrong")
             replies.add(reply)
+        # 6th try by ou_x is refused before comparison and does not consume another global attempt
         now[0] += sp.REPLY_EVERY
-        self.assertEqual(desk.check("ou_me", "oc", code)[0], "wrong")  # spent after MAX_ATTEMPTS tries
-        replies.add(desk.check("ou_me2", "oc", code)[1])
+        self.assertEqual(desk.check("ou_x", "oc_dm", wrong), ("wrong", sp.NEUTRAL))
+        self.assertEqual(json.loads((self.home / sp.PAIRING).read_text())["attempts"], sp.MAX_ATTEMPTS)
+        # Five wrong guesses by ou_x must NOT invalidate the owner's correct code
+        now[0] += sp.REPLY_EVERY
+        self.assertEqual(desk.check("ou_me", "oc_dm", code), ("paired", sp.PAIRED))
+        self.assertEqual(sp.read_owner(self.home), "ou_me")
         self.assertEqual(replies, {sp.NEUTRAL})
-        later = self.code(now=5000.0)
-        now[0] = 5000.0 + sp.VALID_FOR + 1
-        self.assertEqual(desk.check("ou_me", "oc", later), ("wrong", sp.NEUTRAL))  # expired
-        self.assertFalse((self.home / sp.OWNER).exists())
+        # Fresh unpaired home for expired code check
+        home2 = self.home / "expired_case"
+        home2.mkdir()
+        later, rec2 = sp.issue(5000.0)
+        self.assertTrue(ra.pairing_setup(str(home2), rec2, now=5000.0)["ok"])
+        now2 = [5000.0 + sp.VALID_FOR + 1]
+        self.assertEqual(sp.Desk(home2, clock=lambda: now2[0]).check("ou_me", "oc_dm", later), ("wrong", sp.NEUTRAL))
+        self.assertFalse((home2 / sp.OWNER).exists())
 
     def test_answers_are_spaced_and_shapes_are_strict(self):
         now = [1000.0]
         desk = self.desk(now)
-        self.assertEqual(desk.check("ou_x", "oc", "你好"), ("not_code", sp.NOT_PAIRED))
-        self.assertEqual(desk.check("ou_x", "oc", "你好")[1], None)  # within REPLY_EVERY: quiet
-        self.assertEqual(desk.check("bot", "oc", "12345678"), ("no_sender", None))
+        self.assertEqual(desk.check("ou_x", "oc_dm", "你好"), ("not_code", sp.NOT_PAIRED))
+        self.assertEqual(desk.check("ou_x", "oc_dm", "你好")[1], None)  # within REPLY_EVERY: quiet
+        self.assertEqual(desk.check("bot", "oc_dm", "12345678"), ("no_sender", None))
         self.assertEqual(sp.normalize("１２３４-５６７８"), "12345678")
         self.assertEqual(sp.normalize(" 1234 5678 "), "12345678")
         for bad in ("1234567", "123456789", "12345678 please", "abcd5678", ""):
@@ -99,15 +110,40 @@ class PairingTests(Tmp):
 class ExecTests(Tmp):
     def test_only_claude_print_turns_inside_home(self):
         home = str(self.home)
-        ok = sfx.check({"mode": "frontdesk_turn", "argv": ["/x/bin/claude", "-p", "hi"], "cwd": home + "/fd"}, home)
-        self.assertEqual(ok, (["/x/bin/claude", "-p", "hi"], os.path.realpath(home + "/fd")))
-        for bad in ({"mode": "frontdesk_turn", "argv": ["bash", "-p", "x"], "cwd": home + "/fd"},
-                    {"mode": "frontdesk_turn", "argv": ["claude", "--resume", "x"], "cwd": home + "/fd"},
-                    {"mode": "frontdesk_turn", "argv": ["claude", "-p"], "cwd": "/etc"},
-                    {"mode": "frontdesk_turn", "argv": ["claude", "-p"], "cwd": home + "/../x"},
-                    {"mode": "send", "argv": ["claude", "-p"], "cwd": home + "/fd"},
-                    {"mode": "frontdesk_turn", "argv": "claude -p", "cwd": home + "/fd"}):
-            self.assertIsNone(sfx.check(bad, home), bad)
+        manifest = {
+            "version": 1,
+            "claude_bin": home + "/bin/claude",
+            "agy_bin": home + "/bin/agy",
+            "workdir": home + "/fd",
+            "allowed_env_keys": list(sfx.DEFAULT_ALLOWED_ENV_KEYS),
+        }
+        # Legacy argv/cwd requests must always fail even when basename and cwd look plausible
+        for legacy in (
+            {"mode": "frontdesk_turn", "argv": ["/x/bin/claude", "-p", "hi"], "cwd": home + "/fd"},
+            {"mode": "frontdesk_turn", "argv": ["bash", "-p", "x"], "cwd": home + "/fd"},
+            {"mode": "frontdesk_turn", "argv": ["claude", "--resume", "x"], "cwd": home + "/fd"},
+            {"mode": "frontdesk_turn", "argv": ["claude", "-p"], "cwd": "/etc"},
+            {"mode": "send", "argv": ["claude", "-p"], "cwd": home + "/fd"},
+            {"version": 1, "op": "hello", "mode": "frontdesk_turn", "kind": "claude", "prompt": "hi",
+             "options": {}, "argv": ["/x/bin/claude", "-p", "hi"]},
+        ):
+            self.assertFalse(sfx.validate_request(legacy)[0], legacy)
+        # Positive case uses ONLY the manifest binary and a typed v1 request
+        req = {
+            "version": 1,
+            "op": "hello",
+            "mode": "frontdesk_turn",
+            "kind": "claude",
+            "prompt": "hi",
+            "options": {"permission_mode": "bypass", "fresh_next": False},
+        }
+        ok, norm, why = sfx.validate_request(req)
+        self.assertTrue(ok, why)
+        argv, workdir, _, err = sfx.build_engine_argv(norm, manifest, home=home, check_executable=False)
+        self.assertEqual(err, "")
+        self.assertEqual(argv[:3], [home + "/bin/claude", "-p", "hi"])
+        self.assertIn("--dangerously-skip-permissions", argv)
+        self.assertEqual(os.path.realpath(workdir), os.path.realpath(home + "/fd"))
 
 
 FAKE_CLAUDE = """#!%s
@@ -118,6 +154,13 @@ print(json.dumps({"type": "result", "result": "答：" + sys.argv[2], "session_i
 """
 
 
+def _write_active_leader(root: Path, node: str, epoch: str):
+    relay.private_dir(root)
+    rec = {"version": 1, "node": node, "pid": os.getpid(), "epoch": epoch, "since": time.time(), "active": True}
+    sfx.secure_write_atomic(root / "leader.json", (json.dumps(rec) + "\n").encode("utf-8"),
+                            mode=0o600, check_parent_private=True)
+
+
 class FrontDeskTests(Tmp):
     def desk(self, spawn):
         self.state = {}
@@ -125,38 +168,68 @@ class FrontDeskTests(Tmp):
         return sf.FrontDesk(self.state, lambda: self.saves.append(1), spawn, node="node7", log=lambda m: None)
 
     def test_turn_through_the_relay_with_the_fixed_exec_entrypoint(self):
+        import shutil
         bin_dir = self.home / "bin"
         bin_dir.mkdir()
         fake = bin_dir / "claude"
         fake.write_text(FAKE_CLAUDE % sys.executable)
         fake.chmod(0o755)
+        exec_dir = self.home / "exec"
+        exec_dir.mkdir(mode=0o700)
+        shutil.copy2(ROUTER / "server_frontdesk_exec.py", exec_dir / "server_frontdesk_exec.py")
+        shutil.copy2(ROUTER / "remote_agent.py", exec_dir / "remote_agent.py")
+        manifest = {
+            "version": 1,
+            "claude_bin": str(fake),
+            "agy_bin": str(bin_dir / "agy"),
+            "workdir": str(self.home / "frontdesk"),
+            "allowed_env_keys": list(sfx.DEFAULT_ALLOWED_ENV_KEYS),
+        }
+        sfx.secure_write_atomic(exec_dir / "frontdesk-exec.json", sfx.canonical_manifest_bytes(manifest), mode=0o600)
         root = self.home / "server"
         stop = threading.Event()
+        epoch = f"node8:{os.getpid()}:fd1"
+        _write_active_leader(root, "node8", epoch)
         relay.write_heartbeat(root, "node7", leader=False, bus="stopped")
-        r = relay.Relay(root, "node7", argv=lambda: [sys.executable, "-u", "-c", remote.BOOT], poll_every=0.03)
-        threading.Thread(target=r.serve, args=(stop,), daemon=True).start()
-        try:
-            transport = relay.Transport(root, "node8", NODES, poll_every=0.03)
-            with patch.dict(os.environ, {"HOME": str(self.home)}), \
-                    patch.multiple(config, CLAUDE=str(fake), WORKDIR=self.home / "frontdesk", create=True):
-                desk = self.desk(sf.spawner(transport, "node7", root))
-                self.assertEqual(desk.run("你好"), "答：你好")
-                self.assertEqual(self.state["frontdesk"]["session_id"], "sess-1")
-                self.assertIn("--resume", desk.command("下一条"))
-                self.assertTrue((self.home / "frontdesk").is_dir())
-        finally:
-            stop.set()
-            time.sleep(0.1)
+        relay.write_heartbeat(root, "node8", leader=True, bus="running")
+        r = relay.Relay(
+            root, "node7",
+            argv=lambda: [sys.executable, "-u", "-c", remote.BOOT],
+            nodes=NODES, owned_hosts={n: n for n in NODES}, frontdesk_node="node7",
+            poll_every=0.03,
+        )
+        with patch.object(relay, "HERE", exec_dir):
+            rt = threading.Thread(target=r.serve, args=(stop,), daemon=True)
+            rt.start()
+            try:
+                transport = relay.Transport(root, "node8", NODES, poll_every=0.03, epoch=epoch)
+                with patch.dict(os.environ, {"HOME": str(self.home)}), \
+                        patch.multiple(config, CLAUDE=str(fake), WORKDIR=self.home / "frontdesk",
+                                       FRONTDESK_NODE="node7", SERVER_NODES={n: n for n in NODES}, create=True):
+                    desk = self.desk(sf.spawner(transport, "node7", root))
+                    self.assertEqual(desk.run("你好"), "答：你好")
+                    self.assertEqual(self.state["frontdesk"]["session_id"], "sess-1")
+                    self.assertIn("--resume", desk.command("下一条"))
+                    self.assertTrue((self.home / "frontdesk").is_dir())
+            finally:
+                stop.set()
+                rt.join(5)
 
     def test_node_down_cancel_and_errors(self):
+        import io
         root = self.home / "server"
-        transport = relay.Transport(root, "node8", NODES)
-        desk = self.desk(sf.spawner(transport, "node7", root))
-        self.assertIn("node7 现在没有响应", desk.run("x"))
+        epoch = f"node8:{os.getpid()}:fd2"
+        _write_active_leader(root, "node8", epoch)
+        relay.write_heartbeat(root, "node8", leader=True, bus="running")
+        transport = relay.Transport(root, "node8", NODES, epoch=epoch)
+        with patch.multiple(config, FRONTDESK_NODE="node7", SERVER_NODES={n: n for n in NODES}, create=True):
+            desk = self.desk(sf.spawner(transport, "node7", root))
+            self.assertIn("node7 现在没有响应", desk.run("x"))
 
         class Proc:
             def __init__(self, lines):
                 self.lines, self.killed = list(lines), False
+                self.stdin = io.BytesIO()
 
             @property
             def stdout(self):
@@ -170,11 +243,11 @@ class FrontDeskTests(Tmp):
 
             def kill(self):
                 self.killed = True
-        bad = self.desk(lambda argv, cwd: Proc([b'{"type": "bridge_error", "code": "bad_request"}\n']))
+        bad = self.desk(lambda req: Proc([b'{"type": "bridge_error", "code": "bad_request"}\n']))
         self.assertIn("bad_request", bad.run("x"))
         holder = {}
 
-        def slow(argv, cwd):
+        def slow(req):
             holder["p"] = Proc([])
             return holder["p"]
         d = self.desk(slow)
@@ -283,11 +356,19 @@ class LeaderDmTests(Tmp):
         p.start()
         self.addCleanup(p.stop)
         self.stop = threading.Event()
-        self.addCleanup(self.stop.set)
         self.gm, self.desk = FakeGM(), Desk()
         self.lead = sb.Leader("node7", NODES, self.home / "server", stop=self.stop, transport=None,
                               log=lambda m: None, build=lambda t, s, l, o=None: self.gm,
-                              pairing=sp.Desk(self.home), frontdesk=lambda: self.desk)
+                              pairing=sp.Desk(self.home), frontdesk=lambda: self.desk,
+                              groups_store=self.home / "groups.json",
+                              remote_state_path=self.home / "remote_state.json",
+                              style_state_path=self.home / "group_style.json")
+
+    def tearDown(self):
+        try:
+            self.lead.quiesce()
+        finally:
+            super().tearDown()
 
     def dm(self, mid, text, sender="ou_me", mtype="text", reply_to=None):
         ev = {"message_id": mid, "chat_type": "p2p", "sender_id": sender, "chat_id": "oc_dm", "message_type": mtype,
@@ -295,6 +376,7 @@ class LeaderDmTests(Tmp):
         return self.lead.route(dict(ev, reply_to=reply_to) if reply_to else ev)
 
     def test_pairing_then_owner_only_front_desk(self):
+        self.lead.claim()
         code, rec = sp.issue()
         ra.pairing_setup(str(self.home), rec)
         self.assertEqual(self.dm("om_1", "派个活"), "not_owner")  # unpaired: only the hint
@@ -316,8 +398,18 @@ class LeaderDmTests(Tmp):
         self.assertEqual(self.dm("om_4", "看下 node8 上的日志"), "seen")
 
     def paired(self):
-        (self.home / ".config" / "lark-bridge").mkdir(parents=True)
-        self.lead.owner = "ou_me"
+        lb = self.home / ".config" / "lark-bridge"
+        lb.mkdir(parents=True, exist_ok=True)
+        os.chmod(lb, 0o700)
+        owner_file = lb / "server-owner.json"
+        sfx.secure_write_atomic(
+            owner_file,
+            (json.dumps({"version": 1, "open_id": "ou_me", "chat_id": "oc_dm", "paired_at": 1000}) + "\n").encode(),
+            mode=0o600, check_parent_private=True,
+        )
+        self.lead._reload_owner_dormant()
+        if not self.lead._claimed:
+            self.lead.claim()
         self.lead.start_owner_side()
 
     def test_a_forwarded_card_and_the_text_quoting_it_reach_the_front_desk_together(self):
@@ -349,7 +441,11 @@ class LeaderDmTests(Tmp):
         self.assertIn("node8/alpha:True", texts)
 
     def test_cut_off_turn_is_announced_and_missed_dms_are_caught_up(self):
-        self.lead.state.update(turn={"text": "长任务", "at": 1}, p2p_chat_id="oc_dm")
+        sfx.secure_write_atomic(
+            sb.STATE,
+            json.dumps({"turn": {"text": "长任务", "at": 1}, "p2p_chat_id": "oc_dm"}).encode("utf-8"),
+            mode=0o600,
+        )
         items = [{"message_id": "om_old", "sender": {"id": "ou_me"}, "msg_type": "text",
                   "create_time": str(int(time.time() * 1000)), "body": {"content": json.dumps({"text": "在吗"})}},
                  {"message_id": "om_bot", "sender": {"id": "cli_x"}, "msg_type": "text",
@@ -365,6 +461,8 @@ class LeaderDmTests(Tmp):
         while not self.desk.ran and time.time() < deadline:
             time.sleep(0.05)
         self.assertEqual(self.desk.ran, ["在吗"])
+        while "turn" in json.loads(sb.STATE.read_text()) and time.time() < deadline:
+            time.sleep(0.05)
         self.assertNotIn("turn", json.loads(sb.STATE.read_text()))
 
     def test_sessions_snapshot_for_the_front_desk(self):
@@ -406,6 +504,28 @@ class RelayRoutingTests(unittest.TestCase):
                 patch.object(remote, "default_run", return_value=fake):
             self.assertEqual(testdirs.one_shot("node9", {"mode": "make_test", "name": "t"})["ok"], True)
         self.assertEqual(calls, [remote.command("node9")])
+        # Real server Transport refuses no-epoch make_test while allowing valid no-epoch spawn
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "server"
+            seen_local = []
+
+            def local_run(argv, **kw):
+                seen_local.append((argv, kw["input"]))
+                return subprocess.CompletedProcess(argv, 0, b'{"ev":"result","ok":true,"cwd":"/h/x","pane":"p"}\n', b"")
+            t = relay.Transport(root, "node9", NODES, local_run=local_run)
+            with patch.multiple(config, REMOTE_HOSTS={n: n for n in NODES},
+                                SERVER_NODES={n: n for n in NODES}, create=True):
+                refused = testdirs.one_shot("node9", {"mode": "make_test", "name": "t"}, run=t.run)
+                self.assertFalse(refused.get("ok"))
+                self.assertEqual(seen_local, [])
+                ok_spawn = testdirs.one_shot("node9", {
+                    "mode": "spawn", "kind": "claude", "name": "s1", "label": "s1 · demo",
+                    "cwd": "~", "args": ["-n", "s1", "--dangerously-skip-permissions"],
+                }, run=t.run)
+                self.assertTrue(ok_spawn.get("ok"))
+                self.assertEqual(len(seen_local), 1)
+                sent_hello = json.loads(seen_local[0][1].decode("utf-8"))
+                self.assertEqual((sent_hello["label"], sent_hello["host_label"]), ("s1 · demo", "node9"))
 
     def test_server_needs_a_host_to_open_a_session(self):
         import spawn_session

@@ -24,12 +24,22 @@ import server_frontdesk as sf  # noqa: E402
 import server_frontdesk_exec as sfx  # noqa: E402
 
 FAKE_AGY = """#!%s
-import json, os, sys
+import json, os, sys, time
 a = sys.argv[1:]
 cid = a[a.index('--resume') + 1] if '--resume' in a else 'conv-new'
 rules = os.path.exists('GEMINI.md') and 'SERVER_ROUTER.md' in open('GEMINI.md').read()
-rec = os.environ.get('FD_RECORD')
-seen = os.path.exists(rec) and json.load(open(rec)).get('pid') == os.getpid() if rec else False
+rec = %r
+seen = False
+if rec:
+    for _ in range(40):
+        try:
+            d = json.load(open(rec))
+            if d.get('pid') == os.getpid() and d.get('kind') == 'agy' and d.get('process_start'):
+                seen = True
+                break
+        except Exception:
+            pass
+        time.sleep(0.01)
 print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)
 print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': cid,
       'response': 'agy:' + a[a.index('-p') + 1][-6:] + ' rules=%%s record=%%s' %% (rules, seen),
@@ -37,9 +47,19 @@ print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversati
 """
 
 FAKE_CLAUDE = """#!%s
-import json, sys
+import json, os, sys, time
 a = sys.argv[1:]
 sid = a[a.index('--resume') + 1] if '--resume' in a else 'claude-new'
+rec = %r
+if rec:
+    for _ in range(40):
+        try:
+            d = json.load(open(rec))
+            if d.get('pid') == os.getpid() and d.get('kind') == 'claude' and d.get('process_start'):
+                break
+        except Exception:
+            pass
+        time.sleep(0.01)
 print(json.dumps({'type': 'system', 'session_id': sid}), flush=True)
 print(json.dumps({'type': 'result', 'result': 'claude:' + a[a.index('-p') + 1][-6:], 'session_id': sid,
       'num_turns': 1}), flush=True)
@@ -48,34 +68,57 @@ print(json.dumps({'type': 'result', 'result': 'claude:' + a[a.index('-p') + 1][-
 
 class Local:
     """A transport whose own node is the front desk node: turns run as local processes."""
-    me = "node7"
+
+    def __init__(self, epoch):
+        self.me = "node7"
+        self.nodes = ["node7"]
+        self.epoch = epoch
 
 
 class ServerDeskTests(base.Tmp):
     def setUp(self):
+        import shutil
+        import server_relay as relay
         super().setUp()
         self.bin = self.home / "bin"
         self.bin.mkdir()
-        for name, body in (("agy", FAKE_AGY), ("claude", FAKE_CLAUDE)):
-            f = self.bin / name
-            f.write_text(body % sys.executable)
-            f.chmod(f.stat().st_mode | stat.S_IEXEC)
         self.fd = self.home / "fd"
         self.record = self.home / "frontdesk.process.json"
+        for name, body in (("agy", FAKE_AGY), ("claude", FAKE_CLAUDE)):
+            f = self.bin / name
+            f.write_text(body % (sys.executable, str(self.record)))
+            f.chmod(f.stat().st_mode | stat.S_IEXEC)
+        shutil.copy2(Path(__file__).resolve().parents[1] / "router" / "server_frontdesk_exec.py",
+                     self.home / "server_frontdesk_exec.py")
+        manifest = {
+            "version": 1,
+            "claude_bin": str(self.bin / "claude"),
+            "agy_bin": str(self.bin / "agy"),
+            "workdir": str(self.fd),
+            "allowed_env_keys": list(sfx.DEFAULT_ALLOWED_ENV_KEYS),
+        }
+        sfx.secure_write_atomic(self.home / "frontdesk-exec.json", sfx.canonical_manifest_bytes(manifest), mode=0o600)
+        self.root = self.home / "server"
+        epoch = f"node7:{os.getpid()}:sw1"
+        relay.private_dir(self.root)
+        sfx.secure_write_atomic(
+            self.root / "leader.json",
+            (json.dumps({"version": 1, "node": "node7", "pid": os.getpid(), "epoch": epoch,
+                         "since": time.time(), "active": True}) + "\n").encode("utf-8"),
+            mode=0o600, check_parent_private=True,
+        )
+        relay.write_heartbeat(self.root, "node7", leader=True, bus="running")
         self.patches = [patch.multiple(config, CLAUDE=str(self.bin / "claude"), AGY=str(self.bin / "agy"),
-                                       WORKDIR=self.fd, FRONTDESK_KIND="claude", create=True),
+                                       WORKDIR=self.fd, FRONTDESK_KIND="claude", FRONTDESK_NODE="node7",
+                                       SERVER_NODES={"node7": "h7"}, create=True),
                         patch.object(sf, "RECORD", self.record),
-                        patch.object(sf, "HERE", self.home),
-                        patch.dict(os.environ, {"FD_RECORD": str(self.record)})]
+                        patch.object(sf, "HERE", self.home)]
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
         self.state, self.logs = {"frontdesk": {"session_id": "claude-old", "fresh_next": False}}, []
-        clean = lambda: dict(os.environ)  # noqa: E731  the fake agy reads FD_RECORD
-        p = patch.object(sf.envpolicy, "clean_env", clean)
-        p.start()
-        self.addCleanup(p.stop)
-        self.desk = sf.FrontDesk(self.state, lambda: None, sf.spawner(Local(), "node7", log_path=self.home / "e.log"),
+        self.desk = sf.FrontDesk(self.state, lambda: None,
+                                 sf.spawner(Local(epoch), "node7", root=self.root, log_path=self.home / "e.log"),
                                  node="node7", log=self.logs.append)
 
     def test_switch_back_and_forth_keeps_both_sessions(self):
@@ -119,31 +162,62 @@ class ServerDeskTests(base.Tmp):
 class ExecTests(base.Tmp):
     def test_agy_print_turns_are_allowed_too(self):
         home = str(self.home)
-        ok = sfx.check({"mode": "frontdesk_turn", "argv": ["/x/bin/agy", "-p", "hi"], "cwd": home + "/fd"}, home)
-        self.assertEqual(ok[0], ["/x/bin/agy", "-p", "hi"])
-        self.assertIsNone(sfx.check({"mode": "frontdesk_turn", "argv": ["agy", "--resume", "x"], "cwd": home + "/fd"},
-                                    home))
-        self.assertIsNone(sfx.check({"mode": "frontdesk_turn", "argv": ["agyx", "-p", "x"], "cwd": home + "/fd"},
-                                    home))
+        manifest = {
+            "version": 1,
+            "claude_bin": home + "/bin/claude",
+            "agy_bin": home + "/bin/agy",
+            "workdir": home + "/fd",
+            "allowed_env_keys": list(sfx.DEFAULT_ALLOWED_ENV_KEYS),
+        }
+        # Reversed: /x/bin/agy from request argv is rejected; legal agy uses manifest binary only
+        for bad in (
+            {"mode": "frontdesk_turn", "argv": ["/x/bin/agy", "-p", "hi"], "cwd": home + "/fd"},
+            {"mode": "frontdesk_turn", "argv": ["agy", "--resume", "x"], "cwd": home + "/fd"},
+            {"mode": "frontdesk_turn", "argv": ["agyx", "-p", "x"], "cwd": home + "/fd"},
+        ):
+            self.assertFalse(sfx.validate_request(bad)[0], bad)
+        req = {
+            "version": 1,
+            "op": "hello",
+            "mode": "frontdesk_turn",
+            "kind": "agy",
+            "prompt": "hi",
+            "options": {"permission_mode": "bypass", "model": "gemini-4-neon", "effort": "xhigh",
+                        "rules_text": "# rules\n"},
+        }
+        ok, norm, why = sfx.validate_request(req)
+        self.assertTrue(ok, why)
+        argv, _, _, err = sfx.build_engine_argv(norm, manifest, home=home, check_executable=False)
+        self.assertEqual(err, "")
+        self.assertEqual(argv[0], home + "/bin/agy")
+        self.assertIn("-p", argv)
+        self.assertIn("--model", argv)
 
     def test_record_written_and_only_its_own_removed(self):
         path = str(self.home / "rec.json")
-        sfx.write_record(4242, "/h/fd", path=path)
-        rec = json.loads(Path(path).read_text())
-        self.assertEqual((rec["pid"], rec["comm"], rec["cwd"]), (4242, "agy", "/h/fd"))
+        snap = lambda pid: {"pid": pid, "uid": os.getuid(), "comm": "agy", "process_start": "test:100"}
+        rec = sfx.write_record(4242, str(self.home / "fd"), kind="agy", path=path, host="node7", snapshot_fn=snap)
+        self.assertEqual((rec["version"], rec["host"], rec["pid"], rec["process_start"], rec["kind"], rec["comm"]),
+                         (1, "node7", 4242, "test:100", "agy", "agy"))
         self.assertEqual(oct(Path(path).stat().st_mode & 0o777), "0o600")
-        sfx.drop_record(9999, path=path)  # another turn's pid: kept
-        self.assertTrue(Path(path).exists())
-        sfx.drop_record(4242, path=path)
+        # Any mismatch in (host, pid, process_start, kind) refuses to delete the active record
+        for wrong in (("node8", 4242, "test:100", "agy"), ("node7", 9999, "test:100", "agy"),
+                      ("node7", 4242, "test:200", "agy"), ("node7", 4242, "test:100", "claude")):
+            self.assertFalse(sfx.drop_record(wrong, path=path))
+            self.assertTrue(Path(path).exists())
+        self.assertTrue(sfx.drop_record(sfx.record_token(rec), path=path))
         self.assertFalse(Path(path).exists())
 
     def test_identity_ignores_a_record_from_another_host(self):
+        import socket
         path = self.home / "rec.json"
-        path.write_text(json.dumps({"pid": 77, "kind": "agy", "cwd": "/h/fd", "comm": "agy", "host": "elsewhere"}))
-        self.assertIsNone(identity._frontdesk_at(77, path, lambda pid: "agy"))
-        path.write_text(json.dumps({"pid": 77, "kind": "agy", "cwd": "/h/fd", "comm": "agy",
-                                    "host": __import__("socket").gethostname()}))
-        self.assertEqual(identity._frontdesk_at(77, path, lambda pid: "agy")["cwd"], "/h/fd")
+        snap = lambda pid: {"pid": pid, "uid": os.getuid(), "comm": "agy", "process_start": "test:77"}
+        path.write_text(json.dumps({"version": 1, "pid": 77, "kind": "agy", "cwd": "/h/fd", "comm": "agy",
+                                    "process_start": "test:77", "host": "elsewhere"}))
+        self.assertIsNone(identity._frontdesk_at(77, path, lambda pid: "agy", snapshot=snap))
+        path.write_text(json.dumps({"version": 1, "pid": 77, "kind": "agy", "cwd": "/h/fd", "comm": "agy",
+                                    "process_start": "test:77", "host": socket.gethostname()}))
+        self.assertEqual(identity._frontdesk_at(77, path, lambda pid: "agy", snapshot=snap)["cwd"], "/h/fd")
 
 
 class LeaderMenuTests(base.LeaderDmTests):

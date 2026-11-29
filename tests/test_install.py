@@ -165,10 +165,18 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertIn("ACCESS_GATE = {}", config)
         self.assertTrue((code / "clusters.json").is_file())
         self.assertTrue((code / "server_bridge.py").is_file())
+        self.assertEqual(oct((code / "frontdesk-exec.json").stat().st_mode & 0o777), "0o600")
+        manifest = json.loads((code / "frontdesk-exec.json").read_text())
+        self.assertEqual(manifest["version"], 1)
+        self.assertEqual(manifest["claude_bin"], "/opt/c/claude")
+        self.assertEqual(manifest["agy_bin"], "~/.local/bin/agy")
+        self.assertEqual(manifest["workdir"], "~/lark-bridge-frontdesk")
         self.assertTrue(os.access(self.base() / "boot.sh", os.X_OK))
         self.assertEqual([c[-1] for c in self.calls if c[-1] in ("install-cron", "boot")], ["install-cron", "boot"])
         pairing = json.loads((self.home / ".config/lark-bridge/server-pairing.json").read_text())
-        self.assertEqual(sorted(pairing), ["attempts", "expires", "hash", "salt"])
+        self.assertEqual(sorted(pairing), ["attempts", "expires", "hash", "issued_at", "legacy_attempts",
+                                           "salt", "senders", "version", "window", "window_attempts"])
+        self.assertEqual(pairing["version"], 1)
         text = "\n".join(self.said)
         self.assertIn("配对码：", text)
         self.assertNotIn(SECRET, text)
@@ -199,7 +207,9 @@ class LinuxInstallTests(unittest.TestCase):
 
     def test_running_it_again_upgrades_without_asking_again(self):
         self.assertEqual(self.go(), 0)
-        (self.home / ".config/lark-bridge/server-owner.json").write_text('{"open_id": "ou_me"}')
+        owner = self.home / ".config/lark-bridge/server-owner.json"
+        owner.write_text(json.dumps({"version": 1, "open_id": "ou_me", "chat_id": "oc_dm", "paired_at": 1000}))
+        owner.chmod(0o600)
         self.said.clear()
         self.assertEqual(self.go(), 0, "\n".join(self.said))
         self.assertEqual(len(self.secrets), 1)  # the secret was asked for once only
@@ -209,6 +219,18 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertIn("旧的备份在 .prev-", text)
         self.assertIn("已配对主人", text)
         self.assertNotIn("配对码：", text)
+        self.assertNotIn("要换人，运行 install.py --platform linux --pair", text)
+        # Manifest-only change (discovered tool path changes) updates manifest and backs up previous copy
+        self.bin["claude"] = "/opt/c2/claude"
+        self.said.clear()
+        self.assertEqual(self.go(), 0, "\n".join(self.said))
+        manifest = json.loads((self.base() / "router" / "frontdesk-exec.json").read_text())
+        self.assertEqual(manifest["claude_bin"], "/opt/c2/claude")
+        # Unsafe owner file (e.g. 0644) refuses install explicitly instead of pretending unpaired
+        owner.chmod(0o644)
+        self.said.clear()
+        self.assertEqual(self.go(), 1)
+        self.assertIn("状态异常", "\n".join(self.said))
 
     def test_nothing_changes_on_a_dry_run_or_a_refusal(self):
         self.assertEqual(self.go(dry_run=True), 0)

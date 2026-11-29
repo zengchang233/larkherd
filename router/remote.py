@@ -12,7 +12,9 @@ only. No -A/-R/-J, no own ControlPath, never `ssh -O`. A site's access-control h
 import argparse
 import hashlib
 import json
+import os
 import shlex
+import signal
 import zlib
 import subprocess
 import sys
@@ -108,6 +110,110 @@ def classify(returncode: int, stderr: str):
     return access_gate.classify(returncode, stderr)
 
 
+def _pgroup_alive(pgid: int) -> bool:
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 1:
+        return False
+    try:
+        if pgid == os.getpgrp():
+            return False
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _managed_pgid(proc):
+    if not isinstance(proc, subprocess.Popen):
+        return None
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    try:
+        if pid == os.getpgrp():
+            return None
+    except OSError:
+        return None
+    return pid
+
+
+def _terminate_popen_group(proc, pgid=None, grace_s: float = 3.0) -> bool:
+    if not isinstance(proc, subprocess.Popen):
+        return True
+    gid = pgid if pgid is not None else _managed_pgid(proc)
+    if proc.poll() is not None and (gid is None or not _pgroup_alive(gid)):
+        return True
+    ok = True
+    if gid is not None:
+        try:
+            os.killpg(gid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            ok = False
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + max(0.0, float(grace_s))
+    while time.monotonic() < deadline:
+        if proc.poll() is None:
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=min(0.05, rem))
+            except subprocess.TimeoutExpired:
+                pass
+            except OSError:
+                break
+        if proc.poll() is not None and (gid is None or not _pgroup_alive(gid)):
+            return ok
+        time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+    if proc.poll() is None or (gid is not None and _pgroup_alive(gid)):
+        if gid is not None:
+            try:
+                os.killpg(gid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                ok = False
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5.0)
+        except (subprocess.TimeoutExpired, OSError):
+            ok = False
+    if gid is not None:
+        kill_deadline = time.monotonic() + 2.0
+        while _pgroup_alive(gid) and time.monotonic() < kill_deadline:
+            time.sleep(0.02)
+        if _pgroup_alive(gid):
+            ok = False
+    return ok and proc.poll() is not None and (gid is None or not _pgroup_alive(gid))
+
+
+def encode_frame(obj) -> bytes:
+    """Canonical single-line UTF-8 JSON wire encoding for watch-link frames."""
+    return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
 class HostLink:
     """One long-lived ssh connection running the agent in watch mode; reconnects on plain disconnects only."""
 
@@ -125,21 +231,46 @@ class HostLink:
         self.stats = {"connects": 0, "lines": 0, "bytes": 0, "disconnects": 0, "refusal": None,
                       "events": {}, "state": "idle", "connected_since": None, "last_line": None}
         self.proc = None
+        self._proc_pgid = None
+        self._proc_mode = None
+        self._hello_sent = False
+        self._launching = False
+        self._closed = False
+        self._active_run_count = 0
+        self._idle_ev = threading.Event()
+        self._idle_ev.set()
         self.stop = threading.Event()
         self.lock = threading.Lock()
+        self._ping_dones = set()
+        self._pinger_threads = []
+        self._uncleaned_procs = []
+        self._cleanup_ok = True
 
-    def _send(self, obj):
+    @property
+    def cleanup_ok(self) -> bool:
         with self.lock:
-            if self.proc and self.proc.stdin:
-                try:
-                    self.proc.stdin.write((json.dumps(obj) + "\n").encode())
-                    self.proc.stdin.flush()
-                except (OSError, ValueError):
-                    pass
+            return bool(self._cleanup_ok and not self._uncleaned_procs and self.proc is None
+                        and not self._launching and self._active_run_count == 0)
 
-    def _pinger(self, proc):
-        while proc.poll() is None and not self.stop.is_set():
-            self.stop.wait(PING_EVERY)
+    def _send(self, obj, *, allow_closed: bool = False):
+        with self.lock:
+            if not allow_closed and (self._closed or self.stop.is_set()):
+                return
+            proc = self.proc
+            stdin = getattr(proc, "stdin", None) if proc is not None else None
+        if stdin is not None:
+            try:
+                stdin.write(encode_frame(obj))
+                stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+    def _pinger(self, proc, done: threading.Event):
+        while proc.poll() is None and not self.stop.is_set() and not done.is_set():
+            if done.wait(PING_EVERY) or self.stop.is_set():
+                return
+            if proc.poll() is not None:
+                return
             self._send({"op": "ping"})
             last = self.stats["last_line"]
             if last is not None and self.clock() - last > SILENCE_LIMIT:
@@ -147,46 +278,239 @@ class HostLink:
                 proc.kill()
                 return
 
+    def _stop_proc(self, proc, pgid=None, *, force_stop: bool, timeout: float = 10.0) -> bool:
+        """Stop or verify cleanup of one underlying connection outside self.lock.
+        Always revokes admission / kills BEFORE closing stdin so buffered one-shots never launch on cancel.
+        Returns True only when the local supervisor / process group or remote relay confirms cleanup."""
+        if proc is None:
+            return True
+        eff = 10.0 if timeout is None else max(0.0, float(timeout))
+        taw = getattr(proc, "terminate_and_wait", None)
+        if callable(taw):
+            poll_fn = getattr(proc, "poll", None)
+            still_running = False
+            if callable(poll_fn):
+                try:
+                    still_running = (poll_fn() is None)
+                except Exception:
+                    still_running = True
+            if force_stop or still_running:
+                try:
+                    return bool(taw(timeout=eff))
+                except Exception:
+                    return False
+            wait_fn = getattr(proc, "wait", None)
+            if callable(wait_fn):
+                try:
+                    wait_fn(timeout=min(eff, 5.0))
+                except TypeError:
+                    try:
+                        wait_fn()
+                    except Exception:
+                        return False
+                except Exception:
+                    return False
+            refresh_fn = getattr(proc, "refresh_cleanup_status", None)
+            if callable(refresh_fn):
+                try:
+                    return bool(refresh_fn())
+                except Exception:
+                    return False
+            if hasattr(proc, "cleanup_ok"):
+                try:
+                    return bool(proc.cleanup_ok)
+                except Exception:
+                    return False
+            return True
+        if isinstance(proc, subprocess.Popen):
+            gid = pgid if pgid is not None else _managed_pgid(proc)
+            if force_stop or proc.poll() is None or (gid is not None and _pgroup_alive(gid)):
+                ok = _terminate_popen_group(proc, pgid=gid, grace_s=min(eff, 3.0))
+                stdin = getattr(proc, "stdin", None)
+                if stdin is not None:
+                    try:
+                        stdin.close()
+                    except (OSError, ValueError):
+                        pass
+                return ok
+            return True
+        ok = True
+        poll_fn = getattr(proc, "poll", None)
+        still_running = False
+        if callable(poll_fn):
+            try:
+                still_running = (poll_fn() is None)
+            except Exception:
+                still_running = True
+                ok = False
+        if force_stop or still_running:
+            kill_fn = getattr(proc, "kill", None)
+            if callable(kill_fn):
+                try:
+                    kill_fn()
+                except Exception:
+                    ok = False
+            stdin = getattr(proc, "stdin", None)
+            if stdin is not None:
+                try:
+                    stdin.close()
+                except (OSError, ValueError):
+                    pass
+            wait_fn = getattr(proc, "wait", None)
+            if callable(wait_fn) and (not callable(poll_fn) or still_running):
+                try:
+                    wait_fn(timeout=min(eff, 5.0))
+                except TypeError:
+                    try:
+                        wait_fn()
+                    except Exception:
+                        ok = False
+                except Exception:
+                    ok = False
+            if callable(poll_fn):
+                try:
+                    if poll_fn() is None:
+                        ok = False
+                except Exception:
+                    ok = False
+        refresh_fn = getattr(proc, "refresh_cleanup_status", None)
+        if callable(refresh_fn):
+            try:
+                if not bool(refresh_fn()):
+                    ok = False
+            except Exception:
+                ok = False
+        elif hasattr(proc, "cleanup_ok"):
+            try:
+                if not bool(proc.cleanup_ok):
+                    ok = False
+            except Exception:
+                ok = False
+        return ok
+
     def run_once(self, mode="watch"):
         """Connect, stream until the connection ends. -> (kind, line) as classify()."""
-        self.stats["connects"] += 1
-        self.stats["state"] = "connecting"
-        try:
-            proc = self.popen(command(self.target), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, start_new_session=SSH_OWN_SESSION)
-        except OSError as exc:  # e.g. the relay's gateway pause, or ssh missing
-            return None, f"could not start: {exc}"
         with self.lock:
-            self.proc = proc
+            if self._closed or self.stop.is_set():
+                return None, "stopped"
+            self._launching = True
+            self._active_run_count += 1
+            self._idle_ev.clear()
         try:
-            proc.stdin.write(payload() + (json.dumps({"op": "hello", "mode": mode, "label": self.label}) + "\n").encode())
-            proc.stdin.flush()
-        except (OSError, ValueError):
-            pass
-        self.stats["last_line"] = self.clock()
-        if mode == "watch":
-            threading.Thread(target=self._pinger, args=(proc,), daemon=True).start()
-        for raw in iter(proc.stdout.readline, b""):
-            self.stats["lines"] += 1
-            self.stats["bytes"] += len(raw)
-            self.stats["last_line"] = self.clock()
+            self.stats["connects"] += 1
+            self.stats["state"] = "connecting"
             try:
-                ev = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            kind = str(ev.get("ev"))
-            self.stats["events"][kind] = self.stats["events"].get(kind, 0) + 1
-            if kind == "hello":
-                self.stats["state"] = "connected"
-                self.stats["connected_since"] = time.time()
-            self.on_event(self.label, ev)
-        proc.wait()
-        stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-        with self.lock:
-            self.proc = None
-        return classify(proc.returncode, stderr)
+                proc = self.popen(command(self.target), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, start_new_session=SSH_OWN_SESSION)
+            except OSError as exc:  # e.g. the relay's gateway pause, or ssh missing
+                return None, f"could not start: {exc}"
+
+            pgid = _managed_pgid(proc)
+            ping_done = threading.Event()
+            ping_thread = None
+            normal_exit = False
+            stderr = ""
+            try:
+                with self.lock:
+                    self._launching = False
+                    if self._closed or self.stop.is_set():
+                        return None, "stopped"
+                    self.proc = proc
+                    self._proc_pgid = pgid
+                    self._proc_mode = mode
+                    self._hello_sent = False
+                    self._ping_dones.add(ping_done)
+                init_bytes = payload() + encode_frame({"op": "hello", "mode": mode, "label": self.label})
+                with self.lock:
+                    if self._closed or self.stop.is_set():
+                        return None, "stopped"
+                try:
+                    proc.stdin.write(init_bytes)
+                    proc.stdin.flush()
+                    with self.lock:
+                        if self.proc is proc and not self._closed and not self.stop.is_set():
+                            self._hello_sent = True
+                    if mode != "watch":
+                        with self.lock:
+                            if self._closed or self.stop.is_set():
+                                return None, "stopped"
+                        proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+                with self.lock:
+                    if self._closed or self.stop.is_set():
+                        return None, "stopped"
+                self.stats["last_line"] = self.clock()
+                if mode == "watch":
+                    ping_thread = threading.Thread(target=self._pinger, args=(proc, ping_done), daemon=True,
+                                                   name=f"pinger-{self.label}")
+                    with self.lock:
+                        if self._closed or self.stop.is_set():
+                            return None, "stopped"
+                        self._pinger_threads = [t for t in self._pinger_threads if t.is_alive()]
+                        self._pinger_threads.append(ping_thread)
+                    ping_thread.start()
+                for raw in iter(proc.stdout.readline, b""):
+                    self.stats["lines"] += 1
+                    self.stats["bytes"] += len(raw)
+                    self.stats["last_line"] = self.clock()
+                    try:
+                        ev = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    kind = str(ev.get("ev"))
+                    self.stats["events"][kind] = self.stats["events"].get(kind, 0) + 1
+                    if kind == "hello":
+                        self.stats["state"] = "connected"
+                        self.stats["connected_since"] = time.time()
+                    self.on_event(self.label, ev)
+                proc.wait()
+                stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+                normal_exit = True
+            finally:
+                ping_done.set()
+                force_stop = (not normal_exit) or self._closed or self.stop.is_set()
+                try:
+                    proc_ok = self._stop_proc(proc, pgid=pgid, force_stop=force_stop, timeout=10.0)
+                except Exception:
+                    proc_ok = False
+                pinger_ok = True
+                if ping_thread is not None and ping_thread.ident is not None:
+                    try:
+                        ping_thread.join(timeout=5.0)
+                        if ping_thread.is_alive():
+                            pinger_ok = False
+                    except Exception:
+                        pinger_ok = False
+                for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                with self.lock:
+                    self._ping_dones.discard(ping_done)
+                    if proc_ok:
+                        if self.proc is proc:
+                            self.proc = None
+                            self._proc_pgid = None
+                            self._proc_mode = None
+                            self._hello_sent = False
+                    else:
+                        self._cleanup_ok = False
+                        if not any(p is proc for p, _ in self._uncleaned_procs):
+                            self._uncleaned_procs.append((proc, pgid))
+                    if not pinger_ok:
+                        self._cleanup_ok = False
+            return classify(proc.returncode, stderr)
+        finally:
+            with self.lock:
+                self._launching = False
+                self._active_run_count = max(0, self._active_run_count - 1)
+                if self._active_run_count == 0:
+                    self._idle_ev.set()
 
     def run(self):
         attempt = 0
@@ -246,15 +570,124 @@ class HostLink:
                 return True
         return False
 
-    def close(self):
-        self.stop.set()
-        self._send({"op": "stop"})
+    def close(self) -> bool:
+        ok = True
         with self.lock:
-            if self.proc:
+            self._closed = True
+            self.stop.set()
+            proc = self.proc
+            pgid = self._proc_pgid
+            proc_mode = self._proc_mode
+            hello_sent = self._hello_sent
+            ping_dones = list(self._ping_dones)
+            uncleaned = list(self._uncleaned_procs)
+        for ev in ping_dones:
+            ev.set()
+        if proc is not None:
+            # Never append a watch stop frame to one-shots or un-hello'd links, and always revoke
+            # admission / kill BEFORE closing stdin so buffered one-shots cannot launch on EOF.
+            if hello_sent and proc_mode == "watch":
                 try:
-                    self.proc.stdin.close()
+                    self._send({"op": "stop"}, allow_closed=True)
+                except Exception:
+                    pass
+            if isinstance(proc, subprocess.Popen) and pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    ok = False
                 except OSError:
                     pass
+            try:
+                proc.kill()
+            except Exception:
+                ok = False
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+        for up, up_gid in uncleaned:
+            if up is proc:
+                continue
+            if isinstance(up, subprocess.Popen) and up_gid is not None:
+                try:
+                    os.killpg(up_gid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    ok = False
+                except OSError:
+                    pass
+            try:
+                up.kill()
+            except Exception:
+                ok = False
+        return ok
+
+    def join_pingers(self, timeout=None) -> bool:
+        ok = True
+        with self.lock:
+            threads = list(self._pinger_threads)
+        cur = threading.current_thread()
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        for t in threads:
+            if t is not cur and t.ident is not None:
+                try:
+                    rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+                    t.join(timeout=rem)
+                    if t.is_alive():
+                        ok = False
+                except Exception:
+                    ok = False
+        return ok
+
+    def stop_and_join(self, timeout: float = 10.0) -> bool:
+        """Close link admission, terminate any active or retained connections, wait for run_once() and
+        pinger threads within `timeout`, verify underlying cleanup confirmation, and return True only when
+        everything stopped."""
+        eff = 10.0 if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + eff
+        close_ok = self.close()
+        idle = self._idle_ev.wait(timeout=max(0.0, deadline - time.monotonic()))
+        pingers_ok = self.join_pingers(timeout=max(0.0, deadline - time.monotonic()))
+        with self.lock:
+            candidates = []
+            seen_ids = set()
+            if self.proc is not None:
+                candidates.append((self.proc, self._proc_pgid))
+                seen_ids.add(id(self.proc))
+            for item in self._uncleaned_procs:
+                if id(item[0]) not in seen_ids:
+                    candidates.append(item)
+                    seen_ids.add(id(item[0]))
+        all_procs_ok = True
+        succeeded = []
+        for p, g in candidates:
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                if self._stop_proc(p, pgid=g, force_stop=True, timeout=rem):
+                    succeeded.append(p)
+                else:
+                    all_procs_ok = False
+            except Exception:
+                all_procs_ok = False
+        with self.lock:
+            if succeeded:
+                succ_ids = {id(p) for p in succeeded}
+                self._uncleaned_procs = [(p, g) for p, g in self._uncleaned_procs if id(p) not in succ_ids]
+                if self.proc is not None and id(self.proc) in succ_ids:
+                    self.proc = None
+                    self._proc_pgid = None
+                    self._proc_mode = None
+                    self._hello_sent = False
+            if not (close_ok and idle and pingers_ok and all_procs_ok):
+                self._cleanup_ok = False
+            return bool(close_ok and idle and pingers_ok and all_procs_ok and self._cleanup_ok
+                        and self.proc is None and not self._uncleaned_procs
+                        and not self._launching and self._active_run_count == 0)
 
 
 # ------------------------------------------------------------------ CLI

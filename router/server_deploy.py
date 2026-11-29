@@ -30,10 +30,11 @@ import common  # noqa: E402
 import remote  # noqa: E402
 import server_bot_setup  # noqa: E402
 import server_bridge  # noqa: E402
+import server_frontdesk_exec  # noqa: E402
 
 INSTALLER = HERE / "server_install.py"
 EXTRA = ("SERVER_ROUTER.md", "SERVER_ROUTER.local.md", "clusters.json")
-SKIP = {"config.py", "asr_local.py"}  # local files never go into the bundle
+SKIP = {"config.py", "asr_local.py", server_frontdesk_exec.MANIFEST_NAME}  # never pulled from source tree
 # group avatars (group_style.py): repo assets/avatars/<name> -> flat avatar_<name> in the bundle
 ASSETS = {f"avatar_{n}": Path("assets") / "avatars" / n for n in ("claude.png", "codex.png", "gemini.png")}
 
@@ -44,19 +45,30 @@ def _source(here: Path, name: str) -> Path:
 
 def bundle_files(here: Path = HERE):
     names = sorted(p.name for p in here.glob("*.py") if p.is_file() and p.name not in SKIP)
-    return names + [n for n in EXTRA if (here / n).is_file()] + [n for n in ASSETS if _source(here, n).is_file()]
+    return names + [n for n in EXTRA if n not in SKIP and (here / n).is_file()] \
+        + [n for n in ASSETS if _source(here, n).is_file()]
 
 
-def bundle(here: Path = HERE):
-    """-> (names, tar bytes): flat, regular files only, fixed metadata."""
-    names = bundle_files(here)
+def bundle(here: Path = HERE, *, frontdesk_manifest):
+    """-> (names, tar bytes): flat, regular files only, fixed metadata, always including the generated manifest."""
+    if not isinstance(frontdesk_manifest, dict):
+        raise ValueError("frontdesk_manifest_required")
+    manifest_bytes = server_frontdesk_exec.canonical_manifest_bytes(frontdesk_manifest)
+    source_names = bundle_files(here)
+    manifest_name = server_frontdesk_exec.MANIFEST_NAME
+    if manifest_name in source_names:
+        raise ValueError("duplicate_manifest_name")
+    names = list(source_names) + [manifest_name]
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
-        for name in names:
+        for name in source_names:
             data = _source(here, name).read_bytes()
             info = tarfile.TarInfo(name)
             info.size, info.mode, info.mtime = len(data), 0o600, 0
             tar.addfile(info, io.BytesIO(data))
+        minfo = tarfile.TarInfo(manifest_name)
+        minfo.size, minfo.mode, minfo.mtime = len(manifest_bytes), 0o600, 0
+        tar.addfile(minfo, io.BytesIO(manifest_bytes))
     return names, buf.getvalue()
 
 
@@ -84,13 +96,15 @@ def _call(host: str, hello: dict, tail: bytes = b"", run=subprocess.run, timeout
 def push(app_id, host="", bot_name="", input_open=False, frontdesk_node="", run=subprocess.run,
          dry_run=False) -> dict:
     host = host or server_bot_setup.DEFAULT_HOST
-    config_text = server_bridge.render_config(app_id, server_bridge.CLUSTER_NODES, bot_name,
-                                              input_default=input_open, frontdesk_node=frontdesk_node)
-    names, blob = bundle()
+    config_text, manifest = server_bridge.render_config(app_id, server_bridge.CLUSTER_NODES, bot_name,
+                                                        input_default=input_open, frontdesk_node=frontdesk_node,
+                                                        with_manifest=True)
+    names, blob = bundle(frontdesk_manifest=manifest)
     hello = {"mode": "install", "files": names, "tar_len": len(blob),
              "tar_sha256": hashlib.sha256(blob).hexdigest(), "config": config_text}
     if dry_run:
-        return {"ok": True, "dry_run": True, "files": names, "bytes": len(blob), "config": config_text}
+        return {"ok": True, "dry_run": True, "files": names, "bytes": len(blob), "config": config_text,
+                "manifest": manifest}
     return _call(host, hello, blob, run=run)
 
 
@@ -116,6 +130,7 @@ def main(argv=None) -> int:
         res = push(a.app_id, a.host, a.bot_name, a.input_open, a.frontdesk_node, dry_run=a.dry_run)
         if a.dry_run:
             print(f"要推的文件 {len(res['files'])} 个，共 {res['bytes']} 字节：{' '.join(res['files'])}")
+            print("frontdesk-exec.json：\n" + json.dumps(res["manifest"], ensure_ascii=False, sort_keys=True, indent=2))
             print("config.py：\n" + res["config"])
             return 0
         print(json.dumps(res, ensure_ascii=False))

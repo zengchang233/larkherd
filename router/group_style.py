@@ -90,14 +90,27 @@ def tags_for(g) -> list:
 
 
 class Style:
-    def __init__(self, lark=common.lark, api=common.api, state_path: Path = STATE, log=common.log, sleep=time.sleep):
+    def __init__(self, lark=common.lark, api=common.api, state_path: Path = STATE, log=common.log, sleep=time.sleep,
+                 commit_writer=None, initial_state=None):
         self.lark, self.api, self.state_path, self.log, self.sleep = lark, api, Path(state_path), log, sleep
+        self._commit_writer = commit_writer
         self.lock = threading.RLock()
-        self.state = common.read_json(self.state_path, {}) or {}
+        self._bg_lock = threading.Lock()
+        self._closed = False
+        self._threads = []
+        self.state = dict(initial_state) if isinstance(initial_state, dict) else (common.read_json(self.state_path, {}) or {})
         self.no_user = False  # told once per process that tags need the user's authorization
 
+    def reload_state(self, data: dict):
+        with self.lock:
+            self.state = dict(data) if isinstance(data, dict) else {}
+
     def save(self):
-        common.write_json(self.state_path, self.state)
+        snap = json.loads(json.dumps(self.state))
+        if self._commit_writer is not None:
+            self._commit_writer(self.state_path, snap)
+        else:
+            common.write_json(self.state_path, snap)
 
     # ------------------------------------------------------------------ avatars (bot identity)
     def avatar_key(self, kind: str) -> str:
@@ -203,7 +216,31 @@ class Style:
         """A new session group: avatar and tags in the background, so creating the group is never delayed."""
         if key in SKIP_GROUPS or not g.get("chat_id"):
             return
-        threading.Thread(target=self.apply, args=(key, dict(g)), daemon=True, name="group-style").start()
+        with self._bg_lock:
+            if self._closed:
+                return
+            self._threads = [t for t in self._threads if t.is_alive()]
+            t = threading.Thread(target=self.apply, args=(key, dict(g)), daemon=True, name="group-style")
+            self._threads.append(t)
+            t.start()
+
+    def stop_and_join(self, timeout: float = 10.0) -> bool:
+        ok = True
+        eff = 10.0 if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + eff
+        with self._bg_lock:
+            self._closed = True
+            threads = list(self._threads)
+        cur = threading.current_thread()
+        for t in threads:
+            if t is not cur and t.ident is not None:
+                try:
+                    t.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if t.is_alive():
+                        ok = False
+                except Exception:
+                    ok = False
+        return ok
 
     def on_closing(self, key, g):
         """Before the group is dissolved: take it out of its tags."""

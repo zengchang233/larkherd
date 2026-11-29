@@ -17,7 +17,20 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import attachments  # noqa: E402
+import identity  # noqa: E402
 import remote_agent  # noqa: E402
+
+
+def authorize_caller(caller=identity.calling_session, tty=None) -> None:
+    """Require a verified frontdesk/session/worker caller, or interactive TTY when no agent ancestry exists.
+    The interactive TTY fallback guards only against non-interactive background misuse, not malicious same-UID code."""
+    info = caller()
+    if info is not None:
+        if info.get("role") == "unverified":
+            raise PermissionError("无法核验调用会话身份，拒绝下载附件")
+        return
+    if not (sys.stdin.isatty() if tty is None else bool(tty)):
+        raise PermissionError("找不到调用它的会话；非交互环境禁止直接调用 fetch_file.py")
 
 
 def fetch(values, resolve=attachments.resolve_ref, download=attachments.download_file):
@@ -38,6 +51,11 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("ref", nargs="+", help="lark-file:<消息 id>")
     a = ap.parse_args(argv)
+    try:
+        authorize_caller()
+    except PermissionError as exc:
+        print(json.dumps({"ok": False, "reason": "unauthorized", "error": str(exc)}, ensure_ascii=False))
+        return 2
     if len(a.ref) > attachments.MAX_ATTACHMENTS:
         print(json.dumps({"ok": False, "reason": "too_many_files"}))
         return 2

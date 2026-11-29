@@ -164,11 +164,17 @@ import json, os, sys, time
 argv = sys.argv[1:]
 cid = argv[argv.index("--resume") + 1] if "--resume" in argv else "conv-new"
 log = os.environ.get("FAKE_LOG")
+rec_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontdesk.process.json")
 rec = None
-try:
-    rec = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontdesk.process.json")))
-except Exception:
-    pass
+for _ in range(40):
+    try:
+        cand = json.load(open(rec_path))
+        if cand.get("pid") == os.getpid():
+            rec = cand
+            break
+    except Exception:
+        pass
+    time.sleep(0.01)
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "calls.jsonl"), "a") as f:
     f.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "pid": os.getpid(), "record": rec}) + "\n")
 prompt = argv[argv.index("-p") + 1]
@@ -191,7 +197,9 @@ class RunnerWithFakeAgy(unittest.TestCase):
     """bridge.Runner switching between a fake claude and a fake agy; no real model is called."""
 
     def setUp(self):
+        import shutil
         import bridge
+        import server_frontdesk_exec as sfx
         self.bridge = bridge
         self.d = Path(tempfile.mkdtemp())
         self.agy = self.d / "agy"
@@ -204,6 +212,16 @@ class RunnerWithFakeAgy(unittest.TestCase):
                                "print(json.dumps({'type':'result','result':'claude:'+a[a.index('-p')+1][-8:],"
                                "'session_id':sid,'num_turns':1}))\n")
         self.claude.chmod(self.claude.stat().st_mode | stat.S_IEXEC)
+        shutil.copy2(Path(__file__).resolve().parents[1] / "router" / "server_frontdesk_exec.py",
+                     self.d / "server_frontdesk_exec.py")
+        manifest = {
+            "version": 1,
+            "claude_bin": str(self.claude),
+            "agy_bin": str(self.agy),
+            "workdir": str(self.d),
+            "allowed_env_keys": list(sfx.DEFAULT_ALLOWED_ENV_KEYS),
+        }
+        sfx.secure_write_atomic(self.d / "frontdesk-exec.json", sfx.canonical_manifest_bytes(manifest), mode=0o600)
         (self.d / fde.HANDOFF).write_text("交接摘要\n")
         self.patches = [patch.object(bridge, k, v) for k, v in {
             "CLAUDE": str(self.claude), "AGY": str(self.agy), "WORKDIR": self.d, "HERE": self.d,
@@ -235,7 +253,9 @@ class RunnerWithFakeAgy(unittest.TestCase):
         self.assertIn("第一次接手", first["argv"][first["argv"].index("-p") + 1])
         self.assertNotIn("--resume", first["argv"])
         self.assertEqual(first["record"]["pid"], first["pid"])  # identity record names the running agy
-        self.assertEqual(first["record"]["cwd"], str(self.d))
+        self.assertEqual(first["record"]["cwd"], os.path.realpath(str(self.d)))
+        self.assertEqual(first["record"]["kind"], "agy")
+        self.assertTrue(first["record"]["process_start"])
         self.assertFalse((self.d / "frontdesk.process.json").exists())  # removed after the turn
         r.run("带图片：/tmp/a.png 看看")
         second = self.calls()[1]
@@ -276,24 +296,51 @@ class RunnerWithFakeAgy(unittest.TestCase):
 
 
 class IdentityForAgyFrontDesk(unittest.TestCase):
-    def test_record_names_the_front_desk_only_for_that_live_agy(self):
+    def test_record_names_the_front_desk_only_for_that_live_process(self):
+        import socket
         d = Path(tempfile.mkdtemp())
         rec = d / "frontdesk.process.json"
-        rec.write_text(json.dumps({"pid": 500, "kind": "agy", "cwd": "/fd", "comm": "agy", "session": "c-1"}))
+        host = socket.gethostname()
+        rec.write_text(json.dumps({"version": 1, "host": host, "pid": 500, "process_start": "test:500",
+                                   "kind": "agy", "cwd": "/fd", "comm": "agy", "session": "c-1"}))
         parents = {700: 600, 600: 500, 500: 1}
         names = {700: "bash", 600: "zsh", 500: "agy"}
+        snaps = {500: {"pid": 500, "uid": os.getuid(), "comm": "agy", "process_start": "test:500"}}
         info = identity.calling_session(700, parent=parents.get, sessions_root=d / "none", groups_path=d / "g.json",
-                                        comm=names.get, env={}, frontdesk_record=rec)
-        self.assertEqual(info, {"name": "frontdesk", "cwd": "/fd", "pid": 500, "kind": "agy", "sessionId": "c-1"})
-        names[500] = "python3"  # pid reused by something else
+                                        comm=names.get, env={}, frontdesk_record=rec, workers_path=d / "w.json",
+                                        snapshot=snaps.get, host=host)
+        self.assertEqual(info["role"], "frontdesk")
+        self.assertEqual((info["pid"], info["kind"], info["cwd"], info["sessionId"]), (500, "agy", "/fd", "c-1"))
+        self.assertEqual(info["record_token"], (host, 500, "test:500", "agy"))
+        # PID reused by a different process or start generation fails closed
+        names[500] = "python3"
         self.assertIsNone(identity.calling_session(700, parent=parents.get, sessions_root=d / "none",
                                                    groups_path=d / "g.json", comm=names.get, env={},
-                                                   frontdesk_record=rec))
+                                                   frontdesk_record=rec, workers_path=d / "w.json",
+                                                   snapshot=snaps.get, host=host))
+        names[500] = "agy"
+        snaps[500] = {"pid": 500, "uid": os.getuid(), "comm": "agy", "process_start": "test:999"}
+        # Unbound agy ancestor (stale start token) is flagged unverified, never frontdesk
+        stale = identity.calling_session(700, parent=parents.get, sessions_root=d / "none",
+                                         groups_path=d / "g.json", comm=names.get, env={},
+                                         frontdesk_record=rec, workers_path=d / "w.json",
+                                         snapshot=snaps.get, host=host)
+        self.assertEqual(stale["role"], "unverified")
 
-    def test_ask_accepts_it_as_the_front_desk(self):
+    def test_ask_accepts_verified_frontdesk_and_rejects_handcrafted_cwd_dict(self):
         import ask
-        with patch.object(ask.common, "setting", lambda k, d=None: "/fd" if k == "WORKDIR" else d):
-            self.assertTrue(ask.is_frontdesk({"name": "frontdesk", "cwd": "/fd", "pid": 500}))
+        import socket
+        d = Path(tempfile.mkdtemp())
+        rec = d / "frontdesk.process.json"
+        host = socket.gethostname()
+        rec.write_text(json.dumps({"version": 1, "host": host, "pid": 500, "process_start": "test:500",
+                                   "kind": "agy", "cwd": "/fd", "comm": "agy", "session": "c-1"}))
+        snap = lambda pid: {"pid": pid, "uid": os.getuid(), "comm": "agy", "process_start": "test:500"}
+        verified = identity._frontdesk_at(500, rec, lambda pid: "agy", snapshot=snap, host=host)
+        self.assertTrue(ask.is_frontdesk(verified, record_path=rec, comm=lambda pid: "agy", snapshot=snap, host=host))
+        # Handcrafted cwd-only dict without verified frontdesk role/token is rejected
+        self.assertFalse(ask.is_frontdesk({"name": "frontdesk", "cwd": "/fd", "pid": 500},
+                                          record_path=rec, comm=lambda pid: "agy", snapshot=snap, host=host))
 
 
 class LookAndMenu(unittest.TestCase):

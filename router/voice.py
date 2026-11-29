@@ -16,6 +16,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import common  # noqa: E402
 import config  # noqa: E402
 
 CLI = config.LARK_CLI
@@ -35,7 +36,8 @@ def _lark(args, cwd=None, timeout=90):
     proc = subprocess.run([CLI, "--profile", PROFILE, *args], env=_lark_env(), cwd=cwd, capture_output=True, text=True,
                           timeout=timeout)
     if proc.returncode:
-        raise RuntimeError(f"lark-cli {args[:2]} failed (exit {proc.returncode}): {(proc.stderr or proc.stdout)[:300]}")
+        detail = common.redact((proc.stderr or proc.stdout or "").strip())[:300]
+        raise RuntimeError(f"lark-cli {args[:2]} failed (exit {proc.returncode}): {detail}")
     return json.loads(proc.stdout)
 
 
@@ -55,8 +57,12 @@ def download(message_id: str):
 
 def to_wav(path: Path) -> Path:
     out = path.with_suffix(".wav")
-    subprocess.run([config.FFMPEG, "-loglevel", "error", "-y", "-i", str(path), "-ac", "1", "-ar", "16000", str(out)],
-                   check=True, timeout=120)
+    try:
+        subprocess.run([config.FFMPEG, "-loglevel", "error", "-y", "-i", str(path), "-ac", "1", "-ar", "16000", str(out)],
+                       check=True, capture_output=True, text=True, timeout=120)
+    except subprocess.CalledProcessError as exc:
+        detail = common.redact((exc.stderr or exc.stdout or "").strip())[:300]
+        raise RuntimeError(f"ffmpeg failed (exit {exc.returncode}): {detail}") from None
     return out
 
 

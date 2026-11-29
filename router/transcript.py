@@ -107,6 +107,24 @@ class Turn:
     error: bool = False
     prompts: List[str] = field(default_factory=list)
     started: Optional[float] = None  # epoch seconds of the turn's first entry
+    prompt_digests: List[tuple] = field(default_factory=list)  # [(prompt_full_sha256, probe_sha256), ...]
+
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def entry_prompt_digests(entry: dict, raw_text: Optional[str]) -> tuple:
+    """Return pre-redaction (prompt_full_sha256, probe_sha256) for a user prompt entry.
+    Uses projected metadata from remote_agent when present, else computes directly from raw local text."""
+    full_h = entry.get("prompt_full_sha256")
+    probe_h = entry.get("probe_sha256")
+    full_ok = isinstance(full_h, str) and bool(_HEX64.match(full_h))
+    probe_ok = isinstance(probe_h, str) and bool(_HEX64.match(probe_h))
+    if full_ok and probe_ok:
+        return full_h, probe_h
+    if probe_ok and not full_ok:
+        return None, probe_h
+    return remote_agent.prompt_digests(raw_text or "")
 
 
 def entry_time(entry: dict) -> Optional[float]:
@@ -129,6 +147,7 @@ class TurnTracker:
 
     def _reset(self):
         self.prompts: List[str] = []
+        self.prompt_digests: List[tuple] = []
         self.origin = None
         self.after_tool: List[str] = []
         self.active = False
@@ -139,7 +158,7 @@ class TurnTracker:
         if error and not reply:
             reply = error_text
         turn = Turn(self.prompts[0] if self.prompts else None, self.origin, reply, error, list(self.prompts),
-                    self.started)
+                    self.started, list(self.prompt_digests))
         self._reset()
         return turn
 
@@ -155,6 +174,7 @@ class TurnTracker:
                 if not self.prompts:
                     self.origin = entry.get("turnOrigin") if isinstance(entry.get("turnOrigin"), str) else None
                 self.prompts.append(text)
+                self.prompt_digests.append(entry_prompt_digests(entry, text))
                 self.active = True
             return None
         if kind == "assistant":
@@ -215,13 +235,15 @@ class CodexTracker:
 
     def _reset(self):
         self.prompts: List[str] = []
+        self.prompt_digests: List[tuple] = []
         self.final: List[str] = []
         self.error = ""
         self.active = False
         self.started: Optional[float] = None
 
     def _finish(self, reply, error=False):
-        turn = Turn(self.prompts[0] if self.prompts else None, None, reply, error, list(self.prompts), self.started)
+        turn = Turn(self.prompts[0] if self.prompts else None, None, reply, error, list(self.prompts), self.started,
+                    list(self.prompt_digests))
         self._reset()
         return turn
 
@@ -241,6 +263,7 @@ class CodexTracker:
             if self.started is None:
                 self.started = entry_time(entry)
             self.prompts.append(text)
+            self.prompt_digests.append(entry_prompt_digests(entry, text))
             return None
         item = p.get("item") if t == "item_completed" else None
         if isinstance(item, dict) and item.get("type") == "AgentMessage" and item.get("phase") == "final_answer":
@@ -282,13 +305,15 @@ class AgyTracker:
 
     def _reset(self):
         self.prompts: List[str] = []
+        self.prompt_digests: List[tuple] = []
         self.after_tool: List[str] = []
         self.tool_error: Optional[str] = None
         self.active = False
         self.started: Optional[float] = None
 
     def _finish(self, reply, error=False):
-        turn = Turn(self.prompts[0] if self.prompts else None, None, reply, error, list(self.prompts), self.started)
+        turn = Turn(self.prompts[0] if self.prompts else None, None, reply, error, list(self.prompts), self.started,
+                    list(self.prompt_digests))
         self._reset()
         return turn
 
@@ -298,7 +323,9 @@ class AgyTracker:
             if not self.active:
                 self._reset()
                 self.active, self.started = True, entry_time(entry)
-            self.prompts.append(remote_agent.kind_prompt("agy", entry) or "")
+            prompt = remote_agent.kind_prompt("agy", entry) or ""
+            self.prompts.append(prompt)
+            self.prompt_digests.append(entry_prompt_digests(entry, prompt))
             return None
         if t == "PLANNER_RESPONSE":
             self.active = True

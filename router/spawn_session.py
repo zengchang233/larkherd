@@ -36,6 +36,7 @@ sys.path.insert(0, str(HERE))
 import ask  # noqa: E402
 import common  # noqa: E402
 import herdr_config  # noqa: E402
+import identity  # noqa: E402
 import registry  # noqa: E402
 import remote_agent  # noqa: E402
 from envpolicy import clean_env  # noqa: E402
@@ -72,12 +73,13 @@ def default_name(clock=time.time) -> str:
 def remember_spawn(name: str, cwd: str, path: Path = None, clock=time.time, remote: bool = False) -> None:
     """The bridge opened this session in this folder at the user's request: the group manager may answer Claude
     Code's folder-trust dialog for it (groups.GroupManager._auto_trust). Entries older than a day are dropped."""
-    path = path or HERE / "spawned.json"
+    path = Path(path or HERE / "spawned.json")
     now = int(clock())
-    data = {k: v for k, v in (common.read_json(path, {}) or {}).items()
-            if isinstance(v, dict) and now - int(v.get("at") or 0) < 86400}
-    data[name] = {"cwd": cwd, "at": now, "remote": True} if remote else {"cwd": os.path.realpath(cwd), "at": now}
-    common.write_json(path, data)
+    with common.file_lock(path):
+        data = {k: v for k, v in (common.read_json(path, {}) or {}).items()
+                if isinstance(v, dict) and now - int(v.get("at") or 0) < 86400}
+        data[name] = {"cwd": cwd, "at": now, "remote": True} if remote else {"cwd": os.path.realpath(cwd), "at": now}
+        common.write_json(path, data)
 
 
 KIND_DEFAULTS = {"claude": ("NEW_SESSION_MODEL", "NEW_SESSION_EFFORT"),
@@ -86,11 +88,16 @@ KIND_EXTRA = {"codex": "CODEX_EXTRA_ARGS", "agy": "AGY_EXTRA_ARGS"}
 
 
 def agent_args(kind: str, name: str, model: str, effort: str) -> list:
-    """Command-line arguments for the new session (ValueError for a bad model or effort, before anything opens)."""
+    """Command-line arguments for the new session (ValueError for a bad model, effort, or unsupported site extra args)."""
     if kind == "claude":
-        return ["-n", name] + list(common.setting("CLAUDE_PERMISSION_ARGS", ["--dangerously-skip-permissions"])) \
-            + common.model_args(model, effort)
-    return remote_agent.kind_start_args(kind, model, effort, common.setting(KIND_EXTRA[kind], []) or [])
+        perm = list(common.setting("CLAUDE_PERMISSION_ARGS", ["--dangerously-skip-permissions"]))
+        args = ["-n", name] + perm + common.model_args(model, effort)
+    else:
+        args = remote_agent.kind_start_args(kind, model, effort, common.setting(KIND_EXTRA[kind], []) or [])
+    ok, canonical, why = remote_agent.validate_spawn_args(kind, name, args)
+    if not ok:
+        raise ValueError(f"不支持的会话启动参数配置（{why}）")
+    return canonical
 
 
 def spawn(title: str, task: str, name: str = None, cwd: str = None, cfg=None, run_herdr=herdr,
@@ -166,6 +173,16 @@ def spawn_remote(host, title, task, name, cwd, kind, args, quote, model, effort,
             "input": "远端群默认只出不进：请用户在新群里发 /input on，任务随后自动打进去（30 分钟内有效）"}
 
 
+def authorize_caller(caller=identity.calling_session) -> dict:
+    """Sensitive dispatch command: requires a verified frontdesk or ordinary session identity (never auto-allowed on TTY)."""
+    info = caller()
+    if not isinstance(info, dict) or info.get("role") not in ("frontdesk", "session"):
+        raise PermissionError("spawn_session.py 只能由活跃的 Lark 前台或已验证会话调用")
+    if info.get("role") == "frontdesk" and not ask.is_frontdesk(info):
+        raise PermissionError("无效的前台身份，拒绝新建会话")
+    return info
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--title", required=True)
@@ -178,6 +195,11 @@ def main(argv=None) -> int:
     ap.add_argument("--model", help="模型；默认 claude-opus-5-5 / gpt-6.2-astra / gemini-4-neon（见 config.py）")
     ap.add_argument("--effort", help="推理强度；默认 xhigh（codex 可选 low..ultra，agy 的 Neon 可选 low..xhigh）")
     a = ap.parse_args(argv)
+    try:
+        authorize_caller()
+    except PermissionError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
     if a.host and not common.setting("SERVER_NODES"):
         import server_link
         if server_link.owned_by_server(a.host):  # its groups are the server bot's: the server bridge opens it

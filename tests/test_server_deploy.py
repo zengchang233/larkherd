@@ -44,53 +44,70 @@ class InstallTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def hello(self, blob, files, config="APP_ID = 'x'\n"):
+    def hello(self, blob, files, config=None):
+        if config is None:
+            import server_bridge as sb
+            config, _ = sb.render_config(APP, {"node7": "h7"}, with_manifest=True)
         return {"mode": "install", "files": files, "tar_len": len(blob),
                 "tar_sha256": hashlib.sha256(blob).hexdigest(), "config": config}
 
-    def real_bundle(self):
-        names, blob = sd.bundle()
-        return names, blob
+    def real_bundle(self, app_id=APP, tools=None):
+        import server_bridge as sb
+        cfg, manifest = sb.render_config(app_id, {"node7": "h7"}, tools=tools, with_manifest=True)
+        names, blob = sd.bundle(frontdesk_manifest=manifest)
+        return names, blob, cfg, manifest
 
     def test_install_places_code_config_and_scripts_and_keeps_the_old_files(self):
-        names, blob = self.real_bundle()
+        names, blob, cfg1, _ = self.real_bundle()
         self.assertIn("server_bridge.py", names)
         self.assertIn("SERVER_ROUTER.md", names)
+        self.assertIn("frontdesk-exec.json", names)
         self.assertNotIn("config.py", names)
-        res = si.install(self.hello(blob, names), blob, base=self.base, stamp="t1")
+        res = si.install(self.hello(blob, names, cfg1), blob, base=self.base, stamp="t1")
         self.assertEqual((res["ok"], res["files"], res["replaced"]), (True, len(names), 0))
         code = os.path.join(self.base, "router")
         self.assertTrue(os.path.isfile(os.path.join(code, "server_relay.py")))
-        self.assertEqual(open(os.path.join(code, "config.py")).read(), "APP_ID = 'x'\n")
+        self.assertEqual(open(os.path.join(code, "config.py")).read(), cfg1)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(code, "frontdesk-exec.json")).st_mode), 0o600)
         for script in ("run-node.sh", "boot.sh"):
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.base, script)).st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(os.stat(self.base).st_mode), 0o700)
-        again = si.install(self.hello(blob, names, "APP_ID = 'y'\n"), blob, base=self.base, stamp="t2")
+        names2, blob2, cfg2, _ = self.real_bundle(app_id="cli_cc223344556677bb88")
+        again = si.install(self.hello(blob2, names2, cfg2), blob2, base=self.base, stamp="t2")
         self.assertEqual((again["replaced"], again["backup"]), (len(names) + 1, ".prev-t2"))
-        self.assertEqual(open(os.path.join(code, ".prev-t2", "config.py")).read(), "APP_ID = 'x'\n")
+        self.assertEqual(open(os.path.join(code, ".prev-t2", "config.py")).read(), cfg1)
+        self.assertTrue(os.path.isfile(os.path.join(code, ".prev-t2", "frontdesk-exec.json")))
         self.assertFalse([d for d in os.listdir(self.base) if d.startswith(".staging")])
 
     def test_bad_bundles_change_nothing(self):
-        good = {"a.py": b"x = 1\n"}
-        blob = tar_of(good)
+        import server_bridge as sb
+        import server_frontdesk_exec as sfx
+        cfg, manifest = sb.render_config(APP, {"node7": "h7"}, with_manifest=True)
+        mbytes = sfx.canonical_manifest_bytes(manifest)
+        base_files = {"a.py": b"x = 1\n", "server_frontdesk_exec.py": b"x = 1\n", "frontdesk-exec.json": mbytes}
+        base_names = sorted(base_files)
+        blob = tar_of(base_files)
         cases = [
-            (dict(self.hello(blob, ["a.py"]), tar_sha256="0" * 64), blob, "bad_bundle"),
-            (self.hello(blob, ["b.py"]), blob, "bad_bundle"),
-            (self.hello(blob, ["../a.py"]), blob, "bad_request"),
-            (self.hello(blob, ["config.py"]), blob, "bad_request"),
-            (self.hello(blob, ["a.py"], config="print('no app id')"), blob, "bad_request"),
+            (dict(self.hello(blob, base_names, cfg), tar_sha256="0" * 64), blob, "bad_bundle"),
+            (self.hello(blob, ["b.py", "server_frontdesk_exec.py", "frontdesk-exec.json"], cfg), blob, "bad_bundle"),
+            (self.hello(blob, ["../a.py"], cfg), blob, "bad_request"),
+            (self.hello(blob, ["config.py", "server_frontdesk_exec.py", "frontdesk-exec.json"], cfg), blob, "bad_request"),
+            (self.hello(blob, base_names, config="print('no app id')"), blob, "bad_request"),
+            (self.hello(tar_of({"a.py": b"x = 1\n"}), ["a.py"], cfg), tar_of({"a.py": b"x = 1\n"}),
+             "missing_required_artifact"),
         ]
-        bad_py = tar_of({"a.py": b"def broken(:\n"})
-        cases.append((self.hello(bad_py, ["a.py"]), bad_py, "syntax:a.py:1"))
+        bad_py_files = dict(base_files, **{"a.py": b"def broken(:\n"})
+        bad_py = tar_of(bad_py_files)
+        cases.append((self.hello(bad_py, sorted(bad_py_files), cfg), bad_py, "syntax:a.py:1"))
         evil = tar_of({"../a.py": b"x = 1\n"})
-        cases.append((self.hello(evil, ["../a.py"]), evil, "bad_request"))
+        cases.append((self.hello(evil, ["../a.py"], cfg), evil, "bad_request"))
         for hello, data, why in cases:
             self.assertEqual(si.install(hello, data, base=self.base)["reason"], why)
         self.assertFalse(os.path.exists(self.base))
 
     def test_bootstrapped_install_end_to_end(self):
-        names, blob = self.real_bundle()
-        hello = self.hello(blob, names)
+        names, blob, cfg, _ = self.real_bundle()
+        hello = self.hello(blob, names, cfg)
         body = remote.payload(sd.INSTALLER.read_bytes()) + (json.dumps(hello) + "\n").encode() + blob
         env = dict(os.environ, HOME=self.tmp.name)
         res = subprocess.run([sys.executable, "-u", "-c", remote.BOOT], input=body, capture_output=True,
@@ -99,6 +116,11 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((out["ok"], out["files"]), (True, len(names)), res.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, ".local", "share", "lark-bridge-server",
                                                     "router", "server_bridge.py")))
+        self.assertEqual(
+            stat.S_IMODE(os.stat(os.path.join(self.tmp.name, ".local", "share", "lark-bridge-server",
+                                              "router", "frontdesk-exec.json")).st_mode),
+            0o600,
+        )
 
 
 class DeployTests(unittest.TestCase):

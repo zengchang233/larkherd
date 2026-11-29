@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """Start (or continue) a background Claude Code worker for a Lark task that no existing session owns (Lark front desk,
 ROUTER.md). The worker runs headless and detached; when it finishes, its final answer is sent to the user via
-notify.py under the worker's name. Session ids are kept in workers.json, so `--name` again continues the same worker.
+notify.py over stdin under the worker's verified registered name. Session ids are kept in workers.json under a
+cross-process lock, so `--name` again continues the same worker.
 
   spawn_worker.py --name w-caption-review --task "……"    (new worker, or a follow-up to an existing one)
   spawn_worker.py --list
 """
 import argparse
 import json
+import os
+import re
+import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import ask  # noqa: E402
 import common  # noqa: E402
 import config  # noqa: E402
+import identity  # noqa: E402
+import server_frontdesk_exec as fdexec  # noqa: E402
 from envpolicy import clean_env  # noqa: E402
 
 REG = HERE / "workers.json"
@@ -24,6 +34,8 @@ CLAUDE = config.CLAUDE
 PERM_ARGS = list(getattr(config, "CLAUDE_PERMISSION_ARGS", ["--dangerously-skip-permissions"]))
 PY = sys.executable
 WORKDIR = str(config.WORKDIR)  # same cwd as the bridge: --resume only finds sessions of this project dir
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+RESERVED_NAMES = frozenset({"frontdesk", "lark-frontdesk"})
 SYSTEM = (
     "你是用户通过 Lark 前台派出的后台 worker（会话名 {name}），独立完成任务。用户在手机上，看不到你的终端："
     "过程中如需用户拍板，用 {notify} --from {name} '<问题>' 私信问用户，然后先做不依赖这个决定的部分；"
@@ -32,11 +44,109 @@ SYSTEM = (
 )
 
 
-def load():
-    try:
-        return json.loads(REG.read_text())
-    except (OSError, ValueError):
+def validate_name(name: str, *, groups_path: Path = None) -> str:
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise ValueError("--name 只能是小写字母开头的 [a-z0-9_-]，最长 32")
+    if name in RESERVED_NAMES:
+        raise ValueError(f"--name 不能使用保留名：{name}")
+    groups = common.read_json(groups_path or (HERE / "groups.json"), {}).get("groups", {})
+    for key, g in (groups or {}).items():
+        if isinstance(g, dict) and g.get("status") != "closed":
+            gname = g.get("name") or key.split("/", 1)[-1]
+            if gname == name:
+                raise ValueError(f"--name 与现有会话名冲突：{name}")
+    return name
+
+
+def _check_safe_file(path: Path) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"unsafe symlink: {path}")
+    if path.exists():
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise RuntimeError(f"unsafe file: {path}")
+
+
+def _read_registry_unlocked(path: Path = None) -> dict:
+    p = Path(path or REG)
+    if not p.exists() and not p.is_symlink():
         return {}
+    _check_safe_file(p)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"corrupt workers registry: {exc}") from None
+    if not isinstance(data, dict):
+        raise RuntimeError("corrupt workers registry: not an object")
+    return data
+
+
+def _write_registry_unlocked(reg: dict, path: Path = None) -> None:
+    p = Path(path or REG)
+    _check_safe_file(p)
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + p.name + ".", dir=str(p.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(reg, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def load(path: Path = None) -> dict:
+    p = Path(path or REG)
+    if not p.exists() and not p.is_symlink():
+        return {}
+    with common.file_lock(p):
+        return _read_registry_unlocked(p)
+
+
+def _worker_alive(entry: dict, *, host: str = None, snapshot_fn=None) -> bool:
+    if not isinstance(entry, dict) or entry.get("status") not in ("running", "reporting"):
+        return False
+    my_host = host or socket.gethostname()
+    entry_host = entry.get("host")
+    if entry_host is not None:
+        if not isinstance(entry_host, str) or not entry_host:
+            return False
+        if entry_host != my_host:
+            return True  # another host's active record: treat conservatively as busy
+    pid = entry.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return False
+    snap = (snapshot_fn or fdexec.process_snapshot)(pid)
+    if not snap or snap.get("uid") != os.getuid():
+        return False
+    start = entry.get("process_start")
+    if start:
+        return snap.get("process_start") == start
+    if entry_host is None:
+        # Legacy local record without host/process_start: busy only while the local python wrapper is still alive
+        comm = str(snap.get("comm") or "").lower()
+        return "python" in comm
+    return False
+
+
+def _caller_owner_id(info: dict) -> str:
+    if info.get("role") == "frontdesk":
+        return "frontdesk"
+    return f"session:{info.get('sessionId') or info.get('name') or info.get('pid')}"
+
+
+def authorize_spawn(name: str, existing: dict = None, *, caller=identity.calling_session) -> dict:
+    """Require a verified frontdesk or ordinary session caller; bind continuation to owner (or frontdesk)."""
+    info = caller()
+    if not isinstance(info, dict) or info.get("role") not in ("frontdesk", "session"):
+        raise PermissionError("spawn_worker.py 只能由活跃的 Lark 前台或已验证会话调用")
+    if info.get("role") == "frontdesk" and not ask.is_frontdesk(info):
+        raise PermissionError("无效的前台身份，拒绝启动 worker")
+    if isinstance(existing, dict) and existing.get("owner"):
+        if info.get("role") != "frontdesk" and existing["owner"] != _caller_owner_id(info):
+            raise PermissionError(f"worker {name} 归属其他调用方，拒绝续接")
+    return info
 
 
 def worker_model_args(a) -> list:
@@ -44,56 +154,195 @@ def worker_model_args(a) -> list:
                              a.effort or getattr(config, "NEW_SESSION_EFFORT", None))
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
+def _open_worker_log(name: str):
+    path = HERE / f"worker_{name}.log"
+    if path.is_symlink():
+        raise RuntimeError(f"unsafe symlink log: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        os.close(fd)
+        raise RuntimeError(f"unsafe log file: {path}")
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "a", encoding="utf-8")
+
+
+def _verify_self_run(name: str, run_id: str, *, reg_path: Path = None, snapshot_fn=None) -> tuple:
+    """Verify `--run` matches the registered wrapper's exact (host, pid, process_start, run_id)."""
+    if not run_id:
+        return None, None
+    my_pid = os.getpid()
+    my_host = socket.gethostname()
+    snap = (snapshot_fn or fdexec.process_snapshot)(my_pid)
+    if not snap or snap.get("uid") != os.getuid():
+        return None, None
+    p = Path(reg_path or REG)
+    with common.file_lock(p):
+        reg = _read_registry_unlocked(p)
+        w = reg.get(name)
+        if (not isinstance(w, dict) or w.get("run_id") != run_id or w.get("status") != "running"
+                or w.get("host") != my_host or w.get("pid") != my_pid
+                or w.get("process_start") != snap["process_start"]):
+            return None, None
+        return dict(w), snap
+
+
+def _run_worker(a, *, reg_path: Path = None, claude_bin: str = None, notify_script: str = None,
+                run_fn=subprocess.run, popen_fn=subprocess.Popen) -> int:
+    if a.ready_fd is not None:
+        try:
+            while os.read(a.ready_fd, 64):
+                pass
+        finally:
+            try:
+                os.close(a.ready_fd)
+            except OSError:
+                pass
+    p = Path(reg_path or REG)
+    entry, my_snap = _verify_self_run(a.name, a.run_id, reg_path=p)
+    if entry is None:
+        print(json.dumps({"ok": False, "error": "unregistered_worker_run"}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+    notify = notify_script or str(HERE / "notify.py")
+    cmd = [claude_bin or CLAUDE, "-p", a.task, "--output-format", "json"] + PERM_ARGS + worker_model_args(a) + [
+           "--append-system-prompt", SYSTEM.format(name=a.name, notify=notify)]
+    sid = entry.get("session_id")
+    if sid:
+        cmd += ["--resume", sid]
+    child = popen_fn(cmd, cwd=WORKDIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                     stdin=subprocess.DEVNULL, env=clean_env())
+    child_snap = fdexec.process_snapshot(child.pid)
+    if child_snap and child_snap.get("uid") == os.getuid():
+        with common.file_lock(p):
+            reg = _read_registry_unlocked(p)
+            w = reg.get(a.name)
+            if isinstance(w, dict) and w.get("run_id") == a.run_id:
+                w["child_pid"] = child.pid
+                w["child_process_start"] = child_snap["process_start"]
+                w["child_comm"] = child_snap["comm"]
+                _write_registry_unlocked(reg, p)
+    stdout, stderr = child.communicate()
+    try:
+        out = json.loads(stdout)
+    except ValueError:
+        raw_err = stderr if (stderr or "").strip() else (stdout or "")
+        err_detail = common.redact(raw_err).strip()[-400:]
+        out = {"result": f"worker 异常退出（exit {child.returncode}）：{err_detail}", "is_error": True}
+    reply = str(out.get("result") or "（没有回复内容）")
+    final_status = "done" if not out.get("is_error") else "error"
+
+    # Transition to "reporting" while keeping this wrapper's identity active so notify.py accepts the final stdin report
+    with common.file_lock(p):
+        reg = _read_registry_unlocked(p)
+        w = reg.get(a.name)
+        if not isinstance(w, dict) or w.get("run_id") != a.run_id:
+            return 0  # superseded by another run; do not clobber newer metadata
+        w["status"] = "reporting"
+        w.pop("child_pid", None)
+        w.pop("child_process_start", None)
+        w.pop("child_comm", None)
+        if out.get("session_id"):
+            w["session_id"] = out["session_id"]
+        _write_registry_unlocked(reg, p)
+
+    try:
+        run_fn([PY, notify, "--from", a.name, "--dm"], input=reply, text=True, timeout=600, env=clean_env())
+    finally:
+        with common.file_lock(p):
+            reg = _read_registry_unlocked(p)
+            w = reg.get(a.name)
+            if isinstance(w, dict) and w.get("run_id") == a.run_id:
+                w.update(status=final_status, finished=time.strftime("%m-%d %H:%M"))
+                _write_registry_unlocked(reg, p)
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name")
     ap.add_argument("--task")
     ap.add_argument("--model", help="模型，默认 config.NEW_SESSION_MODEL")
     ap.add_argument("--effort", help="推理强度 low/medium/high/xhigh/max，默认 config.NEW_SESSION_EFFORT")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--run", action="store_true", help=argparse.SUPPRESS)  # internal: the detached child
-    a = ap.parse_args()
-    reg = load()
+    ap.add_argument("--run-id", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--ready-fd", type=int, default=None, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
     if a.list:
+        reg = load()
         for n, w in reg.items():
-            print(n, w.get("session_id"), w.get("status"), w.get("started"), w.get("task", "")[:60])
-        return
+            if isinstance(w, dict):
+                print(n, w.get("session_id"), w.get("status"), w.get("started"), str(w.get("task", ""))[:60])
+        return 0
     if not a.name or not a.task:
         sys.exit("--name and --task are required")
     try:
+        validate_name(a.name)
         worker_model_args(a)
     except ValueError as exc:
         sys.exit(str(exc))
-    if not a.run:  # parent: detach a child that does the work, return at once
-        log = open(HERE / f"worker_{a.name}.log", "a")
-        extra = (["--model", a.model] if a.model else []) + (["--effort", a.effort] if a.effort else [])
-        p = subprocess.Popen([PY, __file__, "--name", a.name, "--task", a.task, "--run"] + extra, cwd=WORKDIR,
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                             env=clean_env())  # never inherit the calling session's identity
-        reg.setdefault(a.name, {}).update(status="running", started=time.strftime("%m-%d %H:%M"), task=a.task[:200], pid=p.pid)
-        REG.write_text(json.dumps(reg, ensure_ascii=False, indent=1))
-        print(f"worker {a.name} started (pid {p.pid})")
-        return
-    notify = str(HERE / "notify.py")
-    cmd = [CLAUDE, "-p", a.task, "--output-format", "json"] + PERM_ARGS + worker_model_args(a) + [
-           "--append-system-prompt", SYSTEM.format(name=a.name, notify=notify)]
-    sid = (reg.get(a.name) or {}).get("session_id")
-    if sid:
-        cmd += ["--resume", sid]
-    proc = subprocess.run(cmd, cwd=WORKDIR, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=clean_env())
-    try:
-        out = json.loads(proc.stdout)
-    except ValueError:
-        out = {"result": f"worker 异常退出（exit {proc.returncode}）：{(proc.stderr or proc.stdout)[-400:]}", "is_error": True}
-    reg = load()
-    w = reg.setdefault(a.name, {})
-    w.update(status="done" if not out.get("is_error") else "error", finished=time.strftime("%m-%d %H:%M"))
-    if out.get("session_id"):
-        w["session_id"] = out["session_id"]
-    REG.write_text(json.dumps(reg, ensure_ascii=False, indent=1))
-    subprocess.run([PY, notify, "--from", a.name, "--dm", out.get("result") or "（没有回复内容）"], timeout=600,
-                   env=clean_env())
+
+    if a.run:
+        return _run_worker(a)
+
+    _check_safe_file(Path(str(REG) + ".lock"))
+    run_id = uuid.uuid4().hex
+    with common.file_lock(REG):
+        reg = _read_registry_unlocked(REG)
+        existing = reg.get(a.name)
+        try:
+            caller_info = authorize_spawn(a.name, existing)
+        except PermissionError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        if _worker_alive(existing):
+            print(json.dumps({"ok": False, "error": f"worker {a.name} 正在运行中"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        r_fd, w_fd = os.pipe()
+        log_fh = _open_worker_log(a.name)
+        try:
+            extra = (["--model", a.model] if a.model else []) + (["--effort", a.effort] if a.effort else [])
+            p = subprocess.Popen(
+                [PY, __file__, "--name", a.name, "--task", a.task, "--run", "--run-id", run_id,
+                 "--ready-fd", str(r_fd)] + extra,
+                cwd=WORKDIR, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+                start_new_session=True, pass_fds=(r_fd,), env=clean_env(),
+            )
+            os.close(r_fd)
+            r_fd = -1
+            snap = fdexec.process_snapshot(p.pid)
+            if not snap or snap.get("uid") != os.getuid():
+                p.terminate()
+                raise RuntimeError("failed_to_snapshot_worker")
+            entry = dict(existing) if isinstance(existing, dict) else {}
+            entry.update(
+                status="running",
+                started=time.strftime("%m-%d %H:%M"),
+                task=a.task[:200],
+                pid=p.pid,
+                host=socket.gethostname(),
+                process_start=snap["process_start"],
+                comm=snap["comm"],
+                kind="worker",
+                cwd=os.path.realpath(WORKDIR),
+                run_id=run_id,
+                owner=entry.get("owner") or _caller_owner_id(caller_info),
+            )
+            entry.pop("child_pid", None)
+            entry.pop("child_process_start", None)
+            entry.pop("child_comm", None)
+            reg[a.name] = entry
+            _write_registry_unlocked(reg, REG)
+        finally:
+            if r_fd >= 0:
+                os.close(r_fd)
+            os.close(w_fd)
+            log_fh.close()
+    print(f"worker {a.name} started (pid {p.pid})")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

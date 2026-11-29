@@ -1,8 +1,9 @@
 """Remote sessions (in tmux or in herdr on the server) as a second backend for the group bridge.
 
-Step 2 is output only: replies and menus are posted, nothing is ever typed into a remote terminal. Every write method
-of RemoteAdapter raises AdapterError("remote_read_only"), so all write entrances in groups.py (group messages, ask.py,
-the automatic "continue", catch-up replays, /keys, /type, /exit) end there.
+Remote groups default to output-only (`input_open` off) until the group owner explicitly runs `/input on`. Write
+methods in `RemoteAdapter` (`prompt`, `type_text`, `keys`, `relaunch`, `move_to_herdr`) forward authorized owner
+actions to `remote_agent.py` over the authenticated host link, where target-side identity, menu-state, and control-char
+checks are enforced again.
 
   RemoteBackend   one HostLink per host (remote.py), latest snapshot per host, tails, screen requests, auto-join
   RemoteAdapter   the HerdrAdapter-shaped view groups.py uses for remote sessions (pane ids "host-a:%0")
@@ -23,6 +24,7 @@ import attachments
 import common
 import registry
 import remote
+import remote_agent
 from herdr_adapter import AdapterError, Binding
 
 HERE = common.HERE
@@ -46,7 +48,7 @@ REMOTE_HELP = (
     "不收可执行程序和安装包，暂不支持视频）。"
     "由服务器自己从飞书下载到 `~/.lark-inbox/日期/`（保留 7 天，不经过电脑）。图片、PDF、文本会话用 Read 就能看；"
     "Word、Excel、PPT 要服务器上有能打开它的工具\n"
-    "· /status 状态、模型、会话号和屏幕最后 12 行；/screen 整屏（随时可用）"
+    "· /status 状态、模型、会话号和屏幕最后 12 行；/screen 整屏（仅群主，随时可用）"
     "\n消息分三级：🔴 要你处理（红色卡片，会 @ 你：等你选、卡住、要你动手）；🟢 结果（绿色卡片，一轮做完的结论，不 @）；"
     "⚪ 记录（灰色小字，派活转贴、系统提示、中途进度，连着的会合成一条，长原文点「展开全文」看）。\n"
 )
@@ -119,11 +121,37 @@ class RemoteTail:
         return out
 
 
+REMEMBER_BATCH_MAX_RECORDS = 50
+REMEMBER_BATCH_MAX_BYTES = 60000
+
+
+def iter_remember_batches(records, max_records=REMEMBER_BATCH_MAX_RECORDS, max_bytes=REMEMBER_BATCH_MAX_BYTES):
+    """Yield slices of `records` so each {"op":"remember","records":batch} wire frame stays within
+    both count and byte caps using the exact same encoder as HostLink._send()."""
+    if max_records < 1:
+        return
+    batch = []
+    for rec in records:
+        cand = batch + [rec]
+        encoded = remote.encode_frame({"op": "remember", "records": cand})
+        if len(cand) <= max_records and len(encoded) <= max_bytes:
+            batch = cand
+            continue
+        if batch:
+            yield batch
+            batch = []
+        single = remote.encode_frame({"op": "remember", "records": [rec]})
+        if len(single) <= max_bytes:
+            batch = [rec]
+    if batch:
+        yield batch
+
+
 class RemoteBackend:
     def __init__(self, hosts: Dict[str, str], *, owner: str = common.USER_OPEN_ID, send=common.send, log=common.log,
                  link_factory=remote.HostLink, state_path: Path = STATE, registry_path: Path = None,
                  clock=time.time, stats_path: Path = STATS, run=subprocess.run, notices: dict = None,
-                 fetch_here=()):
+                 fetch_here=(), commit_writer=None, initial_state: dict = None):
         self.hosts = dict(hosts)
         self.notices = {**NOTICES, **gate_notices(), **(notices or {})}  # the server bot words refusals its own way
         # Hosts whose pictures and files this side fetches from Lark itself and hands over on stdin: the server bot's
@@ -132,7 +160,16 @@ class RemoteBackend:
         self.owner, self.send, self.log, self.clock = owner, send, log, clock  # send = DM to the owner
         self.run = run  # subprocess.run for writes (one ssh command each)
         self.state_path, self.registry_path, self.stats_path = Path(state_path), registry_path, Path(stats_path)
+        self._commit_writer = commit_writer
         self.lock = threading.RLock()
+        self._state_save_lock = threading.Lock()
+        self._state_seq = 0
+        self._saved_state_seq = 0
+        self._life_lock = threading.Lock()
+        self._threads: List[threading.Thread] = []
+        self._stop: Optional[threading.Event] = None
+        self._started = False
+        self._closed = False
         self.snapshots: Dict[str, dict] = {}
         self.host_state: Dict[str, dict] = {lb: {"status": "connecting"} for lb in self.hosts}
         self.tails: Dict[str, RemoteTail] = {}       # sid -> tail
@@ -140,32 +177,138 @@ class RemoteBackend:
         self.screens: Dict[str, dict] = {}           # req -> response
         self.screen_events: Dict[str, threading.Event] = {}
         self.req_ids = itertools.count(1)
-        self.state = common.read_json(self.state_path, {})
+        self.state = dict(initial_state) if isinstance(initial_state, dict) else common.read_json(self.state_path, {})
         self.links = {lb: link_factory(lb, target, self.on_event, self.log) for lb, target in self.hosts.items()}
+
+    def reload_state(self, data: dict):
+        with self.lock:
+            self.state = dict(data) if isinstance(data, dict) else {}
+            self._state_seq += 1
+            self._saved_state_seq = self._state_seq
+
+    def _write_state_snapshot(self, snapshot: dict):
+        if self._commit_writer is not None:
+            self._commit_writer(self.state_path, snapshot)
+        else:
+            common.write_json(self.state_path, snapshot)
+
+    def _persist_state(self, target_seq: int) -> None:
+        """Serialize remote_state.json commits strictly in sequence order without holding self.lock
+        across disk/fence I/O, skipping snapshots already superseded by a newer committed sequence."""
+        with self._state_save_lock:
+            with self.lock:
+                if self._saved_state_seq >= target_seq:
+                    return
+                snap = json.loads(json.dumps(self.state))
+                snap_seq = self._state_seq
+            self._write_state_snapshot(snap)
+            with self.lock:
+                if snap_seq > self._saved_state_seq:
+                    self._saved_state_seq = snap_seq
+
+    def _write_stats_snapshot(self, snapshot: dict):
+        if self._commit_writer is not None:
+            self._commit_writer(self.stats_path, snapshot)
+        else:
+            common.write_json(self.stats_path, snapshot)
 
     # ------------------------------------------------------------ lifecycle
     def start(self, stop: threading.Event):
-        for link in self.links.values():
-            threading.Thread(target=self._run_link, args=(link,), daemon=True, name=f"remote-{link.label}").start()
-        threading.Thread(target=self._stats_loop, args=(stop,), daemon=True).start()
-
-        def closer():
-            stop.wait()
+        with self._life_lock:
+            if self._closed or self._started:
+                return
+            self._started = True
+            self._stop = stop
+            threads = []
             for link in self.links.values():
-                link.close()
-        threading.Thread(target=closer, daemon=True).start()
+                t = threading.Thread(target=self._run_link, args=(link,), daemon=True, name=f"remote-{link.label}")
+                threads.append(t)
+            threads.append(threading.Thread(target=self._stats_loop, args=(stop,), daemon=True, name="remote-stats"))
+
+            def closer():
+                stop.wait()
+                for link in self.links.values():
+                    try:
+                        link.close()
+                    except Exception:
+                        pass
+            threads.append(threading.Thread(target=closer, daemon=True, name="remote-closer"))
+            self._threads = threads
+        for t in threads:
+            t.start()
+
+    def stop_and_join(self, timeout: float = 10.0) -> bool:
+        ok = True
+        eff = 10.0 if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + eff
+        with self._life_lock:
+            self._closed = True
+            stop = self._stop
+            threads = list(self._threads)
+        if stop is not None:
+            stop.set()
+        for link in self.links.values():
+            try:
+                if link.close() is False:
+                    ok = False
+            except Exception:
+                ok = False
+        cur = threading.current_thread()
+        for t in threads:
+            if t is not cur and t.ident is not None:
+                try:
+                    t.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if t.is_alive():
+                        ok = False
+                except Exception:
+                    ok = False
+        for link in self.links.values():
+            rem = max(0.0, deadline - time.monotonic())
+            saj = getattr(link, "stop_and_join", None)
+            if callable(saj):
+                try:
+                    if saj(timeout=rem) is False:
+                        ok = False
+                except TypeError:
+                    try:
+                        if saj() is False:
+                            ok = False
+                    except Exception:
+                        ok = False
+                except Exception:
+                    ok = False
+                continue
+            jp = getattr(link, "join_pingers", None)
+            if callable(jp):
+                try:
+                    if jp(timeout=rem) is False:
+                        ok = False
+                except TypeError:
+                    try:
+                        if jp() is False:
+                            ok = False
+                    except Exception:
+                        ok = False
+                except Exception:
+                    ok = False
+        return ok
 
     def _run_link(self, link):
         link.run()  # returns only on a refusal that needs the user, or on close
 
     def _stats_loop(self, stop):
         while not stop.wait(60):
-            common.write_json(self.stats_path, {"updated": self.clock(),
-                                                "hosts": {lb: lk.stats for lb, lk in self.links.items()}})
+            try:
+                self._write_stats_snapshot({"updated": self.clock(),
+                                            "hosts": {lb: lk.stats for lb, lk in self.links.items()}})
+            except Exception as exc:
+                self.log(f"remote stats save stopped: {exc}")
+                break
 
     # ------------------------------------------------------------ events from the agents
     def on_event(self, label, ev):
         kind = ev.get("ev")
+        save_seq = None
         with self.lock:
             if kind == "hello":
                 self.host_state[label] = {"status": "connected", "since": self.clock()}
@@ -178,8 +321,8 @@ class RemoteBackend:
                 for sid in [s for s, t in self.tails.items() if t.label == label]:
                     self.states.pop(sid, None)
                 records = list((self.state.get(label) or {}).get("remember", {}).values())
-                if records:  # sessions whose session file may be gone: the agent re-checks each process itself
-                    self.links[label]._send({"op": "remember", "records": records})
+                for batch in iter_remember_batches(records):
+                    self.links[label]._send({"op": "remember", "records": batch})
             elif kind == "sessions":
                 first = label not in self.snapshots or self.snapshots[label].get("stale")
                 self.snapshots[label] = {"sessions": ev.get("sessions") or [], "at": self.clock(),
@@ -189,8 +332,10 @@ class RemoteBackend:
                         SYNC_FLAG.touch()
                     except OSError:
                         pass
-                self._auto_join(label, ev.get("sessions") or [])
-                self._remember(label, ev.get("sessions") or [])
+                changed_auto = self._auto_join(label, ev.get("sessions") or [], save=False)
+                changed_rem = self._remember(label, ev.get("sessions") or [], save=False)
+                if changed_auto or changed_rem:
+                    save_seq = self._state_seq
             elif kind == "refused":
                 self.host_state[label] = {"status": "refused", "kind": ev.get("kind"), "line": ev.get("line")}
                 if ev.get("notify", True):  # gated links: the leader DMs once per gateway (server_bridge)
@@ -211,6 +356,8 @@ class RemoteBackend:
                     done.set()
             elif kind == "error":
                 self.log(f"remote {label}: agent error {ev.get('code')}")
+        if save_seq is not None:
+            self._persist_state(save_seq)
     def fetch_and_push(self, label, refs) -> list:
         """A host that cannot fetch from Lark itself (fetch_here): download the files here with this side's bot
         (server-app.json on the server), hand them over on stdin (filepush), remove the local copies. -> the entries for
@@ -247,62 +394,74 @@ class RemoteBackend:
         return {lb for lb in self.hosts if lb not in self.snapshots or self.link_state(lb)["status"] != "connected"}
 
     # ------------------------------------------------------------ auto-join (decision 1)
-    def _auto_join(self, label, sessions):
-        host = self.state.setdefault(label, {})
-        known = set(host.get("known") or [])
-        fresh = [r for r in sessions if r.get("sid") and r["sid"] not in known]
-        if host.get("baseline_done") and not fresh:
-            return
-        # REMOTE_GROUPS: the hosts whose new sessions get groups by themselves. On the Mac every connected host is in
-        # it; the server bridge connects all nodes but auto-groups only the listed ones (clusters.json auto_group).
-        # Others only by /group in a DM.
-        listed = common.setting("REMOTE_GROUPS")
-        auto = listed is None or label in listed
-        if not host.get("baseline_done"):  # the first list after enabling, even an empty one
-            host["baseline_done"] = True
-            host["preexisting"] = sorted(r["sid"] for r in fresh)
-            if fresh and auto:
-                names = "、".join(f"{r.get('name') or r['sid'][:8]}（{r.get('cwd')}）" for r in fresh)
-                self.send(f"【远端 {label}】自动接入已开启。下面这些会话在开启前就在跑，没有自动建群：{names}。"
-                          f"要接哪个，就私信我 /group {label}/名字。以后新开的会话会自动建群（只出不进）。",
-                          user_id=self.owner)
-        else:
-            for r in fresh if auto else []:
-                name = self.display_name(label, r, sessions)
-                title = os.path.basename((r.get("cwd") or "").rstrip("/")) or "远端会话"
-                if (registry.find(f"{label}/{name}", "", self.registry_path) or {}).get("doing"):
-                    title = ""  # spawn_session.py --host wrote the task name already: keep it
-                registry.upsert(f"{label}/{name}", f"{label}:{r.get('cwd')}", title, path=self.registry_path)
-                self.log(f"remote {label}: new session {name} ({r['sid'][:8]}) registered for a group")
-            try:
-                SYNC_FLAG.touch()
-            except OSError:
-                pass
-        host["known"] = sorted(known | {r["sid"] for r in fresh})
-        common.write_json(self.state_path, self.state)
+    def _auto_join(self, label, sessions, save=True):
+        with self.lock:
+            host = self.state.setdefault(label, {})
+            known = set(host.get("known") or [])
+            fresh = [r for r in sessions if r.get("sid") and r["sid"] not in known]
+            if host.get("baseline_done") and not fresh:
+                return False
+            # REMOTE_GROUPS: the hosts whose new sessions get groups by themselves. On the Mac every connected host is in
+            # it; the server bridge connects all nodes but auto-groups only the listed ones (clusters.json auto_group).
+            # Others only by /group in a DM.
+            listed = common.setting("REMOTE_GROUPS")
+            auto = listed is None or label in listed
+            if not host.get("baseline_done"):  # the first list after enabling, even an empty one
+                host["baseline_done"] = True
+                host["preexisting"] = sorted(r["sid"] for r in fresh)
+                if fresh and auto:
+                    names = "、".join(f"{r.get('name') or r['sid'][:8]}（{r.get('cwd')}）" for r in fresh)
+                    self.send(f"【远端 {label}】自动接入已开启。下面这些会话在开启前就在跑，没有自动建群：{names}。"
+                              f"要接哪个，就私信我 /group {label}/名字。以后新开的会话会自动建群（只出不进）。",
+                              user_id=self.owner)
+            else:
+                for r in fresh if auto else []:
+                    name = self.display_name(label, r, sessions)
+                    title = os.path.basename((r.get("cwd") or "").rstrip("/")) or "远端会话"
+                    if (registry.find(f"{label}/{name}", "", self.registry_path) or {}).get("doing"):
+                        title = ""  # spawn_session.py --host wrote the task name already: keep it
+                    registry.upsert(f"{label}/{name}", f"{label}:{r.get('cwd')}", title, path=self.registry_path)
+                    self.log(f"remote {label}: new session {name} ({r['sid'][:8]}) registered for a group")
+                try:
+                    SYNC_FLAG.touch()
+                except OSError:
+                    pass
+            host["known"] = sorted(known | {r["sid"] for r in fresh})
+            self._state_seq += 1
+            seq = self._state_seq
+        if save:
+            self._persist_state(seq)
+        return True
 
     REMEMBER_KEEP = 7 * 86400
 
-    def _remember(self, label, sessions):
+    def _remember(self, label, sessions, save=True):
         """Identity of every session seen (pid, kernel start time, pane, sid): lets the agent keep recognising it if
         Claude Code's session file disappears while the session runs (remote_agent.discover)."""
-        host = self.state.setdefault(label, {})
-        book = host.setdefault("remember", {})
-        now, changed = int(time.time()), False
-        for r in sessions:
-            if not r.get("sid") or r.get("procStart") is None or r.get("bare") or r.get("agent", "claude") != "claude":
-                continue  # only Claude sessions in tmux / herdr are recognised again without their session file
-            entry = {k: r.get(k) for k in ("pid", "sid", "name", "cwd", "kind", "entrypoint", "version", "tmux",
-                                           "procStart")}
-            old = book.get(r["sid"]) or {}
-            if {k: v for k, v in old.items() if k != "seen"} != entry or now - old.get("seen", 0) > 3600:
-                book[r["sid"]] = dict(entry, seen=now)
+        with self.lock:
+            host = self.state.setdefault(label, {})
+            book = host.setdefault("remember", {})
+            now, changed = int(time.time()), False
+            for r in sessions:
+                if not r.get("sid") or r.get("procStart") is None or r.get("bare") or r.get("agent", "claude") != "claude":
+                    continue  # only Claude sessions in tmux / herdr are recognised again without their session file
+                entry = {k: r.get(k) for k in ("pid", "sid", "name", "cwd", "kind", "entrypoint", "version", "tmux",
+                                               "procStart")}
+                old = book.get(r["sid"]) or {}
+                if {k: v for k, v in old.items() if k != "seen"} != entry or now - old.get("seen", 0) > 3600:
+                    book[r["sid"]] = dict(entry, seen=now)
+                    changed = True
+            for sid in [k for k, v in book.items() if now - v.get("seen", 0) > self.REMEMBER_KEEP]:
+                del book[sid]
                 changed = True
-        for sid in [k for k, v in book.items() if now - v.get("seen", 0) > self.REMEMBER_KEEP]:
-            del book[sid]
-            changed = True
-        if changed:
-            common.write_json(self.state_path, self.state)
+            if changed:
+                self._state_seq += 1
+                seq = self._state_seq
+            else:
+                seq = None
+        if changed and save and seq is not None:
+            self._persist_state(seq)
+        return changed
 
     def remembered(self, label, sid):
         return ((self.state.get(label) or {}).get("remember") or {}).get(sid)
@@ -457,7 +616,7 @@ class RemoteAdapter:
         text = self.backend.screen(label, sid, lines)
         if text is None:
             raise AdapterError("remote_unavailable")
-        return "\n".join(text.rstrip("\n").splitlines()[-lines:])  # /status asks for the last 12, /screen for 45
+        return "\n".join(common.redact(text).rstrip("\n").splitlines()[-lines:])  # /status asks for the last 12, /screen for 45
 
     def open_tail(self, g: dict, offset=None, fgen=None):
         label, path = parse_remote_transcript(g["transcript"])
@@ -543,8 +702,11 @@ class RemoteAdapter:
     def prompt(self, binding, text, files=None, who="群主"):
         """files: picture and file references (message id, file key; a file also its kind and name); the remote host
         downloads them from Lark itself."""
-        if not isinstance(text, str) or not text.strip():
-            raise AdapterError("invalid_prompt")
+        try:
+            text = remote_agent.sanitize_terminal_text(text, action="prompt")
+        except ValueError as exc:
+            code = str(exc)
+            raise AdapterError("invalid_prompt" if code == "empty_text" else code) from None
         extra = {}
         if files:
             if len(files) > attachments.MAX_REMOTE_FILES:
@@ -560,7 +722,7 @@ class RemoteAdapter:
                 extra["files"] = refs
         return self._write(binding, "prompt", text=text, **extra)
 
-    def send_keys(self, binding, keys, *, human):
+    def send_keys(self, binding, keys, *, human, require_blocked=False):
         if human is not True:
             raise AdapterError("human_input_required")
         norm = []
@@ -572,13 +734,20 @@ class RemoteAdapter:
             norm.append(k)
         if not norm:
             raise AdapterError("invalid_keys")
-        return self._write(binding, "keys", keys=norm)
+        extra = {"require_blocked": True} if require_blocked else {}
+        return self._write(binding, "keys", keys=norm, **extra)
 
     def type_text(self, binding, text, *, human):
         if human is not True:
             raise AdapterError("human_input_required")
-        if not isinstance(text, str) or not text.strip() or "\n" in text:
-            raise AdapterError("invalid_prompt")
+        try:
+            text = remote_agent.sanitize_terminal_text(text, action="type")
+        except ValueError as exc:
+            code = str(exc)
+            raise AdapterError("invalid_prompt" if code == "empty_text" else code) from None
+        st = self._status(binding.workspace_id, binding.native_session_value)
+        if st in ("idle", "done", "working"):
+            raise AdapterError("not_in_menu")
         return self._write(binding, "type", text=text)
 
 
@@ -616,8 +785,11 @@ class CompositeAdapter:
     def prompt(self, binding, text, **kw):
         return self._pick(binding.pane_id).prompt(binding, text, **kw)
 
-    def send_keys(self, binding, keys, *, human):
-        return self._pick(binding.pane_id).send_keys(binding, keys, human=human)
+    def send_keys(self, binding, keys, *, human, require_blocked=False):
+        target = self._pick(binding.pane_id)
+        if require_blocked:
+            return target.send_keys(binding, keys, human=human, require_blocked=True)
+        return target.send_keys(binding, keys, human=human)
 
     def relaunch(self, binding, **kw):
         return self._pick(binding.pane_id).relaunch(binding, **kw)

@@ -23,8 +23,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Callable, List
 
@@ -44,8 +46,53 @@ def _lark_json(args, cwd=HERE, timeout=120) -> dict:
     return voice._lark(args, cwd=cwd, timeout=timeout)
 
 
+def _valid_mid(message_id: str) -> str:
+    if not isinstance(message_id, str) or not ra._MID.match(message_id):
+        raise Refused("bad_file_ref")
+    return message_id
+
+
+def _ensure_private_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise Refused("download_outside_inbox")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise Refused("download_outside_inbox")
+    os.chmod(path, 0o700)
+
+
+def _unlink_all(paths: List[Path]) -> None:
+    for p in paths:
+        try:
+            Path(p).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def item_size(item) -> int:
+    """Actual disk size in bytes of a staged local attachment (0 for remote-only references)."""
+    if isinstance(item, dict):
+        if isinstance(item.get("size"), int) and not isinstance(item.get("size"), bool):
+            return max(0, item["size"])
+        p = item.get("path")
+        if p:
+            try:
+                return max(0, os.lstat(p).st_size)
+            except OSError:
+                return 0
+        return 0
+    if is_ref(item):
+        return 0
+    try:
+        return max(0, os.lstat(str(item)).st_size)
+    except OSError:
+        return 0
+
+
 def message(message_id: str, api: Callable = common.api) -> dict:
     """One message as Lark stores it (msg_type, body, sender...), read as JSON: no attachment bytes."""
+    _valid_mid(message_id)
     ok, data, err = api("GET", f"/open-apis/im/v1/messages/{message_id}")
     if not ok:
         raise RuntimeError(f"fetch failed: {str(err)[:120]}")
@@ -104,32 +151,134 @@ def cleanup(days: int = KEEP_DAYS, now: float = None):
             pass
 
 
-def download(message_id: str, keys: List[str], run: Callable = _lark_json) -> List[str]:
+def _make_stage_dir(folder: Path) -> Path:
+    """Create a request-scoped 0700 staging directory inside inbox/<day>/ so any partial CLI output is always reaped."""
+    stage = folder / f".stage-{uuid.uuid4().hex[:12]}"
+    os.mkdir(stage, 0o700)
+    os.chmod(stage, 0o700)
+    return stage
+
+
+def _stage_rel(stage: Path, filename: str) -> str:
+    """Cwd-relative path inside stage (lark-cli rejects absolute --output paths)."""
+    target = stage / filename
+    try:
+        return str(target.relative_to(HERE))
+    except ValueError:
+        return str(target.relative_to(INBOX.parent))
+
+
+def _resolve_downloaded(saved, stage: Path, filename: str) -> Path:
+    if saved is not None:
+        if not isinstance(saved, str) or not saved.strip():
+            raise RuntimeError("malformed_download_response")
+        raw = Path(saved)
+        if raw.is_absolute():
+            return raw
+        cand_inbox = INBOX.parent / raw
+        if cand_inbox.exists() or cand_inbox.is_symlink():
+            return cand_inbox
+        return HERE / raw
+    # When CLI omits saved_path, look inside the request-scoped stage directory (CLI may append an extension).
+    prefix = filename
+    matches = sorted(p for p in stage.iterdir() if p.name == prefix or p.name.startswith(prefix + "."))
+    if len(matches) == 1:
+        return matches[0]
+    return stage / filename
+
+
+def download(message_id: str, keys: List[str], run: Callable = _lark_json,
+             max_bytes: int = None, remaining_bytes: int = None) -> List[str]:
+    _valid_mid(message_id)
+    if len(keys) > MAX_ATTACHMENTS:
+        raise Refused("too_many_files")
+    cap = IMAGE_CAP if max_bytes is None else max_bytes
+    budget = TOTAL_ATTACH_CAP if remaining_bytes is None else remaining_bytes
+    if budget <= 0 and keys:
+        raise Refused("attachments_too_large")
     cleanup()
     day = time.strftime("%Y%m%d")
-    (INBOX / day).mkdir(parents=True, exist_ok=True)
-    os.chmod(INBOX, 0o700)
-    paths = []
-    for i, key in enumerate(keys, 1):
-        rel = f"inbox/{day}/{message_id}-{i}"  # lark-cli writes only cwd-relative paths; it adds the extension
-        out = run(["im", "+messages-resources-download", "--as", "bot", "--message-id", message_id,
-                   "--file-key", key, "--type", "image", "--output", rel])
-        saved = ((out or {}).get("data") or {}).get("saved_path")
-        paths.append(str(saved or (HERE / rel)))
+    _ensure_private_dir(INBOX)
+    folder = INBOX / day
+    _ensure_private_dir(folder)
+    stage = _make_stage_dir(folder)
+    paths, committed, extra_cleanup, total = [], [], [], 0
+    inbox_root = INBOX.resolve()
+    stage_root = stage.resolve()
+    try:
+        for i, key in enumerate(keys, 1):
+            stem = f"{message_id}-{i}"
+            rel = _stage_rel(stage, stem)  # lark-cli writes only cwd-relative paths; it adds ext
+            try:
+                out = run(["im", "+messages-resources-download", "--as", "bot", "--message-id", message_id,
+                           "--file-key", key, "--type", "image", "--output", rel])
+            except RuntimeError as exc:
+                if "234037" in str(exc):
+                    raise Refused("file_too_large")
+                raise
+            if out is not None and not isinstance(out, dict):
+                raise RuntimeError("malformed_download_response")
+            data = (out or {}).get("data")
+            if data is not None and not isinstance(data, dict):
+                raise RuntimeError("malformed_download_response")
+            saved = (data or {}).get("saved_path")
+            disk_path = _resolve_downloaded(saved, stage, stem)
+            if disk_path.exists() or disk_path.is_symlink() or run is _lark_json:
+                allowed_root = stage_root if run is _lark_json else inbox_root
+                if disk_path.is_symlink() or allowed_root not in disk_path.resolve().parents:
+                    raise Refused("download_outside_inbox")
+                if stage_root not in disk_path.resolve().parents:
+                    extra_cleanup.append(disk_path)
+                try:
+                    fd = os.open(disk_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                            raise Refused("download_outside_inbox")
+                        os.fchmod(fd, 0o600)
+                        size = st.st_size
+                    finally:
+                        os.close(fd)
+                except Refused:
+                    raise
+                except OSError as exc:
+                    raise RuntimeError(f"downloaded image unreadable: {exc!r}")
+                if size > cap:
+                    raise Refused("image_too_large")
+                if total + size > budget:
+                    raise Refused("attachments_too_large")
+                total += size
+                final = folder / f"{message_id}-{i}{disk_path.suffix}"
+                os.replace(disk_path, final)
+                committed.append(final)
+                paths.append(str(final))
+            else:
+                if out is None or not isinstance(saved, str) or not saved:
+                    raise RuntimeError("malformed_download_response")
+                paths.append(str(saved))
+    except BaseException:
+        _unlink_all(committed)
+        _unlink_all(extra_cleanup)
+        raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     return paths
 
 
-def images_of(message_id: str, api: Callable = common.api, run: Callable = _lark_json) -> List[str]:
+def images_of(message_id: str, api: Callable = common.api, run: Callable = _lark_json,
+              owner: str = None, remaining_bytes: int = None) -> List[str]:
     """Local paths of every image in this message (an image message, or a post with pictures); [] if none."""
-    msg_type, content = fetch(message_id, api)
-    keys = image_keys(msg_type, content)
-    return download(message_id, keys, run) if keys else []
+    refs = image_refs(message_id, api, owner=owner)
+    keys = [r["file_key"] for r in refs]
+    return download(message_id, keys, run, remaining_bytes=remaining_bytes) if keys else []
 
 
 REMOTE_FILE_CAP = 10 * 1024 * 1024   # enforced on the remote host (remote_agent.FILE_CAP / MAX_FILES)
 MAX_REMOTE_FILES = 9
 MAX_ATTACHMENTS = 9
+IMAGE_CAP = ra.FILE_CAP               # 10 MB per image, local and remote
 FILE_CAP = ra.DOC_CAP                 # 100 MB a file, here and on the remote hosts (Lark's limit for a bot)
+TOTAL_ATTACH_CAP = ra.TOTAL_ATTACH_CAP  # 100 MB cumulative budget per pending + message batch
 _LOCAL_NAME = re.compile(r"^(om_[A-Za-z0-9_]{1,80})-(\d{1,2})(?:\.[a-z]+|-(.+))$")
 _REF = re.compile(r"^lark-file:(om_[A-Za-z0-9_]{1,80})(?::(\d{1,2}))?$")  # ":<n>": the n-th file of a post
 
@@ -143,6 +292,11 @@ REASON_TEXT = {
     "file_refused:blocked": "这是可执行程序或安装包，为了安全不收。",
     "file_refused:executable": "文件内容是可执行程序（不管扩展名是什么），为了安全没有收。",
     "file_too_large": f"文件超过 {FILE_CAP // 1048576}MB，飞书机器人下载不了（这是飞书的上限）。可以放到云盘里发链接。",
+    "image_too_large": f"图片超过 {IMAGE_CAP // 1048576}MB 上限，已清理临时文件，没有交给会话。",
+    "attachments_too_large": f"附件总大小超过 {TOTAL_ATTACH_CAP // 1048576}MB 上限，已清理临时文件，没有交给会话。",
+    "too_many_files": f"一次最多带 {MAX_ATTACHMENTS} 个附件，没有下载，也没有交给会话。",
+    "download_outside_inbox": "下载路径不在收件箱目录内，已拒绝。",
+    "bad_file_ref": "附件的消息编号不对。",
     "not_a_file": "这条消息里没有文件。",
     "not_from_user": "这个文件不是你本人发的，不能转交。",
     "file_refused:folder": "这是一个文件夹，桥只收单个文件。",
@@ -218,37 +372,78 @@ def file_ref_at(message_id: str, index: int = None, api: Callable = common.api, 
     raise Refused("not_a_file")
 
 
-def download_file(ref: dict, run: Callable = _lark_json) -> dict:
+def download_file(ref: dict, run: Callable = _lark_json, remaining_bytes: int = None) -> dict:
     """Download one file reference into router/inbox/<day>/<message id>-1-<safe name> (0600) -> the reference plus
-    path and size. Refused(code) when Lark refuses it as too large or the content is a program."""
+    path and size. Refused(code) when Lark refuses it as too large, it exceeds single/cumulative byte caps,
+    or the content is a program."""
+    mid = _valid_mid(ref.get("message_id"))
+    budget = TOTAL_ATTACH_CAP if remaining_bytes is None else remaining_bytes
+    if budget <= 0:
+        raise Refused("attachments_too_large")
     cleanup()
     day = time.strftime("%Y%m%d")
+    _ensure_private_dir(INBOX)
     folder = INBOX / day
-    folder.mkdir(parents=True, exist_ok=True)
-    os.chmod(INBOX, 0o700)
-    rel = f"inbox/{day}/{ref['message_id']}-{int(ref.get('index') or 1)}-{ra.safe_name(ref['name'])}"
+    _ensure_private_dir(folder)
+    idx = int(ref.get("index") or 1)
+    safe = ra.safe_name(ref["name"])
+    stage = _make_stage_dir(folder)
+    filename = f"{mid}-{idx}-{safe}"
+    rel = _stage_rel(stage, filename)
+    inbox_root = INBOX.resolve()
+    stage_root = stage.resolve()
+    committed, extra_cleanup = [], []
     try:
-        out = run(["im", "+messages-resources-download", "--as", "bot", "--message-id", ref["message_id"],
-                   "--file-key", ref["file_key"], "--type", "file", "--output", rel], timeout=600)
-    except RuntimeError as exc:
-        if "234037" in str(exc):
-            raise Refused("file_too_large")
-        raise
-    path = Path(((out or {}).get("data") or {}).get("saved_path") or (HERE / rel))
-    path = path if path.is_absolute() else HERE / path
-    try:
-        if INBOX.resolve() not in path.resolve().parents or path.is_symlink():
+        try:
+            out = run(["im", "+messages-resources-download", "--as", "bot", "--message-id", mid,
+                       "--file-key", ref["file_key"], "--type", "file", "--output", rel], timeout=600)
+        except RuntimeError as exc:
+            if "234037" in str(exc):
+                raise Refused("file_too_large")
+            raise
+        if out is not None and not isinstance(out, dict):
+            raise RuntimeError("malformed_download_response")
+        data = (out or {}).get("data")
+        if data is not None and not isinstance(data, dict):
+            raise RuntimeError("malformed_download_response")
+        saved = (data or {}).get("saved_path")
+        path = _resolve_downloaded(saved, stage, filename)
+        allowed_root = stage_root if run is _lark_json else inbox_root
+        if path.is_symlink() or allowed_root not in path.resolve().parents:
             raise Refused("download_outside_inbox")
-        os.chmod(path, 0o600)
-        size = path.stat().st_size
-        with open(path, "rb") as f:
-            head = f.read(8)
-    except OSError as exc:
-        raise RuntimeError(f"downloaded file unreadable: {exc!r}")
-    if size > FILE_CAP or ra.executable_bytes(head):
-        path.unlink(missing_ok=True)
-        raise Refused("file_too_large" if size > FILE_CAP else "file_refused:executable")
-    return dict(ref, path=str(path), size=size)
+        if stage_root not in path.resolve().parents:
+            extra_cleanup.append(path)
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                    raise Refused("download_outside_inbox")
+                os.fchmod(fd, 0o600)
+                size = st.st_size
+                head = os.read(fd, 8)
+            finally:
+                os.close(fd)
+        except Refused:
+            raise
+        except OSError as exc:
+            raise RuntimeError(f"downloaded file unreadable: {exc!r}")
+        if size > FILE_CAP:
+            raise Refused("file_too_large")
+        if size > budget:
+            raise Refused("attachments_too_large")
+        if ra.executable_bytes(head):
+            raise Refused("file_refused:executable")
+        final = folder / filename
+        os.replace(path, final)
+        committed.append(final)
+        return dict(ref, path=str(final), size=size)
+    except BaseException:
+        _unlink_all(committed)
+        _unlink_all(extra_cleanup)
+        raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def resolve_ref(value: str, api: Callable = common.api, owner: str = None) -> dict:
@@ -257,7 +452,7 @@ def resolve_ref(value: str, api: Callable = common.api, owner: str = None) -> di
     m = _REF.match(value or "")
     if not m:
         raise Refused("bad_file_ref")
-    owner = owner or config.USER_OPEN_ID
+    owner = owner or config.USER_OPEN_ID or common.load_server_owner(sync=True)
     if m.group(2):
         return file_ref_at(m.group(1), int(m.group(2)), api, owner=owner)
     return file_ref(m.group(1), api, owner=owner)
@@ -276,12 +471,27 @@ def in_inbox(path) -> bool:
         return False
 
 
-def image_refs(message_id: str, api: Callable = common.api) -> List[dict]:
-    """The pictures of a message as references a remote host fetches from Lark itself (only text crosses this
-    machine: the message is read as JSON, the image bytes are not downloaded here)."""
-    msg_type, content = fetch(message_id, api)
+def image_refs(message_id: str, api: Callable = common.api, owner: str = None, item: dict = None) -> List[dict]:
+    """The pictures of a message as references (nothing is downloaded). Raises Refused('not_from_user') when
+    owner is specified, images exist, and the sender is not that owner."""
+    item = item if item is not None else message(message_id, api)
+    keys = image_keys(item.get("msg_type"), _content(item))
+    if not keys:
+        return []
+    sender = item.get("sender") or {}
+    if owner and (sender.get("id") != owner or sender.get("sender_type") not in (None, "user")):
+        raise Refused("not_from_user")
     return [{"message_id": message_id, "file_key": k, "index": i}
-            for i, k in enumerate(image_keys(msg_type, content), 1)]
+            for i, k in enumerate(keys, 1)]
+
+
+def post_attachments(message_id: str, api: Callable = common.api, owner: str = None):
+    """Inspect a post message's images and files in one metadata read (zero downloads).
+    -> (img_refs, file_refs, refused_files)."""
+    item = message(message_id, api)
+    img_refs = image_refs(message_id, api, owner=owner, item=item)
+    file_refs, refused = post_file_refs(message_id, api, owner=owner, item=item)
+    return img_refs, file_refs, refused
 
 
 def refs_for_paths(paths: List[str], api: Callable = common.api) -> List[dict]:
@@ -386,16 +596,23 @@ class DmImages:
         self.pending: list = []
         self.mid = None
         self.handle = None
+        self._closed = False
+        self._timers: list = []
 
     def _hold(self, items, mid) -> str:
         with self.lock:
+            if self._closed:
+                return counts(self.pending)
             self.pending += items
             self.mid = mid
             if self.handle:
                 self.handle.cancel()
-            self.handle = self.timer(self.wait, self._alone)
-            self.handle.daemon = True
-            self.handle.start()
+            self._timers = [t for t in self._timers if isinstance(t, threading.Thread) and t.is_alive()]
+            t = self.timer(self.wait, self._alone)
+            t.daemon = True
+            self.handle = t
+            self._timers.append(t)
+            t.start()
             return counts(self.pending)
 
     def on_file(self, mid: str, prefix: str = "") -> None:
@@ -464,8 +681,39 @@ class DmImages:
 
     def _alone(self):
         with self.lock:
+            if self._closed:
+                return
             paths, mid, self.pending, self.handle = self.pending, self.mid, [], None
         if paths:
             images = all(_kind(i) == "image" for i in paths)
             self.enqueue(note(paths) + f"\n（用户发了{'图片' if images else '附件'}，{int(self.wait // 60)} 分钟内没有再发"
                                        "文字说明。）", mid, prefix="（图片）" if images else "（附件）")
+
+    def stop_and_join(self, timeout: float = 10.0) -> bool:
+        ok = True
+        eff = 10.0 if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + eff
+        with self.lock:
+            self._closed = True
+            if self.handle:
+                try:
+                    self.handle.cancel()
+                except Exception:
+                    ok = False
+                self.handle = None
+            timers = list(self._timers)
+            for t in timers:
+                try:
+                    t.cancel()
+                except Exception:
+                    ok = False
+        cur = threading.current_thread()
+        for t in timers:
+            if isinstance(t, threading.Thread) and t is not cur and t.ident is not None:
+                try:
+                    t.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if t.is_alive():
+                        ok = False
+                except Exception:
+                    ok = False
+        return ok

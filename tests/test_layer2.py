@@ -228,19 +228,33 @@ class FakeClaudeRunnerTests(unittest.TestCase):
     """bridge.Runner against a fake claude executable that reports what it inherited."""
 
     def test_runner_uses_configured_flags_and_clean_env(self):
+        import shutil
         import bridge
+        import server_frontdesk_exec as sfx
         with tempfile.TemporaryDirectory() as d:
-            fake = Path(d) / "claude"
+            dp = Path(d)
+            fake = dp / "claude"
             fake.write_text("#!/usr/bin/env python3\nimport json,os,sys\n"
                             "print(json.dumps({'type':'system','subtype':'init','session_id':'sid-1'}))\n"
                             "print(json.dumps({'type':'result','result':json.dumps({'argv':sys.argv[1:],"
                             "'claudecode':os.environ.get('CLAUDECODE'),'sid':os.environ.get('CLAUDE_CODE_SESSION_ID'),"
                             "'cwd':os.getcwd()}),'session_id':'sid-1','num_turns':1}))\n")
             fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            shutil.copy2(Path(__file__).resolve().parents[1] / "router" / "server_frontdesk_exec.py",
+                         dp / "server_frontdesk_exec.py")
+            manifest = {
+                "version": 1,
+                "claude_bin": str(fake),
+                "agy_bin": str(fake),
+                "workdir": str(dp),
+                "allowed_env_keys": list(sfx.DEFAULT_ALLOWED_ENV_KEYS),
+            }
+            sfx.secure_write_atomic(dp / "frontdesk-exec.json", sfx.canonical_manifest_bytes(manifest), mode=0o600)
             state = {"session_id": None, "seen": [], "fresh_next": False}
-            with patch.object(bridge, "CLAUDE", str(fake)), patch.object(bridge, "WORKDIR", Path(d)), \
-                    patch.object(bridge, "STATE", Path(d) / "state.json"), \
-                    patch.object(bridge, "HERE", Path(d)), \
+            with patch.object(bridge, "CLAUDE", str(fake)), patch.object(bridge, "WORKDIR", dp), \
+                    patch.object(bridge, "STATE", dp / "state.json"), \
+                    patch.object(bridge, "FRONTDESK_RECORD", dp / "frontdesk.process.json"), \
+                    patch.object(bridge, "HERE", dp), \
                     patch.object(bridge, "PERM_ARGS", ["--dangerously-skip-permissions"]), \
                     patch.dict(os.environ, {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "parent"}):
                 runner = bridge.Runner(state)
@@ -794,17 +808,40 @@ class GroupManagerTests(unittest.TestCase):
         post = [s["text"] for s in self.sent if s["text"].startswith("⚪ 前台派活")][0]
         self.assertEqual(post.split("\n")[0].count(quote), 1)
 
-    def test_frontdesk_flag_only_from_front_desk_cwd(self):
+    def test_frontdesk_flag_requires_verified_frontdesk_record_not_cwd(self):
         import ask
+        import server_frontdesk_exec as fdexec
         with tempfile.TemporaryDirectory() as d, patch.object(ask, "ASKS", Path(d) / "asks"):
+            rec_path = Path(d) / "frontdesk.process.json"
             workdir = str(common.setting("WORKDIR"))
-            with patch.object(ask.identity, "calling_session", return_value={"cwd": workdir, "pid": 1}), \
+            snap = {"pid": os.getpid(), "uid": os.getuid(), "comm": "claude", "process_start": "test:1"}
+            rec = fdexec.write_record(os.getpid(), workdir, kind="claude", path=rec_path,
+                                      host="test-host", snapshot_fn=lambda pid: snap)
+            token = fdexec.record_token(rec)
+            fd_info = {"role": "frontdesk", "name": "frontdesk", "cwd": workdir, "pid": os.getpid(),
+                       "host": "test-host", "process_start": "test:1", "kind": "claude", "comm": "claude",
+                       "record_token": token}
+            with patch.object(ask.identity, "FRONTDESK_RECORD", rec_path), \
+                    patch.object(ask.identity, "calling_session", return_value=fd_info), \
+                    patch.object(ask.identity, "comm_of", lambda pid: "claude"), \
+                    patch.object(fdexec, "process_snapshot", lambda pid: snap), \
+                    patch("socket.gethostname", return_value="test-host"), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 rc = ask.main(["--frontdesk", "--to", "alpha", "--quote", "原话", "--wait", "0", "说明"])
             self.assertEqual(rc, 0)
             req = common.read_json(next((Path(d) / "asks").glob("*.json")), {})
             self.assertEqual((req["kind"], req["from"], req["quote"]), ("frontdesk", ask.FRONTDESK, "原话"))
-            with patch.object(ask.identity, "calling_session", return_value={"cwd": "/Volumes/x/other", "pid": 1}), \
+            # Same WORKDIR from a non-frontdesk session (e.g. background worker) is refused
+            with patch.object(ask.identity, "FRONTDESK_RECORD", rec_path), \
+                    patch.object(ask.identity, "calling_session",
+                                 return_value={"role": "session", "cwd": workdir, "pid": 99999}), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                rc = ask.main(["--frontdesk", "--to", "alpha", "--wait", "0", "说明"])
+            self.assertEqual(rc, 2)
+            # No session even with interactive TTY is refused for --frontdesk
+            with patch.object(ask.identity, "FRONTDESK_RECORD", rec_path), \
+                    patch.object(ask.identity, "calling_session", return_value=None), \
+                    patch.object(sys.stdin, "isatty", return_value=True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 rc = ask.main(["--frontdesk", "--to", "alpha", "--wait", "0", "说明"])
             self.assertEqual(rc, 2)

@@ -23,7 +23,6 @@ import json
 import os
 import queue
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -36,7 +35,6 @@ sys.path.insert(0, str(HERE))
 import attachments  # noqa: E402
 import common  # noqa: E402
 import config  # noqa: E402
-import envpolicy  # noqa: E402
 import frontdesk_engine as fde  # noqa: E402  (claude / agy front desk turns)
 import inject  # noqa: E402
 import netcheck  # noqa: E402
@@ -120,7 +118,7 @@ def send_quota(prefix: str = "") -> None:
         return
     mid, err = common.send_card(quota.card(body), user_id=USER_OPEN_ID)
     if not mid:
-        log(f"quota card refused ({str(err)[:240]}); sent as text")
+        log(f"quota card refused ({common.redact(str(err))[:240]}); sent as text")
         send("【每周剩余额度】\n" + body)
 
 
@@ -137,6 +135,7 @@ def send_fd(text: str, kind: str, progress: bool = False, note: str = "") -> Non
     card goes out as plain text with the title in front (which also queues it in the outbox when the network is down)."""
     model, effort = fd_model(kind)
     text = common.redact(text or "")
+    note = common.redact(note or "")
     head, rest = text[:CARD_TEXT_LIMIT], text[CARD_TEXT_LIMIT:]
     mid, err = common.send_card(fde.reply_card(kind, model, effort, head + ("\n\n……（续下条）" if rest else ""),
                                                note=note), user_id=USER_OPEN_ID)
@@ -144,7 +143,7 @@ def send_fd(text: str, kind: str, progress: bool = False, note: str = "") -> Non
         if rest:
             send(rest, progress=progress)
         return
-    log(f"front desk card refused ({str(err)[:240]}); sent as text")
+    log(f"front desk card refused ({common.redact(str(err))[:240]}); sent as text")
     send(f"【{fde.title(kind, model)}】\n{text}", progress=progress)
 
 
@@ -171,6 +170,24 @@ class Runner:
         self.turn = None
         self.kind = None
         self.cancelled = False
+        self._proc_pgid = None
+        self._proc_done = None
+        self._launching = False
+        self._turn_gen = 0
+        self._active_gen = None
+        self._cancelled_gens = set()
+        self._closed = False
+        self._escalate_threads = []
+        self._idle_ev = threading.Event()
+        self._idle_ev.set()
+        self._last_cleanup_ok = True
+
+    def _is_gen_cancelled_locked(self, gen: int) -> bool:
+        return self._closed or (gen in self._cancelled_gens) or (self._active_gen != gen)
+
+    def _is_gen_cancelled(self, gen: int) -> bool:
+        with self.lock:
+            return self._is_gen_cancelled_locked(gen)
 
     @property
     def last_text(self):
@@ -195,80 +212,235 @@ class Runner:
 
     def status(self, queued: int) -> str:
         with self.lock:
-            if not self.proc:
+            if not self.proc and not self._launching:
                 kind = self.current_kind()
                 sid = fde.session_of(self.state, kind)
                 return f"空闲。排队 {queued} 条。前台：{fde.LABEL[kind]}。会话：{sid or '（下一条开新会话）'}"
-            mins = (time.time() - self.started) / 60
+            mins = (time.time() - (self.started or time.time())) / 60
+            cur_kind = self.kind or self.current_kind()
             nxt = self.current_kind()
-            switch = f"（这一轮做完后换成 {fde.LABEL[nxt]}）" if nxt != self.kind else ""
-            return (f"正在处理（{mins:.0f} 分钟，{fde.LABEL[self.kind]}{switch}）：{self.prompt_preview}\n"
-                    f"最近动作：{self.last_tool or '—'}\n最近说的：{self.last_text[-300:] or '—'}\n排队 {queued} 条。")
+            switch = f"（这一轮做完后换成 {fde.LABEL[nxt]}）" if nxt != cur_kind else ""
+            return (f"正在处理（{mins:.0f} 分钟，{fde.LABEL[cur_kind]}{switch}）：{common.redact(self.prompt_preview)}\n"
+                    f"最近动作：{common.redact(self.last_tool) or '—'}\n最近说的：{common.redact(self.last_text)[-300:] or '—'}\n排队 {queued} 条。")
 
     def cancel(self) -> bool:
         with self.lock:
-            if not self.proc:
+            if self._active_gen is None and self.proc is None:
                 return False
+            if self._active_gen is not None:
+                self._cancelled_gens.add(self._active_gen)
             self.cancelled = True
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            return True
+            proc = self.proc
+            pgid = getattr(self, "_proc_pgid", None)
+            done_ev = getattr(self, "_proc_done", None)
+        if proc is not None:
+            th = fde.cancel_process_group(proc, pgid=pgid, done_ev=done_ev)
+            if th is not None:
+                with self.lock:
+                    self._escalate_threads.append(th)
+        return True
+
+    def close(self) -> bool:
+        with self.lock:
+            self._closed = True
+            if self._active_gen is not None:
+                self._cancelled_gens.add(self._active_gen)
+            self.cancelled = True
+            proc = self.proc
+            pgid = getattr(self, "_proc_pgid", None)
+            done_ev = getattr(self, "_proc_done", None)
+        if proc is not None:
+            th = fde.cancel_process_group(proc, pgid=pgid, done_ev=done_ev)
+            if th is not None:
+                with self.lock:
+                    self._escalate_threads.append(th)
+        return True
+
+    def request(self, text: str) -> dict:
+        return self.engine().build_request(text, self.state)
 
     def command(self, text: str) -> list:
         return self.engine().command(text, self.state)
 
+    @classmethod
+    def _drain_stderr(cls, stream, errlog: Path, tail_box: list, *, line_max: int = 16384, overlap: int = 2048,
+                      stop_ev: threading.Event = None) -> None:
+        common.drain_stderr_to_log(stream, errlog, tail_box, line_max=line_max, overlap=overlap, stop_ev=stop_ev)
+
+    def _exec_script(self) -> Path:
+        return Path(HERE) / "server_frontdesk_exec.py"
+
     def run(self, text: str, _retried: bool = False) -> str:
-        kind = self.current_kind()  # read once: a /frontdesk switch during this turn applies to the next one
-        eng = self.engine(kind)
-        key = fde.STATE_KEY[kind]
-        prompt = eng.prepare(self.state, text)
-        cmd = eng.command(prompt, self.state)
-        turn = fde.Turn(resume=self.state.get(key))
-        self.state["fresh_next"] = False
-        errlog = HERE / ("claude_stderr.log" if kind == "claude" else "agy_stderr.log")
-        with open(errlog, "a") as errf:
-            # Clean environment: never run remote turns as the session that started the bridge.
-            proc = subprocess.Popen(cmd, cwd=WORKDIR, stdout=subprocess.PIPE, stderr=errf, text=True,
-                                    start_new_session=True, stdin=subprocess.DEVNULL, env=envpolicy.clean_env())
-            with self.lock:
-                self.proc, self.started, self.cancelled = proc, time.time(), False
-                self.prompt_preview, self.turn, self.kind = text[:80], turn, kind
-            if kind != "claude":  # no Claude session file: tell ask.py / notify.py which process is the front desk
-                common.write_json(FRONTDESK_RECORD, {"pid": proc.pid, "kind": kind, "cwd": str(WORKDIR),
-                                                     "comm": os.path.basename(cmd[0]), "session": turn.resume})
-            for line in proc.stdout:
-                ev = fde.parse_line(line)
-                if ev is None:
-                    continue
-                with self.lock:
-                    eng.on_event(ev, turn)
-                if turn.session_id and turn.session_id != self.state.get(key):
-                    self.state[key] = turn.session_id
-                    save_state(self.state)
-                    log(f"{kind} session -> {turn.session_id}")
-            proc.wait()
-            proc.stdout.close()
-            if kind != "claude":
-                FRONTDESK_RECORD.unlink(missing_ok=True)
         with self.lock:
-            self.proc = None
-            cancelled = self.cancelled
-        if cancelled:
+            if self._closed:
+                self.cancelled = True
+                return "已取消当前任务。"
+            self._turn_gen += 1
+            gen = self._turn_gen
+            self._active_gen = gen
+            self._launching = True
+            self.cancelled = False
+            self.prompt_preview = common.redact(text)[:80]
+            self.started = time.time()
+            self._idle_ev.clear()
+            kind = self.current_kind()  # frozen for this entire turn (including one agy retry)
+            state_snap = dict(self.state)
+            self.kind = kind
+
+        try:
+            max_attempts = 1 if _retried else 2
+            if self._is_gen_cancelled(gen):
+                return "已取消当前任务。"
+            eng = self.engine(kind)
+            key = fde.STATE_KEY[kind]
+            was_fresh = bool(state_snap.get("fresh_next"))
+            resume_id = None if was_fresh else state_snap.get(key)
+            req = eng.build_request(text, state_snap)
+            payload = fde.encode_request(req)
+            errlog = HERE / ("claude_stderr.log" if kind == "claude" else "agy_stderr.log")
+            fresh_cleared = False
+
+            for attempt in range(max_attempts):
+                if self._is_gen_cancelled(gen):
+                    return "已取消当前任务。"
+                with self.lock:
+                    self._launching = True
+                turn = fde.Turn(resume=resume_id)
+                if self._is_gen_cancelled(gen):
+                    return "已取消当前任务。"
+                err_tail_box = []
+                err_thread = None
+                err_stop = threading.Event()
+                stdin_thread = None
+                write_err_box = []
+                bad = None
+                normal_exit = False
+                saw_engine_event = False
+                done_ev = threading.Event()
+                proc = None
+                pgid = None
+                try:
+                    # Run strictly through the fixed sibling executor (reads sibling frontdesk-exec.json and publishes 4-tuple record)
+                    proc = subprocess.Popen(
+                        [sys.executable or "python3", "-u", str(self._exec_script())],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        start_new_session=True, env=dict(os.environ),
+                    )
+                    pgid = fde.managed_pgid(proc)
+                    with self.lock:
+                        if self._is_gen_cancelled_locked(gen):
+                            return "已取消当前任务。"
+                        self.proc, self._proc_pgid, self._proc_done = proc, pgid, done_ev
+                        self._launching = False
+                        self.started = time.time()
+                        self.prompt_preview, self.turn, self.kind = common.redact(text)[:80], turn, kind
+                    if getattr(proc, "stderr", None) is not None:
+                        t = threading.Thread(target=self._drain_stderr, args=(proc.stderr, errlog, err_tail_box),
+                                             kwargs={"stop_ev": err_stop}, daemon=True, name=f"stderr-{kind}")
+                        t.start()
+                        err_thread = t
+                    if self._is_gen_cancelled(gen):
+                        return "已取消当前任务。"
+                    stdin_thread, write_err_box = fde.start_stdin_writer(
+                        proc, payload, cancelled_fn=lambda: self._is_gen_cancelled(gen),
+                    )
+                    for line in fde.iter_proc_stdout_lines(proc, cancelled_fn=lambda: self._is_gen_cancelled(gen)):
+                        ev = fde.parse_line(line)
+                        if ev is None:
+                            continue
+                        if ev.get("type") == "bridge_error":
+                            bad = ev.get("code")
+                            continue
+                        saw_engine_event = True
+                        if was_fresh and not fresh_cleared:
+                            self.state["fresh_next"] = False
+                            fresh_cleared = True
+                        with self.lock:
+                            eng.on_event(ev, turn)
+                        if turn.session_id and turn.session_id != self.state.get(key):
+                            self.state[key] = turn.session_id
+                            save_state(self.state)
+                            log(f"{kind} session -> {turn.session_id}")
+                    if not self._is_gen_cancelled(gen):
+                        proc.wait()
+                        normal_exit = True
+                finally:
+                    cancelled = self._is_gen_cancelled(gen)
+                    if proc is not None:
+                        with self.lock:
+                            esc_threads = list(self._escalate_threads)
+                            self._escalate_threads = []
+                        try:
+                            turn_cleanup_ok = fde.cleanup_frontdesk_turn(
+                                proc, err_thread, None, FRONTDESK_RECORD,
+                                pgid=pgid, err_stop=err_stop,
+                                force_kill=cancelled or not normal_exit,
+                                stdin_thread=stdin_thread,
+                                escalate_threads=esc_threads,
+                                done_ev=done_ev,
+                            )
+                        except Exception:
+                            turn_cleanup_ok = False
+                        finally:
+                            err_stop.set()
+                            done_ev.set()
+                            with self.lock:
+                                if not turn_cleanup_ok:
+                                    self._last_cleanup_ok = False
+                                if self.proc is proc:
+                                    self.proc = None
+                                    self._proc_pgid = None
+                                    self._proc_done = None
+                if cancelled:
+                    return "已取消当前任务。"
+                rejected_before_launch = (bad in fde.PRE_LAUNCH_ERROR_CODES) or (
+                    not saw_engine_event and (proc.returncode == 125 or bool(write_err_box))
+                )
+                if was_fresh and not fresh_cleared and not rejected_before_launch:
+                    self.state["fresh_next"] = False
+                if not bad and write_err_box:
+                    bad = write_err_box[0]
+                err_tail = f"（{bad}）" if bad else (err_tail_box[-1] if (turn.result is None and err_tail_box) else "")
+                if (attempt == 0 and not _retried and not bad and not write_err_box
+                        and getattr(eng, "retry_once", None) and eng.retry_once(turn)):
+                    if self._is_gen_cancelled(gen):
+                        return "已取消当前任务。"
+                    log(f"{kind}: the conversation did not start ({common.redact(str((turn.result or {}).get('error')))[:80]}); retrying once")
+                    continue
+                reply, line = eng.outcome(turn, proc.returncode, err_tail)
+                log(line)
+                return reply
             return "已取消当前任务。"
-        err_tail = ""
-        if turn.result is None:
-            try:
-                err_tail = common.redact(errlog.read_text()[-500:])
-            except OSError:
-                pass
-        if not _retried and getattr(eng, "retry_once", None) and eng.retry_once(turn):
-            log(f"{kind}: the conversation did not start ({str((turn.result or {}).get('error'))[:80]}); retrying once")
-            return self.run(text, _retried=True)
-        reply, line = eng.outcome(turn, proc.returncode, err_tail)
-        log(line)
-        return reply
+        finally:
+            with self.lock:
+                esc_left = list(self._escalate_threads)
+                self._escalate_threads = []
+            cur = threading.current_thread()
+            for th in esc_left:
+                if th is not cur and th.ident is not None and th.is_alive():
+                    th.join(timeout=5.0)
+                    if th.is_alive():
+                        with self.lock:
+                            self._last_cleanup_ok = False
+            with self.lock:
+                self._launching = False
+                if self._active_gen == gen:
+                    self._active_gen = None
+                self._cancelled_gens.discard(gen)
+                self._idle_ev.set()
+
+
+def poll_injected(enabled_flag, accept_fn, put_fn, log_fn=log, pending_fn=None) -> int:
+    """Poll test-injected group events only when the read-only startup switch is literally True; deduplicate via accept."""
+    if enabled_flag is not True:
+        return 0
+    queued = 0
+    for ev in (pending_fn or inject.pending)():
+        if accept_fn(ev.get("message_id")):
+            log_fn(f"injected test event {ev.get('message_id')} ({ev.get('message_type')}) into {ev.get('chat_id')}")
+            put_fn(ev)
+            queued += 1
+    return queued
 
 
 def build_groups(stop: threading.Event):
@@ -328,7 +500,7 @@ def main() -> None:
             except queue.Empty:
                 continue
             text = item["text"]
-            log(f"run: {text[:100]!r}")
+            log(f"run: {common.redact(text)[:100]!r}")
             done = threading.Event()
 
             def progress():
@@ -340,8 +512,8 @@ def main() -> None:
                 reply = runner.run(text)
                 reply = redo_on_network_error(item, reply)
             except Exception as exc:  # report and keep serving
-                reply = f"运行出错：{type(exc).__name__}: {str(exc)[:300]}"
-                log(f"run error: {exc!r}")
+                reply = f"运行出错：{type(exc).__name__}: {common.redact(str(exc))[:300]}"
+                log(f"run error: {common.redact(repr(exc))}")
             done.set()
             send_fd(reply, runner.kind or runner.current_kind())  # the engine that ran this turn
 
@@ -398,7 +570,7 @@ def main() -> None:
         if not heard:
             send(prefix + "这条语音没听出内容，请再说一次或改发文字。")
             return
-        log(f"voice {mid}: {heard[:60]!r}")
+        log(f"voice {mid}: {common.redact(heard)[:60]!r}")
         enqueue(heard, mid, prefix=prefix + f"听到的是：「{heard}」\n")
 
     dm_images = attachments.DmImages(attachments.images_of, lambda text, mid, prefix="": enqueue(text, mid, prefix),
@@ -408,7 +580,7 @@ def main() -> None:
     def handle(mid, mtype, text, prefix="", parent=None):
         """One accepted private message from the user (live, or caught up). False after /stop. `parent` is the message
         it quotes (a reply): it goes to the front desk with the text (quoted.py)."""
-        log(f"message {mid} ({mtype}): {text[:60]!r}")
+        log(f"message {mid} ({mtype}): {common.redact(text)[:60]!r}")
         raw = text.strip()
         cmd = raw.lower()
         head, _, arg = raw.partition(" ")
@@ -548,12 +720,12 @@ def main() -> None:
             except Exception as exc:
                 log(f"maintenance error: {exc!r}")
 
+    test_injection_enabled = common.setting("ENABLE_TEST_INJECTION", False) is True
+
     def group_loop():
         while not stop.is_set():
             try:
-                for ev in inject.pending():  # test hook, off unless router/inject/enabled.json says otherwise
-                    log(f"injected test event {ev.get('message_id')} ({ev.get('message_type')}) into {ev.get('chat_id')}")
-                    group_work.put(ev)
+                poll_injected(test_injection_enabled, accept, group_work.put, log)
                 gm.sync()
                 gm.tail()
                 gm.asks()

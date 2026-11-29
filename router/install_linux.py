@@ -165,8 +165,13 @@ def store_credentials(home: str, app_id: str, read_secret: Callable, brand: str 
     return res
 
 
+def owner_status(home: str):
+    import server_pairing
+    return server_pairing.read_owner_status(home)
+
+
 def paired(home: str) -> bool:
-    return (Path(home) / ".config" / "lark-bridge" / "server-owner.json").is_file()
+    return owner_status(home)[0] == "ok"
 
 
 def new_pairing_code(home: str, issue: Callable = None, setup: Callable = None) -> dict:
@@ -180,10 +185,29 @@ def new_pairing_code(home: str, issue: Callable = None, setup: Callable = None) 
 
 # ------------------------------------------------------------------ 4. config + code
 def _hashes(code: Path, names) -> dict:
+    """Content digest plus safety metadata (regular file, UID, mode) without following symlinks."""
+    import stat
     out = {}
     for name in names:
+        p = code / name
         try:
-            out[name] = hashlib.sha256((code / name).read_bytes()).hexdigest()
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode):
+                out[name] = ("nonreg", stat.S_IFMT(st.st_mode), st.st_uid, stat.S_IMODE(st.st_mode))
+                continue
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+            try:
+                fst = os.fstat(fd)
+                chunks = []
+                while True:
+                    c = os.read(fd, 65536)
+                    if not c:
+                        break
+                    chunks.append(c)
+                digest = hashlib.sha256(b"".join(chunks)).hexdigest()
+                out[name] = (digest, fst.st_uid, stat.S_IMODE(fst.st_mode))
+            finally:
+                os.close(fd)
         except OSError:
             out[name] = None
     return out
@@ -191,8 +215,8 @@ def _hashes(code: Path, names) -> dict:
 
 def install_code(app_id: str, nodes: dict, node: str, tools: dict, bot_name: str = "", input_open: bool = False,
                  base: str = None, checkout: Path = HERE, brand: str = "lark") -> dict:
-    """Render config.py and install the code. "changed": some installed file differs from what was there (a running
-    bridge keeps running the old code until it is restarted)."""
+    """Render config.py + paired frontdesk-exec.json and install the code. "changed": some installed file
+    (including frontdesk-exec.json or its safety metadata) differs from what was there."""
     import server_bridge
     import server_deploy
     import server_install
@@ -201,18 +225,19 @@ def install_code(app_id: str, nodes: dict, node: str, tools: dict, bot_name: str
     site = types.SimpleNamespace(**{k: v for k, v in vars(src).items() if k.isupper() and k not in MAC_ONLY})
     site.LARK_BRAND = brand  # the bot's tenant (lark / feishu), as its credentials were checked with
     try:
-        text = server_bridge.render_config(app_id, nodes, bot_name, mac=site, input_default=input_open,
-                                           frontdesk_node=node, tools=paths)
+        text, manifest = server_bridge.render_config(app_id, nodes, bot_name, mac=site, input_default=input_open,
+                                                     frontdesk_node=node, tools=paths, with_manifest=True)
     except ValueError as exc:
         return {"ok": False, "reason": f"render_config:{exc}"}
-    names, blob = server_deploy.bundle(Path(checkout))
+    names, blob = server_deploy.bundle(Path(checkout), frontdesk_manifest=manifest)
     hello = {"mode": "install", "files": names, "tar_len": len(blob), "tar_sha256": hashlib.sha256(blob).hexdigest(),
              "config": text}
     code = Path(base or base_dir()) / "router"
-    before = _hashes(code, list(names) + ["config.py"])
+    tracked = list(names) + ["config.py"]
+    before = _hashes(code, tracked)
     res = server_install.install(hello, blob, base=base)
     if res.get("ok"):
-        res["changed"] = before != _hashes(code, list(names) + ["config.py"])
+        res["changed"] = before != _hashes(code, tracked)
     return res
 
 
@@ -321,7 +346,13 @@ def check(home: str = None, run: Callable = subprocess.run, which: Callable = sh
     out = [(base.joinpath("router", "config.py").is_file(), f"代码和配置在 {base}/router/")]
     app = stored_app(home)
     out.append((bool(app), f"机器人凭据：{app or '没有'}（~/.config/lark-bridge/server-app.json）"))
-    out.append((paired(home), "已配对主人" if paired(home) else "还没配对：运行 install.py --platform linux --pair 拿配对码"))
+    ost, _, oreason = owner_status(home)
+    if ost == "ok":
+        out.append((True, "已配对主人"))
+    elif ost == "missing":
+        out.append((False, "还没配对：运行 install.py --platform linux --pair 拿配对码"))
+    else:
+        out.append((False, f"主人状态文件异常（{ost}: {oreason}）：请检查 ~/.config/lark-bridge/server-owner.json"))
     kind = autostart_kind(base, run, which, home)
     if kind == "systemd":
         out.append((platforms.systemd_enabled(run), f"重启后自动拉起：systemd --user（{platforms.UNIT_NAME}）"))
@@ -401,6 +432,10 @@ def install(app_id: str = "", bot_name: str = "", node: str = "", cluster: str =
         return 2
     cpath = Path(checkout) / "clusters.json"
     base = base_dir(home)
+    ost, _, oreason = owner_status(home)
+    if ost not in ("ok", "missing"):
+        say(f"❌ ~/.config/lark-bridge/server-owner.json 状态异常（{ost}: {oreason}），请先人工检查修复后再安装。")
+        return 1
     if dry_run:
         import platforms
         kind = "（跳过）" if no_autostart else platforms.linux_autostart_kind(run, which) or "没有可用的方式"
@@ -410,7 +445,7 @@ def install(app_id: str = "", bot_name: str = "", node: str = "", cluster: str =
             f"{'（已有，会检查）' if cpath.is_file() else '（会新建）'}\n"
             f"- 代码装到：{base}/router/（LARK_BRAND={brand}）\n- 重启后自动拉起：{kind}\n"
             f"- 现在启动：{'跳过' if no_start else 'boot.sh（herdr 没在跑才起，然后起重启循环）'}\n"
-            f"- 配对：{'已配对' if paired(home) and not pair else '会给一个 8 位配对码'}"
+            f"- 配对：{'已配对（--pair 不会覆盖已有主人）' if ost == 'ok' else '会给一个 8 位配对码'}"
             + "".join(f"\n- ⚠️ {g}" for g in ([] if no_autostart else reboot_gaps(tools, home, run))))
         return 0
     if have != app_id:
@@ -454,12 +489,21 @@ def install(app_id: str = "", bot_name: str = "", node: str = "", cluster: str =
                                                  else f"没启动：{up.get('reason')}"))
         if not up.get("ok"):
             return 1
-    if paired(home) and not pair:
-        say("✅ 已配对主人。要换人，运行 install.py --platform linux --pair。")
+    ost_after, _, oreason_after = owner_status(home)
+    if ost_after not in ("ok", "missing"):
+        say(f"❌ ~/.config/lark-bridge/server-owner.json 状态异常（{ost_after}: {oreason_after}），请人工修复。")
+        return 1
+    if ost_after == "ok" and not pair:
+        say("✅ 已配对主人。如需更换主人，请先人工备份并移除 ~/.config/lark-bridge/server-owner.json 后再重新配对"
+            "（--pair 不会重置已有主人）。")
     else:
         code = new_pairing_code(home)
         if not code["ok"]:
-            say(f"❌ 配对码没存上：{code['reason']}。稍后运行 install.py --platform linux --pair 再拿。")
+            if code.get("reason") == "already_paired":
+                say("❌ 已配对主人，--pair 不会覆盖已有主人。如需更换主人，请先人工备份并移除 "
+                    "~/.config/lark-bridge/server-owner.json 后再运行 --pair。")
+            else:
+                say(f"❌ 配对码没存上：{code['reason']}。稍后运行 install.py --platform linux --pair 再拿。")
             return 1
         say(f"\n配对码：{code['code']}（30 分钟内有效，只能用一次）\n在飞书里给这个机器人发私信，内容就是这 8 位数字。"
             "它回「配对好了」以后，就只听你的。")
@@ -471,7 +515,11 @@ def pair_only(home: str = None, say: Callable = print) -> int:
     stand_in_config()
     code = new_pairing_code(str(home or Path.home()))
     if not code["ok"]:
-        say(f"❌ 配对码没存上：{code['reason']}。")
+        if code.get("reason") == "already_paired":
+            say("❌ 已配对主人，--pair 不会覆盖已有主人。如需更换主人，请先人工备份并移除 "
+                "~/.config/lark-bridge/server-owner.json 后再运行 --pair。")
+        else:
+            say(f"❌ 配对码没存上：{code['reason']}。")
         return 1
     say(f"配对码：{code['code']}（30 分钟内有效，只能用一次）。在飞书里私信发给机器人。")
     return 0

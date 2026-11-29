@@ -1,23 +1,29 @@
-"""Read-only agent that runs on a remote login node for the duration of one ssh connection (remote plan, step 1).
+"""Standalone remote helper agent that runs on a login/worker node for the duration of one ssh or relay connection.
 
-It is never installed: router/remote.py sends this file over ssh stdin each time (see BOOT there) and it exits when the
-connection, the local side's pings, or stdout go away. Standard library only (Python 3.8+). It writes nothing on the
-host and has no code that types into a terminal.
+It is sent over ssh stdin (or executed locally by the server relay) and exits when the connection, pings, or stdout go
+away. Standard library only (Python 3.8+, zero local imports).
+
+In watch mode it discovers sessions and tails transcripts (redacting secrets before printing). Explicit one-shot modes
+also support owner-authorized terminal actions (`send`, `move_herdr`), controlled workspace setup/cleanup (`spawn`,
+`store_files`, `make_test`, `cleanup_test`, `forget_projects`), and operator-invoked provisioning (`lark_setup`,
+`server_pairing`), all subject to transport authorization and target-side identity/path checks.
 
 Protocol (one JSON object per line):
-  stdin  {"op": "hello", "mode": "probe"|"watch", ...}   then, in watch mode, {"op": "ping"} / {"op": "tail", ...} /
-         {"op": "untail", "sid": ...} / {"op": "stop"}
+  stdin  {"op": "hello", "mode": "probe"|"watch"|"send"|..., ...}   then, in watch mode, {"op": "ping"} / {"op": "tail", ...} /
+         {"op": "untail", "sid": ...} / {"op": "screen", ...} / {"op": "remember", ...} / {"op": "stop"}
   stdout {"ev": "hello"}, {"ev": "sessions", "gen": n, "sessions": [...], "orphans": [...]}, {"ev": "hb"},
          {"ev": "entries", "sid", "fgen", "start", "end", "items": [...]}, {"ev": "reset"|"skipped"|"error", ...}
 
-What leaves the host is limited on purpose (a site may record every byte of ssh output): session metadata,
-and for tailed sessions only the transcript fields the bridge's TurnTracker needs, redacted here before printing.
-Never read: *.key files, environment variables (except TMUX of a Claude process, parsed in memory, never printed,
-and this agent's own LARK_BRIDGE_CRED, which only picks the allowlisted credentials file for downloads).
+What leaves the host is minimized and redacted before printing (a site may record ssh output).
+Never read: *.key files, arbitrary environment variables (only TMUX of a Claude process, parsed in memory and never
+printed, plus this agent's own LARK_BRIDGE_CRED selector when downloading allowlisted attachments).
 """
+import contextlib
 import errno
+import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -39,32 +45,518 @@ PROMPT_CAP = 4000
 EMPTY_EVERY = 60        # seconds between cursor-only batches (no items) per session
 
 # ------------------------------------------------------------------ redaction (before anything reaches stdout)
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PEM_META = re.compile(r"^[ \t]*(?:Proc-Type|DEK-Info|Comment):[^\r\n]*$")
+_PEM_BODY = re.compile(r"^[ \t]*(?:[A-Za-z0-9+/]{4,}={0,2}(?:\.{3}|…)?|[A-Za-z0-9+/]{1,3}={1,2}|\.{3}|…)[ \t]*$")
+_PEM_B64_AFTER_MASK = re.compile(r"^(?:[A-Za-z0-9+/]+={0,2}(?:\.{3}|…)?|={1,2}(?:\.{3}|…)?|\.{3}|…)$")
+_PEM_TINY_BODY = re.compile(r"^[ \t]*[A-Za-z0-9+/]{1,3}[ \t]*$")
+_PEM_TOKEN = r"(?:\[已隐藏\]|[A-Za-z0-9+/])+={0,2}(?:\.{3}|…)?"
+_PEM_INLINE_TAIL = re.compile(
+    r"^(?:(?:(?:\\r)?\\n)+(?:(?:Proc-Type|DEK-Info|Comment):[^\\\"\r\n]*|" + _PEM_TOKEN + r"(?=(?:\\r|\\n|\"|$))))+"
+    r"|^(?:[ \t]+" + _PEM_TOKEN + r")[ \t]*\r?$"
+)
+
+
+def is_pem_body_line(line):
+    """True if `line` (without trailing newline) is a PEM base64/ellipsis body line of any length,
+    including lines partially or wholly replaced with `[已隐藏]` by earlier exact-secret redaction."""
+    s = line.strip(" \t")
+    if not s:
+        return False
+    if "[已隐藏]" in s:
+        rem = s.replace("[已隐藏]", "")
+        return (not rem) or bool(_PEM_B64_AFTER_MASK.match(rem))
+    return bool(_PEM_BODY.match(s))
+
+
+def _is_pem_inline_same_line(rest):
+    if not rest or rest[0] not in " \t":
+        return False
+    return is_pem_body_line(rest.rstrip("\r"))
+
+
+def _redact_pem(text):
+    """Single-pass linear-time PEM private key redactor (full, encrypted, inline, JSON-escaped, or truncated).
+    Bounds each BEGIN scan by the next BEGIN so repeated unterminated headers stay O(N) even on one line,
+    with no artificial line-length cutoff on PEM body lines and tolerance for `[已隐藏]` masks."""
+    if "PRIVATE KEY-----" not in text:
+        return text
+    matches = list(_PEM_BEGIN.finditer(text))
+    if not matches:
+        return text
+    out = []
+    pos = 0
+    n = len(text)
+    for k, m in enumerate(matches):
+        start = m.start()
+        if start < pos:
+            continue
+        out.append(text[pos:start])
+        idx = m.end()
+        next_begin = matches[k + 1].start() if k + 1 < len(matches) else n
+        # Same line after BEGIN header, bounded by next_begin so single-line repeated BEGINs stay O(N)
+        nl = text.find("\n", idx, next_begin)
+        seg_end = next_begin if nl < 0 else nl
+        end_inline = _PEM_END.search(text, idx, seg_end)
+        if end_inline:
+            pos = end_inline.end()
+            out.append("[已隐藏]")
+            continue
+        rest_first = text[idx:seg_end]
+        if seg_end == nl and (not rest_first.strip() or _is_pem_inline_same_line(rest_first)):
+            idx = seg_end
+        else:
+            # Handle truncated inline or JSON-escaped (\n) PEM payloads of any length without crossing next_begin
+            tail_m = _PEM_INLINE_TAIL.match(rest_first)
+            pos = idx + (tail_m.end() if tail_m else 0)
+            out.append("[已隐藏]")
+            continue
+        # Walk contiguous PEM metadata/body lines forward until END, next BEGIN, or non-PEM line
+        allow_blank = False
+        while idx < next_begin and text[idx] == "\n":
+            nxt_start = idx + 1
+            nxt_nl = text.find("\n", nxt_start, next_begin)
+            nxt_end = next_begin if nxt_nl < 0 else nxt_nl
+            line = text[nxt_start:nxt_end].rstrip("\r")
+            end_m = _PEM_END.search(line)
+            if end_m and not line[:end_m.start()].strip():
+                idx = nxt_start + end_m.end()
+                break
+            if _PEM_META.match(line):
+                allow_blank = True
+                idx = nxt_end
+                continue
+            if not line.strip():
+                if allow_blank:
+                    allow_blank = False
+                    idx = nxt_end
+                    continue
+                break
+            if is_pem_body_line(line):
+                allow_blank = False
+                idx = nxt_end
+                continue
+            if _PEM_TINY_BODY.match(line) and nxt_nl >= 0:
+                after_nl = text.find("\n", nxt_nl + 1, next_begin)
+                after_end = next_begin if after_nl < 0 else after_nl
+                after_line = text[nxt_nl + 1:after_end].rstrip("\r")
+                after_end_m = _PEM_END.search(after_line)
+                if after_end_m and not after_line[:after_end_m.start()].strip():
+                    idx = nxt_nl + 1 + after_end_m.end()
+                    break
+            break
+        pos = idx
+        out.append("[已隐藏]")
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _split_quoted(raw):
+    """Return (open_delim, inner, close_delim) for _EDQUOTED / _DQUOTED / _SQUOTED matches."""
+    if raw.startswith('\\"') and raw.endswith('\\"') and len(raw) >= 4:
+        return '\\"', raw[2:-2], '\\"'
+    q = raw[0]
+    if q == '"':
+        if len(raw) >= 2 and raw.endswith('"'):
+            bs = 0
+            i = len(raw) - 2
+            while i >= 1 and raw[i] == "\\":
+                bs += 1
+                i -= 1
+            if bs % 2 == 0:
+                return '"', raw[1:-1], '"'
+        return '"', raw[1:], ""
+    i = 1
+    n = len(raw)
+    while i < n:
+        if raw[i] == "\\":
+            i += 2
+            continue
+        if raw[i] == "'":
+            if i + 1 < n and raw[i + 1] == "'":
+                i += 2
+                continue
+            if i == n - 1:
+                return "'", raw[1:-1], "'"
+            break
+        i += 1
+    return "'", raw[1:], ""
+
+
+_EDQUOTED = r'\\"(?:\\\\(?:\\"|\\\\|[^"\\\r\n])|\\[^"\\\r\n]|[^"\\\r\n])+\\"'
+_DQUOTED = r'"(?:\\[^\r\n]|[^"\\\r\n])+(?:"|(?=\r?(?:\n|$)))'
+_SQUOTED = r"'(?:\\[^\r\n]|''|[^'\\\r\n])+(?:'|(?=\r?(?:\n|$)))"
+_QKEY_EDGE = r'(?:\\"|[\'"])?'
+_WS_NOLN = r"[^\S\n]"
+_WS_HSPACE = r"[^\S\r\n]"
+_UNQUOTED_PUNCT_DELIM = frozenset("'\"`,;}])&，。；：！？）】》〉」』")
+_UNQUOTED_VAL = r"[^\s'\"`,;}\])&，。；：！？）】》〉」』]{6,}"
+_KV_KEY_CORE = (
+    r"[A-Za-z0-9_\-]{0,64}(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|"
+    r"token(?!s(?:[^A-Za-z0-9]|$))|passwd|password)[A-Za-z0-9_\-]{0,32}"
+)
+
+
+def is_unquoted_delim(ch):
+    """Single-source delimiter predicate matching `_UNQUOTED_VAL` (all Unicode whitespace + punctuation)."""
+    return ch.isspace() or ch in _UNQUOTED_PUNCT_DELIM
+
+
+# Shared dangling-key detectors for streaming redaction across lines/chunks (single source of truth)
+_DANGLING_AUTH_TOKEN_PATTERNS = (
+    ("auth", re.compile(r"(?i)(?<![A-Za-z0-9_\-])" + _QKEY_EDGE + r"(?:proxy-)?authorization" + _QKEY_EDGE + _WS_NOLN + r"*[:=]" + _WS_NOLN + r"*(?:bearer|basic)" + _WS_NOLN + r"*$")),
+    ("bearer_only", re.compile(r"(?i)\bbearer" + _WS_NOLN + r"*$")),
+)
+_DANGLING_VAL_PATTERNS = (
+    ("auth", re.compile(r"(?i)(?<![A-Za-z0-9_\-])" + _QKEY_EDGE + r"(?:proxy-)?authorization" + _QKEY_EDGE + _WS_NOLN + r"*[:=]" + _WS_NOLN + r"*$")),
+    ("cookie", re.compile(r"(?i)(?<![A-Za-z0-9_\-])" + _QKEY_EDGE + r"(?:set-)?cookie" + _QKEY_EDGE + _WS_NOLN + r"*:" + _WS_NOLN + r"*$")),
+    ("kv", re.compile(r"(?i)(?<![A-Za-z0-9_\-])" + _QKEY_EDGE + _KV_KEY_CORE + _QKEY_EDGE + _WS_NOLN + r"*[=:]" + _WS_NOLN + r"*$")),
+)
+_DANGLING_COLON_PATTERNS = (
+    ("auth", re.compile(r"(?i)(?:(?<![A-Za-z0-9_\-])(?:\\\"(?:proxy-)?authorization\\\"|\"(?:proxy-)?authorization\"|'(?:proxy-)?authorization')|^" + _WS_NOLN + r"*(?:proxy-)?authorization)" + _WS_NOLN + r"*$")),
+    ("cookie", re.compile(r"(?i)(?:(?<![A-Za-z0-9_\-])(?:\\\"(?:set-)?cookie\\\"|\"(?:set-)?cookie\"|'(?:set-)?cookie')|^" + _WS_NOLN + r"*(?:set-)?cookie)" + _WS_NOLN + r"*$")),
+    ("kv", re.compile(r"(?i)(?:(?<![A-Za-z0-9_\-])(?:\\\"" + _KV_KEY_CORE + r"\\\"|\"" + _KV_KEY_CORE + r"\"|'" + _KV_KEY_CORE + r"')|^" + _WS_NOLN + r"*" + _KV_KEY_CORE + r")" + _WS_NOLN + r"*$")),
+)
+
+
+def dangling_sensitive_key(line):
+    """If `line` ends with a dangling auth scheme, sensitive key+separator, or sensitive key awaiting separator
+    on the next line, return ('wait_auth_token'|'wait_val'|'wait_colon', 'auth'|'bearer_only'|'cookie'|'kv'); else None."""
+    body = line.rstrip("\r\n")
+    if not body:
+        return None
+    for kind, pat in _DANGLING_AUTH_TOKEN_PATTERNS:
+        if pat.search(body):
+            return ("wait_auth_token", kind)
+    for kind, pat in _DANGLING_VAL_PATTERNS:
+        if pat.search(body):
+            return ("wait_val", kind)
+    for kind, pat in _DANGLING_COLON_PATTERNS:
+        if pat.search(body):
+            return ("wait_colon", kind)
+    return None
+
 _PATTERNS = [
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"\b[tue]-[A-Za-z0-9]{2}[A-Za-z0-9_\-]{30,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}"),
-    re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{10,}"),
-    re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
-    # NAME=value where NAME contains a secret-ish word anywhere (HF_TOKEN=, AWS_SECRET_ACCESS_KEY=, WANDB_API_KEY=)
-    re.compile(r"(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|secret|token|passwd|password|access[_-]?key)[A-Za-z0-9_]*"
-               r"\s*[=:]\s*)(['\"]?)[^\s'\"]{6,}\2"),
+    # Well-known provider token prefixes
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), False),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), False),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), False),
+    (re.compile(r"\b[tue]-[A-Za-z0-9]{2}[A-Za-z0-9_\-]{30,}"), False),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), False),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), False),
+    (re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{10,}"), False),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}"), False),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}"), False),
+    # HTTP Authorization / Proxy-Authorization (quoted/double-encoded JSON/curl and unquoted) + standalone Bearer token
+    (re.compile(
+        r"(?i)((?<![A-Za-z0-9_\-])" + _QKEY_EDGE + r"(?:proxy-)?authorization" + _QKEY_EDGE + r"\s*[:=]\s*)"
+        r"(?:(" + _EDQUOTED + r")|(" + _DQUOTED + r")|(" + _SQUOTED + r"))"
+    ), "auth_quoted"),
+    (re.compile(
+        r"(?i)((?<![A-Za-z0-9_\-])(?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic)\s+)"
+        r"(" + _UNQUOTED_VAL + r")"
+    ), True),
+    (re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9._~+/=\-]{12,})"), True),
+    # HTTP / JSON Cookie and Set-Cookie headers
+    (re.compile(
+        r"(?i)((?<![A-Za-z0-9_\-])" + _QKEY_EDGE + r"(?:set-)?cookie" + _QKEY_EDGE + r"\s*:\s*)"
+        r"(?:(" + _EDQUOTED + r")|(" + _DQUOTED + r")|(" + _SQUOTED + r"))"
+    ), "cookie_quoted"),
+    (re.compile(r"(?i)((?:^|[\s,{])(?:set-)?cookie\s*:" + _WS_HSPACE + r"*)(?!\[已隐藏\](?:$|[\s,}\]]))([^\s'\"}\]][^\r\n'\"}\]]{3,})"), True),
+    # Embedded URL credentials: scheme://user:pass@host (stops before first /)
+    (re.compile(r"(?<![A-Za-z0-9+.\-])([A-Za-z][A-Za-z0-9+.\-]{1,15}://)([^/\s:@'\"]*:[^/\s@'\"]+@)"), "url"),
+    # Env assignments (incl. underscore-prefixed names), YAML key: val, and quoted/double-encoded JSON key-value pairs
+    (re.compile(
+        r"(?i)((?<![A-Za-z0-9_\-])" + _QKEY_EDGE + r"[A-Za-z0-9_\-]{0,64}(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|"
+        r"token(?!s(?:[^A-Za-z0-9]|$))|passwd|password)[A-Za-z0-9_\-]{0,32}" + _QKEY_EDGE + r"\s*[=:]\s*)"
+        r"(?:(" + _EDQUOTED + r")|(" + _DQUOTED + r")|(" + _SQUOTED + r")|(" + _UNQUOTED_VAL + r"))"
+    ), "kv"),
 ]
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+_CSI_PARAM_RUN = re.compile(r"[0-9:;<=>?]+")
+_PASTED = re.compile(r'</?pasted_content(?:\s+id="[^"]*")?\s*>')
+
+
+class AnsiStreamStripper:
+    """O(1)-memory finite-state ANSI/VT escape stripper and optional post-ANSI CRLF->LF normalizer.
+    Single source of truth for both bulk and streaming ANSI removal: handles colon-parameter CSI
+    (e.g. ESC[38:2::255:0:0m), CSI intermediates, nF charset escapes (e.g. ESC(B), BEL/ST-terminated
+    OSC sequences split at any boundary, never buffers arbitrary incomplete CSI/OSC sequences, and
+    preserves `pending_cr` across stripped escapes so streaming output equals strip_ansi(raw).replace('\\r\\n', '\\n')."""
+    _TEXT = 0
+    _ESC = 1
+    _CSI = 2
+    _CSI_INTER = 3
+    _OSC = 4
+    _OSC_ESC = 5
+    _NF = 6
+
+    def __init__(self, normalize_crlf=False):
+        self.normalize_crlf = bool(normalize_crlf)
+        self.state = self._TEXT
+        self.pending_cr = False
+
+    def feed(self, text):
+        if not text:
+            return ""
+        if self.normalize_crlf:
+            if self.state == self._TEXT and not self.pending_cr and "\x1b" not in text and "\r" not in text:
+                return text
+        else:
+            if self.state == self._TEXT and "\x1b" not in text:
+                return text
+        out = []
+        i = 0
+        n = len(text)
+        state = self.state
+        pending_cr = self.pending_cr
+        norm_crlf = self.normalize_crlf
+        while i < n:
+            if state == self._TEXT:
+                ch = text[i]
+                if ch == "\x1b":
+                    state = self._ESC
+                    i += 1
+                    continue
+                if norm_crlf:
+                    if ch == "\r":
+                        if pending_cr:
+                            out.append("\r")
+                        pending_cr = True
+                        i += 1
+                        continue
+                    if ch == "\n":
+                        pending_cr = False
+                        out.append("\n")
+                        i += 1
+                        continue
+                    if pending_cr:
+                        out.append("\r")
+                        pending_cr = False
+                    nxt_esc = text.find("\x1b", i)
+                    nxt_cr = text.find("\r", i)
+                    if nxt_esc < 0 and nxt_cr < 0:
+                        out.append(text[i:])
+                        i = n
+                    else:
+                        stop = nxt_esc if nxt_cr < 0 else (nxt_cr if nxt_esc < 0 else min(nxt_esc, nxt_cr))
+                        out.append(text[i:stop])
+                        i = stop
+                else:
+                    nxt_esc = text.find("\x1b", i)
+                    if nxt_esc < 0:
+                        out.append(text[i:])
+                        i = n
+                    else:
+                        out.append(text[i:nxt_esc])
+                        i = nxt_esc
+                continue
+            ch = text[i]
+            if state == self._ESC:
+                if ch == "[":
+                    state = self._CSI
+                    i += 1
+                elif ch == "]":
+                    state = self._OSC
+                    i += 1
+                elif ch == "\x1b":
+                    i += 1
+                elif 0x40 <= ord(ch) <= 0x5F:
+                    state = self._TEXT
+                    i += 1
+                elif 0x20 <= ord(ch) <= 0x2F:
+                    state = self._NF
+                    i += 1
+                else:
+                    state = self._TEXT
+                    if ch in ("\n", "\r"):
+                        continue
+                    i += 1
+            elif state == self._NF:
+                o = ord(ch)
+                if 0x20 <= o <= 0x2F:
+                    i += 1
+                elif 0x30 <= o <= 0x7E:
+                    state = self._TEXT
+                    i += 1
+                elif ch == "\x1b":
+                    state = self._ESC
+                    i += 1
+                else:
+                    state = self._TEXT
+                    if ch in ("\n", "\r"):
+                        continue
+                    i += 1
+            elif state == self._CSI:
+                m = _CSI_PARAM_RUN.match(text, i)
+                if m:
+                    i = m.end()
+                    continue
+                o = ord(ch)
+                if 0x20 <= o <= 0x2F:
+                    state = self._CSI_INTER
+                    i += 1
+                elif 0x40 <= o <= 0x7E:
+                    state = self._TEXT
+                    i += 1
+                elif ch == "\x1b":
+                    state = self._ESC
+                    i += 1
+                elif ch in ("\n", "\r"):
+                    state = self._TEXT
+                else:
+                    i += 1
+            elif state == self._CSI_INTER:
+                o = ord(ch)
+                if 0x20 <= o <= 0x2F:
+                    i += 1
+                elif 0x40 <= o <= 0x7E:
+                    state = self._TEXT
+                    i += 1
+                elif ch == "\x1b":
+                    state = self._ESC
+                    i += 1
+                elif ch in ("\n", "\r"):
+                    state = self._TEXT
+                else:
+                    i += 1
+            elif state == self._OSC:
+                nxt_bel = text.find("\x07", i)
+                nxt_esc = text.find("\x1b", i)
+                if nxt_bel < 0 and nxt_esc < 0:
+                    i = n
+                elif nxt_esc < 0 or (0 <= nxt_bel < nxt_esc):
+                    state = self._TEXT
+                    i = nxt_bel + 1
+                else:
+                    state = self._OSC_ESC
+                    i = nxt_esc + 1
+            elif state == self._OSC_ESC:
+                if ch == "\\":
+                    state = self._TEXT
+                    i += 1
+                elif ch == "\x1b":
+                    i += 1
+                elif ch == "[":
+                    state = self._CSI
+                    i += 1
+                elif ch == "]":
+                    state = self._OSC
+                    i += 1
+                elif 0x40 <= ord(ch) <= 0x5F:
+                    state = self._TEXT
+                    i += 1
+                else:
+                    state = self._OSC
+                    i += 1
+        self.state = state
+        self.pending_cr = pending_cr
+        return "".join(out)
+
+    def flush(self):
+        out = "\r" if (self.normalize_crlf and self.pending_cr) else ""
+        self.pending_cr = False
+        self.state = self._TEXT
+        return out
+
+
+def strip_ansi(text):
+    """Strip ANSI/VT escape sequences using the shared finite-state stripper."""
+    if not isinstance(text, str) or "\x1b" not in text:
+        return text
+    stripper = AnsiStreamStripper(normalize_crlf=False)
+    return stripper.feed(text) + stripper.flush()
+
+
+def redact_text(text):
+    """Single-source pure-stdlib generic secret redaction (no local file reads)."""
+    if not isinstance(text, str) or not text:
+        return text
+    text = strip_ansi(text)
+    text = _redact_pem(text)
+    for pat, mode in _PATTERNS:
+        if mode is False:
+            text = pat.sub("[已隐藏]", text)
+        elif mode is True:
+            text = pat.sub(lambda m: m.group(1) + "[已隐藏]", text)
+        elif mode == "auth_quoted":
+            def _auth_q(m):
+                raw = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else m.group(4))
+                o, inner, c = _split_quoted(raw)
+                am = re.match(r"(?i)^((?:bearer|basic)\s+)(.+)$", inner)
+                if not am:
+                    return m.group(0)
+                val = am.group(2).strip()
+                if len(val) < 6 or val == "[已隐藏]":
+                    return m.group(0)
+                return m.group(1) + o + am.group(1) + "[已隐藏]" + c
+            text = pat.sub(_auth_q, text)
+        elif mode == "cookie_quoted":
+            def _cookie_q(m):
+                raw = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else m.group(4))
+                o, inner, c = _split_quoted(raw)
+                if len(inner) < 4 or inner == "[已隐藏]":
+                    return m.group(0)
+                return m.group(1) + o + "[已隐藏]" + c
+            text = pat.sub(_cookie_q, text)
+        elif mode == "url":
+            text = pat.sub(lambda m: m.group(1) + "[已隐藏]@", text)
+        elif mode == "kv":
+            def _kv(m):
+                raw = (m.group(2) if m.group(2) is not None
+                       else m.group(3) if m.group(3) is not None
+                       else m.group(4))
+                if raw is not None:
+                    o, inner, c = _split_quoted(raw)
+                    return m.group(1) + o + "[已隐藏]" + c if len(inner) >= 6 and inner != "[已隐藏]" else m.group(0)
+                return m.group(1) + "[已隐藏]"
+            text = pat.sub(_kv, text)
+    return text
 
 
 def redact(text):
-    if not isinstance(text, str) or not text:
-        return text
-    text = _ANSI.sub("", text)
-    for pat in _PATTERNS:
-        if pat.groups >= 1:
-            text = pat.sub(lambda m: m.group(1) + "[已隐藏]", text)
-        else:
-            text = pat.sub("[已隐藏]", text)
-    return text
+    return redact_text(text)
+
+
+def normalize_prompt(raw):
+    """Canonical whitespace-collapsed prompt string used identically across local and remote attribution."""
+    if not isinstance(raw, str):
+        return ""
+    return " ".join(raw.split())
+
+
+def prompt_digests(raw):
+    """Compute pre-redaction dual SHA-256 hex digests: (prompt_full_sha256, probe_sha256).
+    probe_sha256 hashes the first 60 Unicode characters of the normalized prompt in UTF-8."""
+    norm = normalize_prompt(raw)
+    if not norm:
+        return None, None
+    return (
+        hashlib.sha256(norm.encode("utf-8")).hexdigest(),
+        hashlib.sha256(norm[:60].encode("utf-8")).hexdigest(),
+    )
+
+
+def _unwrap_pasted(text):
+    return _PASTED.sub("", text).strip() if "pasted_content" in text else text
+
+
+def _claude_prompt_text(entry):
+    """Extract raw Claude user prompt text identically to transcript.prompt_text()."""
+    if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isSidechain"):
+        return None
+    content = (entry.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return _unwrap_pasted(content)
+    if isinstance(content, list):
+        if any(isinstance(c, dict) and c.get("type") == "tool_result" for c in content):
+            return None
+        texts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+        return _unwrap_pasted("\n".join(texts)) if texts else None
+    return None
 
 
 def _cap(text, limit):
@@ -97,8 +589,20 @@ def project(entry):
         if entry.get(key):
             out[key] = True
     if kind == "queue-operation":
-        out["content"] = _cap(str(entry.get("content") or ""), PROMPT_CAP)
+        raw_q = str(entry.get("content") or "")
+        full_h, probe_h = prompt_digests(raw_q)
+        if full_h:
+            out["prompt_full_sha256"] = full_h
+            out["probe_sha256"] = probe_h
+        out["content"] = _cap(raw_q, PROMPT_CAP)
         return out
+    if kind == "user":
+        raw_p = _claude_prompt_text(entry)
+        if raw_p is not None:
+            full_h, probe_h = prompt_digests(raw_p)
+            if full_h:
+                out["prompt_full_sha256"] = full_h
+                out["probe_sha256"] = probe_h
     message = entry.get("message")
     if isinstance(message, dict):
         msg = {}
@@ -361,6 +865,33 @@ def herdr_status(reported, screen_status):
     return HERDR_STATUS.get(reported) or screen_status
 
 
+def _herdr_pane_fg_pid(pane_id, kind, run=subprocess.run, proc="/proc"):
+    """Query `herdr pane process-info --pane <pane_id>` and resolve the unique foreground agent PID.
+    Returns (pid_or_None, error_reason_or_None)."""
+    res = _herdr(["pane", "process-info", "--pane", pane_id], run)
+    if not isinstance(res, dict):
+        return None, "process_info_failed"
+    info = res.get("process_info")
+    if not isinstance(info, dict):
+        return None, "process_info_failed"
+    if info.get("pane_id") is not None and info.get("pane_id") != pane_id:
+        return None, "pane_mismatch"
+    raw_procs = info.get("foreground_processes")
+    if not isinstance(raw_procs, list):
+        return None, "process_info_failed"
+    pids = [x.get("pid") for x in raw_procs
+            if isinstance(x, dict) and type(x.get("pid")) is int and x.get("pid") > 0]
+    found = []
+    for pid in pids:
+        st = proc_stat(pid, proc)
+        parent = proc_stat(st["ppid"], proc) if st else None
+        if st and st["comm"] == kind and not (parent and parent["comm"] == kind):
+            found.append(pid)  # the session itself, not one of its own children of the same name
+    if len(found) != 1:
+        return None, "foreground_pid_not_unique"
+    return found[0], None
+
+
 def herdr_panes(run=subprocess.run, proc="/proc"):
     """{"h:<pane>": {...}} for each claude / codex / agy agent in this host's herdr session; {} without herdr."""
     listing = _herdr(["agent", "list"], run)
@@ -369,19 +900,11 @@ def herdr_panes(run=subprocess.run, proc="/proc"):
         kind = a.get("agent") if isinstance(a, dict) else None
         if kind not in AGENT_KINDS or not isinstance(a.get("pane_id"), str):
             continue
-        info = (_herdr(["pane", "process-info", "--pane", a["pane_id"]], run) or {}).get("process_info") or {}
-        pids = [x.get("pid") for x in info.get("foreground_processes") or []
-                if isinstance(x, dict) and type(x.get("pid")) is int]
-        found = []
-        for pid in pids:
-            st = proc_stat(pid, proc)
-            parent = proc_stat(st["ppid"], proc) if st else None
-            if st and st["comm"] == kind and not (parent and parent["comm"] == kind):
-                found.append(pid)  # the session itself, not one of its own children of the same name
-        pid = found[0] if len(found) == 1 else None
+        pid, _ = _herdr_pane_fg_pid(a["pane_id"], kind, run, proc)
         panes[HERDR_PREFIX + a["pane_id"]] = {
             "herdr": True, "pane_id": a["pane_id"], "claude_pid": pid if kind == "claude" else None,
             "agent": kind, "agent_pid": pid, "cwd": a.get("cwd"),
+            "terminal_id": a.get("terminal_id"), "agent_session": a.get("agent_session"),
             "status": a.get("agent_status"), "name": a.get("name"), "session": "herdr", "window": a.get("tab_id"),
             "workspace": a.get("workspace_id"), "in_mode": False}
     return panes
@@ -874,8 +1397,50 @@ CRED_FILES = {"app": CRED_FILE, "server": os.path.join(".config", "lark-bridge",
 CRED_ENV = "LARK_BRIDGE_CRED"  # set to "server" by the server bridge for the agents it starts; unset over ssh
 FILE_CAP = 10 * 1024 * 1024    # a picture
 DOC_CAP = 100 * 1024 * 1024    # a file: Lark's own limit for a bot fetching a message resource (code 234037 above)
+TOTAL_ATTACH_CAP = DOC_CAP     # cumulative byte budget across a pending + message attachment batch
 MAX_FILES = 9
 KEEP_DAYS = 7
+
+
+def shell_safe(text):
+    """Text typed into an agent input box never starts with "!" (that switches the box to shell mode)."""
+    stripped = (text or "").lstrip()
+    return "！" + stripped[1:] if stripped.startswith("!") else text
+
+
+def sanitize_terminal_text(text, action="prompt"):
+    """Validate and normalize text destined for an agent terminal. Raises ValueError(code) on refusal."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("empty_text")
+    text = text.replace("\r\n", "\n")
+    if _CTRL.search(text):
+        raise ValueError("control_characters")
+    if action == "type":
+        if "\n" in text or "\t" in text:
+            raise ValueError("control_characters")
+        stripped = text.lstrip()
+        if stripped.startswith("!"):
+            raise ValueError("shell_mode_refused")
+        if stripped.startswith("/"):
+            head = (stripped.split(None, 1) or [""])[0].lower()
+            if head in ("/model", "/effort"):
+                raise ValueError("model_command_refused")
+            raise ValueError("slash_command_refused")
+        return text
+    stripped = text.lstrip()
+    head = (stripped.split(None, 1) or [""])[0].lower()
+    if head in ("/model", "/effort"):
+        raise ValueError("model_command_refused")
+    return shell_safe(text)
+
+
+def safe_herdr_name(name, fallback="agent"):
+    """Strict ASCII allowlist for herdr agent/session names; never starts with '-'."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "-", str(name or "")).lstrip("-")[:64]
+    if cleaned and re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}", cleaned):
+        return cleaned
+    fb = re.sub(r"[^A-Za-z0-9_.-]", "-", str(fallback or "agent")).lstrip("-")[:64]
+    return fb if fb and re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}", fb) else "agent"
 LARK_HOSTS = {"lark": "https://open.larksuite.com", "feishu": "https://open.feishu.cn"}
 IMAGE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp",
              "image/bmp": "bmp"}
@@ -1177,9 +1742,9 @@ def relaunch(agent, rec, req, escaped, status, still_ours, panes, sleep=time.sle
     except (OSError, subprocess.SubprocessError):
         shell = ""
     if shell not in SHELLS:
-        return {"stage": "unknown", "reason": "no_shell_after_exit", "command": line}
+        return {"stage": "unknown", "reason": "no_shell_after_exit", "command": redact(line)}
     if not _tmux(["send-keys", "-t", pane, "-l", line], run) or not _tmux(["send-keys", "-t", pane, "Enter"], run):
-        return {"stage": "unknown", "reason": "relaunch_typing_failed", "command": line}
+        return {"stage": "unknown", "reason": "relaunch_typing_failed", "command": redact(line)}
     deadline = clock() + 40
     while clock() < deadline:
         sleep(1)
@@ -1187,8 +1752,8 @@ def relaunch(agent, rec, req, escaped, status, still_ours, panes, sleep=time.sle
                             rdev=getattr(agent, "rdev", None))
         new = next((r for r in found if r.get("sid") == sid and r.get("pid") != pid and r.get("pane") == pane), None)
         if new:
-            return {"stage": "submitted", "relaunched": True, "pid": new["pid"], "command": line}
-    return {"stage": "unknown", "reason": "not_seen_after_relaunch", "command": line}
+            return {"stage": "submitted", "relaunched": True, "pid": new["pid"], "command": redact(line)}
+    return {"stage": "unknown", "reason": "not_seen_after_relaunch", "command": redact(line)}
 
 
 def relaunch_kind(agent, rec, req, escaped, status, still_ours, sleep=time.sleep, clock=time.monotonic):
@@ -1245,7 +1810,7 @@ def _relaunch_herdr(agent, rec, args, line, still_ours, sleep=time.sleep, clock=
         sleep(0.5)
     name = rec.get("herdr_name") or _flag_value(args, ("-n", "--name")) or kind
     for attempt in range(4):
-        out = _herdr(["agent", "start", re.sub(r"[^A-Za-z0-9_.-]", "-", name)[:64], "--kind", kind, "--pane", hid,
+        out = _herdr(["agent", "start", safe_herdr_name(name, kind), "--kind", kind, "--pane", hid,
                       "--timeout", "60000", "--"] + list(args), run, timeout=90)
         if out is not None:
             break
@@ -1256,9 +1821,9 @@ def _relaunch_herdr(agent, rec, args, line, still_ours, sleep=time.sleep, clock=
                             rdev=getattr(agent, "rdev", None))
         new = next((r for r in found if r.get("sid") == sid and r.get("pid") != pid and r.get("pane") == pane), None)
         if new:
-            return {"stage": "submitted", "relaunched": True, "pid": new["pid"], "command": line}
+            return {"stage": "submitted", "relaunched": True, "pid": new["pid"], "command": redact(line)}
         sleep(1)
-    return {"stage": "unknown", "reason": "not_seen_after_relaunch", "command": line}
+    return {"stage": "unknown", "reason": "not_seen_after_relaunch", "command": redact(line)}
 
 
 # ------------------------------------------------------------ Codex and agy sessions (shared with the bridge)
@@ -1566,15 +2131,26 @@ def project_kind(kind, entry):
         elif pt == "task_complete":
             out["payload"] = {"type": pt, "last_agent_message": _cap(p.get("last_agent_message") or "", TEXT_CAP)}
         elif pt in ("error", "user_message", "agent_message"):
-            out["payload"] = {"type": pt, "message": _cap(str(p.get("message") or ""),
-                                                          PROMPT_CAP if pt == "user_message" else TEXT_CAP)}
+            raw_msg = str(p.get("message") or "")
+            if pt == "user_message":
+                full_h, probe_h = prompt_digests(raw_msg)
+                if full_h:
+                    out["prompt_full_sha256"] = full_h
+                    out["probe_sha256"] = probe_h
+            out["payload"] = {"type": pt, "message": _cap(raw_msg, PROMPT_CAP if pt == "user_message" else TEXT_CAP)}
         elif pt == "item_completed" and isinstance(p.get("item"), dict) \
                 and p["item"].get("type") in ("UserMessage", "AgentMessage"):
             item = p["item"]
             texts = [c.get("text") or "" for c in item.get("content") or [] if isinstance(c, dict)]
+            joined = "\n".join(texts)
+            if item["type"] == "UserMessage":
+                full_h, probe_h = prompt_digests(joined)
+                if full_h:
+                    out["prompt_full_sha256"] = full_h
+                    out["probe_sha256"] = probe_h
             cap = PROMPT_CAP if item["type"] == "UserMessage" else TEXT_CAP
             out["payload"] = {"type": pt, "item": {"type": item["type"], "phase": item.get("phase"),
-                                                   "content": [{"type": "text", "text": _cap("\n".join(texts), cap)}]}}
+                                                   "content": [{"type": "text", "text": _cap(joined, cap)}]}}
         else:
             return None
         return out
@@ -1585,6 +2161,11 @@ def project_kind(kind, entry):
         out = {"type": t, "status": entry.get("status"), "source": entry.get("source"),
                "created_at": entry.get("created_at"), "timestamp": entry.get("created_at")}
         if t == "USER_INPUT":
+            raw_agy = kind_prompt("agy", entry)
+            full_h, probe_h = prompt_digests(raw_agy or "")
+            if full_h:
+                out["prompt_full_sha256"] = full_h
+                out["probe_sha256"] = probe_h
             out["content"] = _cap(str(entry.get("content") or ""), PROMPT_CAP)
         elif t == "PLANNER_RESPONSE":
             out["content"] = _cap(str(entry.get("content") or ""), TEXT_CAP)
@@ -1821,15 +2402,189 @@ def trust_answer(screen, folder):
     return None
 
 
+def _has_any_ctrl(text):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _utf8_len(text):
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return -1
+
+
+def _valid_spawn_cwd(cwd):
+    if not isinstance(cwd, str) or not cwd:
+        return False
+    n = _utf8_len(cwd)
+    if not 1 <= n <= 4096 or _has_any_ctrl(cwd) or "$" in cwd or "`" in cwd:
+        return False
+    if cwd == "~":
+        return True
+    if cwd.startswith("~/"):
+        rest = cwd[2:]
+        if not rest or "//" in rest or rest.endswith("/"):
+            return False
+        parts = rest.split("/")
+        return all(p not in ("", ".", "..") for p in parts)
+    if cwd.startswith("/"):
+        if cwd == "/":
+            return True
+        if "//" in cwd or cwd.endswith("/") or os.path.normpath(cwd) != cwd:
+            return False
+        parts = cwd[1:].split("/")
+        return all(p not in ("", ".", "..") for p in parts)
+    return False
+
+
+def validate_spawn_args(kind, name, args):
+    """Validate spawn args against the exact narrow per-engine grammar and rebuild canonical args.
+    -> (ok, canonical_args_or_None, reason)."""
+    if not isinstance(args, list) or len(args) > 40:
+        return False, None, "bad_spawn_args"
+    for a in args:
+        if not isinstance(a, str) or not 1 <= _utf8_len(a) <= 300 or _has_any_ctrl(a):
+            return False, None, "bad_spawn_arg_token"
+    if kind == "claude":
+        saw_name = False
+        bypass = False
+        model = None
+        effort = None
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "-n" and i + 1 < len(args) and not saw_name:
+                if args[i + 1] != name:
+                    return False, None, "spawn_name_mismatch"
+                saw_name = True
+                i += 2
+            elif tok == "--dangerously-skip-permissions" and not bypass:
+                bypass = True
+                i += 1
+            elif tok == "--model" and i + 1 < len(args) and model is None:
+                m = resolve_model(args[i + 1])
+                if not m:
+                    return False, None, "bad_spawn_model"
+                model = m
+                i += 2
+            elif tok == "--effort" and i + 1 < len(args) and effort is None:
+                e = args[i + 1]
+                if e not in EFFORTS:
+                    return False, None, "bad_spawn_effort"
+                effort = e
+                i += 2
+            else:
+                return False, None, "disallowed_spawn_arg"
+        if not saw_name:
+            return False, None, "missing_spawn_name"
+        rebuilt = ["-n", name]
+        if bypass:
+            rebuilt.append("--dangerously-skip-permissions")
+        if model:
+            rebuilt += ["--model", model]
+        if effort:
+            rebuilt += ["--effort", effort]
+        return True, rebuilt, ""
+
+    if kind == "codex":
+        bypass = False
+        model = None
+        effort = None
+        quiet = False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--dangerously-bypass-approvals-and-sandbox" and not bypass:
+                bypass = True
+                i += 1
+            elif tok == "-m" and i + 1 < len(args) and model is None:
+                m = kind_resolve_model("codex", args[i + 1])
+                if not m:
+                    return False, None, "bad_spawn_model"
+                model = m
+                i += 2
+            elif tok == "-c" and i + 1 < len(args):
+                val = args[i + 1]
+                if val == "check_for_update_on_startup=false" and not quiet:
+                    quiet = True
+                    i += 2
+                else:
+                    m_eff = re.fullmatch(r'model_reasoning_effort="([a-z]+)"', val)
+                    if m_eff and effort is None and m_eff.group(1) in CODEX_EFFORTS:
+                        effort = m_eff.group(1)
+                        i += 2
+                    else:
+                        return False, None, "disallowed_spawn_arg"
+            else:
+                return False, None, "disallowed_spawn_arg"
+        rebuilt = []
+        if bypass:
+            rebuilt.append("--dangerously-bypass-approvals-and-sandbox")
+        if model:
+            rebuilt += ["-m", model]
+        if effort:
+            rebuilt += ["-c", 'model_reasoning_effort="%s"' % effort]
+        if quiet:
+            rebuilt += ["-c", "check_for_update_on_startup=false"]
+        return True, rebuilt, ""
+
+    if kind == "agy":
+        bypass = False
+        model = None
+        effort = None
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--dangerously-skip-permissions" and not bypass:
+                bypass = True
+                i += 1
+            elif tok == "--model" and i + 1 < len(args) and model is None:
+                m = kind_resolve_model("agy", args[i + 1])
+                if not m:
+                    return False, None, "bad_spawn_model"
+                model = m
+                i += 2
+            elif tok == "--effort" and i + 1 < len(args) and effort is None:
+                effort = args[i + 1]
+                i += 2
+            else:
+                return False, None, "disallowed_spawn_arg"
+        if effort is not None and effort not in kind_efforts("agy", model):
+            return False, None, "bad_spawn_effort"
+        rebuilt = []
+        if bypass:
+            rebuilt.append("--dangerously-skip-permissions")
+        if model:
+            rebuilt += ["--model", model]
+        if effort:
+            rebuilt += ["--effort", effort]
+        return True, rebuilt, ""
+
+    return False, None, "bad_spawn_kind"
+
+
 def spawn_herdr(home, req, run=subprocess.run, sleep=time.sleep):
     """A new Claude / codex / agy session in a new tab of this host's herdr, at the user's request through the front
     desk (spawn_session.py --host). Its folder-trust question, if any, is answered Yes for that very folder only."""
     kind, name, label, args = req.get("kind"), req.get("name"), req.get("label"), req.get("args")
-    if kind not in AGENT_KINDS or not isinstance(name, str) or not _NAME.match(name) or not isinstance(label, str) \
-            or not label.strip() or len(label) > 60 or _CTRL.search(label) or not isinstance(args, list) \
-            or len(args) > 40 or not all(isinstance(a, str) and 0 < len(a) <= 300 and not _CTRL.search(a) for a in args):
+    if (kind not in AGENT_KINDS or not isinstance(name, str) or not _NAME.match(name) or not isinstance(label, str)
+            or not label.strip() or len(label) > 60 or not 1 <= _utf8_len(label) <= 240 or _has_any_ctrl(label)):
         return {"ok": False, "reason": "bad_request"}
-    cwd = os.path.realpath(os.path.expanduser(str(req.get("cwd") or "~")))
+    cwd_raw = req.get("cwd")
+    if cwd_raw is None:
+        cwd_raw = "~"
+    if not _valid_spawn_cwd(cwd_raw):
+        return {"ok": False, "reason": "bad_request"}
+    ok_args, rebuilt_args, _ = validate_spawn_args(kind, name, args)
+    if not ok_args:
+        return {"ok": False, "reason": "bad_request"}
+    if cwd_raw == "~":
+        expanded = home
+    elif cwd_raw.startswith("~/"):
+        expanded = os.path.join(home, cwd_raw[2:])
+    else:
+        expanded = cwd_raw
+    cwd = os.path.realpath(expanded)
     if not os.path.isdir(cwd):
         return {"ok": False, "reason": "no_such_folder", "cwd": cwd}
     if not (shutil.which(kind) or os.access(os.path.join(home, ".local", "bin", kind), os.X_OK)):
@@ -1846,7 +2601,7 @@ def spawn_herdr(home, req, run=subprocess.run, sleep=time.sleep):
     if err or not pane:
         return {"ok": False, "reason": "tab_create:" + (err or "no_pane")}
     out = {"ok": True, "pane": pane, "workspace": spaces[0], "cwd": cwd, "trusted": False}
-    _, err = _herdr_err(["agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "60000", "--"] + args,
+    _, err = _herdr_err(["agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "60000", "--"] + rebuilt_args,
                         run, timeout=90)
     if err and err != "agent_not_ready":
         out.update(ok=False, reason="agent_start:" + err)
@@ -1989,17 +2744,17 @@ def move_to_herdr(agent, req, sleep=time.sleep, clock=time.monotonic):
     else:
         busy = session_held(kind, sid, agent.home, agent.proc, run)
     if busy:
-        return {"stage": "unknown", "reason": "session_held_elsewhere", "command": line}
+        return {"stage": "unknown", "reason": "session_held_elsewhere", "command": redact(line)}
     name = rec.get("name") or kind
     created, err = _herdr_err(["tab", "create", "--workspace", spaces[0], "--cwd", cwd, "--label",
                                re.sub(r"[^\w. -]", "-", name)[:60], "--no-focus"], run)
     pane = ((created or {}).get("root_pane") or {}).get("pane_id")
     if err or not pane:
-        return {"stage": "unknown", "reason": "tab_create:" + (err or "no_pane"), "command": line}
-    _, err = _herdr_err(["agent", "start", re.sub(r"[^A-Za-z0-9_.-]", "-", name)[:64], "--kind", kind, "--pane", pane,
+        return {"stage": "unknown", "reason": "tab_create:" + (err or "no_pane"), "command": redact(line)}
+    _, err = _herdr_err(["agent", "start", safe_herdr_name(name, kind), "--kind", kind, "--pane", pane,
                          "--timeout", "60000", "--"] + args, run, timeout=90)
     if err and err != "agent_not_ready":
-        return {"stage": "unknown", "reason": "agent_start:" + err, "command": line, "pane": pane}
+        return {"stage": "unknown", "reason": "agent_start:" + err, "command": redact(line), "pane": pane}
     for _ in range(6):  # its folder was trusted when it first ran there; answer only that question if it comes
         keys = trust_answer(_herdr(["agent", "read", pane, "--source", "visible", "--lines", "40"], run, raw=True)
                             or "", cwd)
@@ -2007,7 +2762,7 @@ def move_to_herdr(agent, req, sleep=time.sleep, clock=time.monotonic):
             _herdr(["agent", "send-keys", pane] + keys, run)
             break
         sleep(1)
-    return {"stage": "submitted", "pane": pane, "command": line, "resumed": history}
+    return {"stage": "submitted", "pane": pane, "command": redact(line), "resumed": history}
 
 
 # ------------------------------------------------------------ test folders (shared with router/testdirs.py)
@@ -2020,10 +2775,45 @@ def test_root():
     return os.path.join(os.path.realpath("/tmp"), "lark-bridge-tests-%d" % os.getuid())
 
 
-def is_test_dir(path):
-    """A folder directly inside this user's test root (after resolving links)."""
+def _strict_test_dir_path(path):
+    """True only if `path` is a normalized, non-symlink immediate child directly under this user's test root
+    (without passing through any user-created symlink alias)."""
+    if not isinstance(path, str) or not path:
+        return False
+    n = _utf8_len(path)
+    if not 1 <= n <= 4096 or _has_any_ctrl(path) or path.endswith("/") or "//" in path:
+        return False
+    if os.path.normpath(path) != path:
+        return False
+    parent = os.path.dirname(path)
+    child = os.path.basename(path)
+    if not child or child in (".", "..") or "/" in child:
+        return False
+    allowed_parents = (test_root(), os.path.join("/tmp", "lark-bridge-tests-%d" % os.getuid()))
+    if parent not in allowed_parents:
+        return False
     try:
-        real = os.path.realpath(str(path))
+        if os.path.islink(parent) or os.path.islink(path):
+            return False
+        if os.path.lexists(parent):
+            pst = os.lstat(parent)
+            if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.getuid():
+                return False
+        if os.path.realpath(parent) != test_root():
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def is_test_dir(path):
+    """A non-symlink folder directly inside this user's test root."""
+    if not isinstance(path, str):
+        path = str(path)
+    if not _strict_test_dir_path(path):
+        return False
+    try:
+        real = os.path.realpath(path)
     except (OSError, ValueError):
         return False
     return os.path.dirname(real) == test_root()
@@ -2100,21 +2890,30 @@ def forget_projects(home, paths, wait=10.0, clock=time.monotonic, sleep=time.sle
 
 
 def cleanup_test_dir(home, path, forget=forget_projects):
-    """Remove a test folder, its Claude Code transcripts and its ~/.claude.json entry. Only folders directly inside
-    this user's test root and owned by this user."""
+    """Remove a test folder, its Claude Code transcripts and its ~/.claude.json entry. Only non-symlink folders
+    directly inside this user's test root and owned by this user."""
     path = str(path or "")
     if not path or not is_test_dir(path):
         return {"ok": False, "reason": "not_a_test_dir"}
     real = os.path.realpath(path)
+    if os.path.dirname(real) != test_root():
+        return {"ok": False, "reason": "not_a_test_dir"}
     removed = []
     try:
+        if os.path.lexists(path):
+            pst = os.lstat(path)
+            if os.path.islink(path) or not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.getuid():
+                return {"ok": False, "reason": "not_ours"}
         if os.path.lexists(real):
             st = os.lstat(real)
-            if not os.path.isdir(real) or os.path.islink(real) or st.st_uid != os.getuid():
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
                 return {"ok": False, "reason": "not_ours"}
             shutil.rmtree(real)
             removed.append(real)
-        for form in dict.fromkeys((path, real)):
+        forms = list(dict.fromkeys((path, real)))
+        for form in forms:
+            if not _strict_test_dir_path(form):
+                continue
             logs = os.path.join(home, ".claude", "projects", re.sub(r"[^A-Za-z0-9]", "-", form))
             if os.path.isdir(logs) and not os.path.islink(logs):
                 shutil.rmtree(logs)
@@ -2122,9 +2921,9 @@ def cleanup_test_dir(home, path, forget=forget_projects):
     except OSError as exc:
         return {"ok": False, "reason": "remove_failed:" + errno.errorcode.get(exc.errno or 0, "OSError"),
                 "removed": removed}
-    gone, why = forget(home, [path, real])
+    gone, why = forget(home, forms)
     out = {"ok": why is None, "removed": removed, "forgot": gone, "reason": why}
-    closed = close_herdr_panes([path, real])
+    closed = close_herdr_panes(forms)
     if closed:
         out["closed_panes"] = closed
     return out
@@ -2193,7 +2992,7 @@ def fetch_attachments(home, files, urlopen=None, now=None, which=None, inbox=Non
         return None, why
     host = LARK_HOSTS[cred.get("brand", "lark")]
     root = inbox or os.path.join(home, INBOX_DIR)  # inbox: a transit folder (the server bot, for hosts outside its cluster)
-    written, entries = [], []
+    written, entries, total_bytes = [], [], 0
     try:
         _private_dir(root)
         now = time.time() if now is None else now
@@ -2205,6 +3004,10 @@ def fetch_attachments(home, files, urlopen=None, now=None, which=None, inbox=Non
             folder = os.path.join(root, day)
             _private_dir(folder)
             cap = FILE_CAP if kind == "image" else DOC_CAP
+            remaining = TOTAL_ATTACH_CAP - total_bytes
+            if remaining <= 0:
+                raise _Refused("file_too_large")
+            eff_cap = min(cap, remaining)
             req = urllib.request.Request("%s/open-apis/im/v1/messages/%s/resources/%s?type=%s" % (host, mid, key, kind),
                                          headers={"Authorization": "Bearer " + token})
             part = os.path.join(folder, "%s-%d.part" % (mid, idx))
@@ -2213,7 +3016,7 @@ def fetch_attachments(home, files, urlopen=None, now=None, which=None, inbox=Non
                 with urlopen(req, timeout=60) as resp:
                     ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                     length = str(resp.headers.get("Content-Length") or "")
-                    if length.isdigit() and int(length) > cap:
+                    if length.isdigit() and int(length) > eff_cap:
                         raise _Refused("file_too_large")
                     if kind == "image" and ctype not in IMAGE_EXT:
                         raise _Refused("download_failed:not_an_image")
@@ -2221,13 +3024,13 @@ def fetch_attachments(home, files, urlopen=None, now=None, which=None, inbox=Non
                     written.append(part)
                     with os.fdopen(fd, "wb") as fh:
                         while True:
-                            chunk = resp.read(min(1 << 20, cap + 1 - size))
+                            chunk = resp.read(min(1 << 20, eff_cap + 1 - size))
                             if not chunk:
                                 break
                             if len(head) < 8:
                                 head += chunk[:8 - len(head)]
                             size += len(chunk)
-                            if size > cap:
+                            if size > eff_cap:
                                 raise _Refused("file_too_large")
                             fh.write(chunk)
             except urllib.error.HTTPError as exc:
@@ -2238,6 +3041,7 @@ def fetch_attachments(home, files, urlopen=None, now=None, which=None, inbox=Non
                 raise _Refused("download_failed:" + type(exc).__name__)
             if kind == "file" and executable_bytes(head):
                 raise _Refused("file_refused:executable")
+            total_bytes += size
             final = "%s-%d.%s" % (mid, idx, IMAGE_EXT[ctype]) if kind == "image" else "%s-%d-%s" % (mid, idx,
                                                                                                     safe_name(name))
             path = os.path.join(folder, final)
@@ -2272,19 +3076,22 @@ def store_files(home, req, stream, now=None, folder=None):
         return {"ok": False, "reason": "too_many_files"}
     if folder is None and (not isinstance(day, str) or not _DAY.match(day)):
         return {"ok": False, "reason": "bad_day"}
-    specs = []
+    specs, total_bytes = [], 0
     for f in files:
         f = f if isinstance(f, dict) else {}
         name, size, digest, kind = f.get("name"), f.get("size"), f.get("sha256"), f.get("kind") or "image"
         shown = f.get("shown")
         cap = FILE_CAP  # 10 MB each on stdin, documents too (they used to come straight from Lark, up to 100 MB)
         if (kind not in ("image", "file") or not isinstance(name, str) or safe_name(name) != name
-                or not _STORED_NAME.match(name) or not isinstance(size, int) or not 0 < size <= cap
-                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not _STORED_NAME.match(name) or not isinstance(size, int) or isinstance(size, bool)
+                or not 0 < size <= cap or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or (shown is not None and (not isinstance(shown, str) or len(shown) > 1000))):
             return {"ok": False, "reason": "bad_file_spec"}
         if file_verdict(shown or name):
             return {"ok": False, "reason": "file_refused:" + file_verdict(shown or name)}
+        total_bytes += size
+        if total_bytes > TOTAL_ATTACH_CAP:
+            return {"ok": False, "reason": "file_too_large"}
         specs.append((name, size, digest, kind, shown))
     written, entries = [], []
     try:
@@ -2358,7 +3165,7 @@ def server_request(home, hello, stream, run=subprocess.run):
             if isinstance(out, dict) and "ok" in out:
                 return out
         return {"ok": False, "reason": "server_no_answer", "rc": proc.returncode,
-                "err": proc.stderr.decode("utf-8", "replace").strip()[-200:]}
+                "err": redact(proc.stderr.decode("utf-8", "replace").strip())[-200:]}
     except subprocess.TimeoutExpired:
         return {"ok": False, "reason": "server_timeout"}
     finally:
@@ -2383,11 +3190,11 @@ def stored_attachments(home, stored):
     if not isinstance(stored, list) or not stored or len(stored) > MAX_FILES:
         return None, "too_many_files"
     root = os.path.realpath(os.path.join(home, INBOX_DIR))
-    out = []
+    out, total_bytes = [], 0
     for e in stored:
         e = e if isinstance(e, dict) else {}
         path, kind, size = e.get("path"), e.get("kind") or "image", e.get("size")
-        if not isinstance(path, str) or kind not in ("image", "file") or not isinstance(size, int):
+        if not isinstance(path, str) or kind not in ("image", "file") or not isinstance(size, int) or isinstance(size, bool):
             return None, "bad_stored_file"
         parent = os.path.dirname(path)
         try:
@@ -2395,8 +3202,12 @@ def stored_attachments(home, stored):
         except OSError:
             return None, "stored_file_missing"
         if (os.path.realpath(os.path.dirname(parent)) != root or not _DAY.match(os.path.basename(parent))
-                or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size != size):
+                or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size != size
+                or size <= 0 or size > (FILE_CAP if kind == "image" else DOC_CAP)):
             return None, "bad_stored_file"
+        total_bytes += size
+        if total_bytes > TOTAL_ATTACH_CAP:
+            return None, "file_too_large"
         name = e.get("name")
         out.append({"path": path, "kind": kind, "name": shown_name(name) if isinstance(name, str) else None,
                     "size": size})
@@ -2435,30 +3246,416 @@ def lark_setup(home, req, urlopen=None):
 
 
 PAIRING_FILE = os.path.join(".config", "lark-bridge", "server-pairing.json")  # one-time code: its salted hash only
+PAIRING_LOCK = os.path.join(".config", "lark-bridge", "server-pairing.lock")
+OWNER_FILE = os.path.join(".config", "lark-bridge", "server-owner.json")
 _HEX = re.compile(r"^[0-9a-f]+$")
+_OWNER_OPEN_ID = re.compile(r"^ou_[A-Za-z0-9_]{1,128}$")
+_OWNER_CHAT_ID = re.compile(r"^oc_[A-Za-z0-9_]{1,128}$")
+_PAIRING_MAX_BYTES = 16384
+_PAIRING_MAX_DEPTH = 8
+_PAIRING_MAX_TS = 253402300799
+_PAIRING_THREAD_LOCKS_GUARD = threading.Lock()
+_PAIRING_THREAD_LOCKS = {}
+
+
+def _is_strict_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_finite_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _pairing_thread_lock(path):
+    key = os.path.abspath(path)
+    with _PAIRING_THREAD_LOCKS_GUARD:
+        lk = _PAIRING_THREAD_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _PAIRING_THREAD_LOCKS[key] = lk
+        return lk
+
+
+def _pairing_strict_loads(raw, max_depth=_PAIRING_MAX_DEPTH):
+    if isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw).decode("utf-8", errors="strict")
+    elif isinstance(raw, str):
+        raw.encode("utf-8", errors="strict")
+        text = raw
+    else:
+        raise ValueError("bad_type")
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("nesting_too_deep")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+    def _no_dup(pairs):
+        d = {}
+        for k, v in pairs:
+            if k in d:
+                raise ValueError("duplicate_key")
+            d[k] = v
+        return d
+
+    def _no_const(_tok):
+        raise ValueError("bad_constant")
+
+    obj = json.loads(text, object_pairs_hook=_no_dup, parse_constant=_no_const)
+    if not isinstance(obj, dict):
+        raise ValueError("not_object")
+    return obj
+
+
+def _open_private_dir_nofollow(path, create=False):
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if create:
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            raise PermissionError("unsafe_dir")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _ensure_pairing_dirs(home):
+    cfg_dir = os.path.join(home, ".config")
+    if os.path.islink(cfg_dir):
+        raise PermissionError("unsafe_config_dir")
+    if not os.path.exists(cfg_dir):
+        os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+    elif not os.path.isdir(cfg_dir):
+        raise PermissionError("unsafe_config_dir")
+    lb_dir = os.path.join(cfg_dir, "lark-bridge")
+    fd = _open_private_dir_nofollow(lb_dir, create=True)
+    os.close(fd)
+    return lb_dir
+
+
+@contextlib.contextmanager
+def _pairing_lock(home):
+    lb_dir = _ensure_pairing_dirs(home)
+    lock_path = os.path.join(lb_dir, "server-pairing.lock")
+    tlock = _pairing_thread_lock(lock_path)
+    tlock.acquire()
+    fd = None
+    try:
+        try:
+            lst = os.lstat(lock_path)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None and (stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode)
+                                or lst.st_uid != os.getuid() or stat.S_IMODE(lst.st_mode) != 0o600):
+            raise PermissionError("unsafe_lock_file")
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        for _ in range(8):
+            try:
+                fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600)
+                break
+            except FileExistsError:
+                try:
+                    fd = os.open(lock_path, os.O_RDWR | nofollow | cloexec)
+                    break
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise PermissionError("unsafe_lock_file") from exc
+                    raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise PermissionError("unsafe_lock_file") from exc
+                raise
+        if fd is None:
+            raise PermissionError("unsafe_lock_file")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
+            raise PermissionError("unsafe_lock_file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        st_path = os.lstat(lock_path)
+        if st_path.st_dev != st.st_dev or st_path.st_ino != st.st_ino:
+            raise PermissionError("lock_file_replaced")
+        yield lock_path
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tlock.release()
+
+
+def _pairing_secure_read_json(path):
+    parent = os.path.dirname(path)
+    try:
+        pfd = _open_private_dir_nofollow(parent, create=False)
+        os.close(pfd)
+    except FileNotFoundError:
+        return "missing", None, "enoent"
+    except PermissionError:
+        return "unsafe", None, "unsafe_parent_dir"
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            return "unsafe", None, "unsafe_parent_dir"
+        return "unreadable", None, "parent_dir_error"
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return "missing", None, "enoent"
+    except OSError:
+        return "unreadable", None, "lstat_failed"
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return "unsafe", None, "not_regular"
+    if lst.st_uid != os.getuid():
+        return "unsafe", None, "wrong_uid"
+    if stat.S_IMODE(lst.st_mode) != 0o600:
+        return "unsafe", None, "wrong_mode"
+    if lst.st_size > _PAIRING_MAX_BYTES:
+        return "unsafe", None, "too_large"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return "missing", None, "enoent"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "unsafe", None, "symlink"
+        return "unreadable", None, "open_failed"
+    try:
+        fst = os.fstat(fd)
+        if (fst.st_dev != lst.st_dev or fst.st_ino != lst.st_ino or not stat.S_ISREG(fst.st_mode)
+                or fst.st_uid != os.getuid() or stat.S_IMODE(fst.st_mode) != 0o600 or fst.st_size > _PAIRING_MAX_BYTES):
+            return "unsafe", None, "fstat_mismatch"
+        chunks = []
+        total = 0
+        while total <= _PAIRING_MAX_BYTES:
+            chunk = os.read(fd, _PAIRING_MAX_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _PAIRING_MAX_BYTES:
+            return "unsafe", None, "too_large"
+        post = os.fstat(fd)
+        if (post.st_dev != fst.st_dev or post.st_ino != fst.st_ino or not stat.S_ISREG(post.st_mode)
+                or post.st_uid != os.getuid() or stat.S_IMODE(post.st_mode) != 0o600):
+            return "unsafe", None, "fstat_changed"
+        raw = b"".join(chunks)
+    except OSError:
+        return "unreadable", None, "read_failed"
+    finally:
+        os.close(fd)
+    if not raw.strip():
+        return "invalid", None, "empty"
+    try:
+        obj = _pairing_strict_loads(raw)
+    except (UnicodeDecodeError, ValueError):
+        return "invalid", None, "bad_json"
+    return "ok", obj, ""
+
+
+def _pairing_validate_owner(obj):
+    if not isinstance(obj, dict):
+        return False
+    keys = set(obj.keys())
+    if keys == {"open_id", "chat_id", "paired_at"}:
+        pass
+    elif keys == {"version", "open_id", "chat_id", "paired_at"}:
+        if not _is_strict_int(obj.get("version")) or obj["version"] != 1:
+            return False
+    else:
+        return False
+    oid, cid, pat = obj.get("open_id"), obj.get("chat_id"), obj.get("paired_at")
+    return (isinstance(oid, str) and bool(_OWNER_OPEN_ID.fullmatch(oid))
+            and isinstance(cid, str) and bool(_OWNER_CHAT_ID.fullmatch(cid))
+            and _is_strict_int(pat) and 0 <= pat <= _PAIRING_MAX_TS)
+
+
+def _pairing_read_owner_status(home):
+    st, obj, reason = _pairing_secure_read_json(os.path.join(home, OWNER_FILE))
+    if st != "ok":
+        return st, None, reason
+    if not _pairing_validate_owner(obj):
+        return "invalid", None, "bad_owner_schema"
+    return "ok", obj, ""
+
+
+def _pairing_secure_write_atomic(path, payload):
+    parent = os.path.dirname(path)
+    pfd = _open_private_dir_nofollow(parent, create=False)
+    try:
+        tmp = None
+        for _ in range(32):
+            cand = os.path.join(parent, ".%s.%d.%s.tmp" % (
+                os.path.basename(path), os.getpid(), hashlib.sha256(os.urandom(16)).hexdigest()[:12]))
+            try:
+                tfd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                              | getattr(os, "O_CLOEXEC", 0), 0o600)
+                tmp = cand
+                break
+            except FileExistsError:
+                continue
+        if tmp is None:
+            raise OSError(errno.EEXIST, "tmp_create_failed")
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                n = os.write(tfd, view[written:])
+                if n <= 0:
+                    raise OSError(errno.EIO, "short_write")
+                written += n
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        try:
+            os.replace(tmp, path)
+            tmp = None
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        try:
+            os.fsync(pfd)
+        except OSError:
+            pass
+    finally:
+        os.close(pfd)
+
+
+def _pairing_cleanup_residual_code(home):
+    code_path = os.path.join(home, PAIRING_FILE)
+    try:
+        st = os.lstat(code_path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600):
+        return False
+    try:
+        os.unlink(code_path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        pfd = _open_private_dir_nofollow(os.path.dirname(code_path), create=False)
+        try:
+            os.fsync(pfd)
+        finally:
+            os.close(pfd)
+    except OSError:
+        pass
+    return True
+
+
+_PAIRING_REQ_ALLOWED_KEYS = frozenset({
+    "op", "mode", "label", "version", "salt", "hash", "issued_at", "expires",
+    "attempts", "legacy_attempts", "window", "window_attempts", "senders",
+})
 
 
 def pairing_setup(home, req, now=None):
-    """server_bot_setup.py: store the salted hash of a new one-time pairing code (the code itself never leaves the
-    Mac Terminal it was shown in). The server bridge's leader checks codes sent to the new bot against it."""
-    now = time.time() if now is None else now
-    salt, digest, expires = req.get("salt"), req.get("hash"), req.get("expires")
-    if (not isinstance(salt, str) or len(salt) != 32 or not _HEX.match(salt) or not isinstance(digest, str)
-            or len(digest) != 64 or not _HEX.match(digest) or not isinstance(expires, int)
-            or not now < expires <= now + 3600):
+    """Store the salted hash of a new one-time pairing code under the shared server-pairing.lock.
+    Reads owner first while locked; refuses if already paired or if the existing owner file is unsafe/corrupt."""
+    now_val = time.time() if now is None else now
+    if not _is_finite_num(now_val) or now_val < 0 or now_val > _PAIRING_MAX_TS:
         return {"ok": False, "reason": "bad_input"}
-    path = os.path.join(home, PAIRING_FILE)
     try:
-        _private_dir(os.path.dirname(os.path.dirname(path)), tighten=False)
-        _private_dir(os.path.dirname(path))
-        part = path + ".part"
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump({"salt": salt, "hash": digest, "expires": expires, "attempts": 0}, fh)
-        os.replace(part, path)
+        with _pairing_lock(home):
+            ost, _, _ = _pairing_read_owner_status(home)
+            if ost == "ok":
+                _pairing_cleanup_residual_code(home)
+                return {"ok": False, "reason": "already_paired"}
+            if ost != "missing":
+                return {"ok": False, "reason": "owner_file_" + ost}
+            if not isinstance(req, dict) or not set(req.keys()).issubset(_PAIRING_REQ_ALLOWED_KEYS):
+                return {"ok": False, "reason": "bad_input"}
+            has_version = "version" in req
+            if has_version and (not _is_strict_int(req["version"]) or req["version"] != 1):
+                return {"ok": False, "reason": "bad_input"}
+            salt, digest, expires = req.get("salt"), req.get("hash"), req.get("expires")
+            now_i = int(now_val)
+            if (not isinstance(salt, str) or len(salt) != 32 or not _HEX.match(salt)
+                    or not isinstance(digest, str) or len(digest) != 64 or not _HEX.match(digest)
+                    or not _is_strict_int(expires) or not now_val < expires <= _PAIRING_MAX_TS):
+                return {"ok": False, "reason": "bad_input"}
+            if "issued_at" in req:
+                issued_at = req["issued_at"]
+                if (not _is_strict_int(issued_at) or issued_at < 0 or issued_at > now_i + 5
+                        or expires != issued_at + 1800):
+                    return {"ok": False, "reason": "bad_input"}
+            else:
+                if has_version:
+                    return {"ok": False, "reason": "bad_input"}
+                issued_at = expires - 1800
+                if issued_at < 0 or issued_at > now_i + 5:
+                    return {"ok": False, "reason": "bad_input"}
+            for zero_key in ("attempts", "legacy_attempts", "window", "window_attempts"):
+                if zero_key in req and (not _is_strict_int(req[zero_key]) or req[zero_key] != 0):
+                    return {"ok": False, "reason": "bad_input"}
+            if "senders" in req and req["senders"] != {}:
+                return {"ok": False, "reason": "bad_input"}
+            path = os.path.join(home, PAIRING_FILE)
+            # Refuse to silently overwrite an unsafe existing pairing file (e.g. symlink / wrong mode)
+            try:
+                existing = os.lstat(path)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and (stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode)
+                                         or existing.st_uid != os.getuid() or stat.S_IMODE(existing.st_mode) != 0o600):
+                return {"ok": False, "reason": "pairing_file_unsafe"}
+            record = {
+                "version": 1,
+                "salt": salt,
+                "hash": digest,
+                "issued_at": issued_at,
+                "expires": expires,
+                "attempts": 0,
+                "legacy_attempts": 0,
+                "window": 0,
+                "window_attempts": 0,
+                "senders": {},
+            }
+            payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+            _pairing_secure_write_atomic(path, payload)
+            return {"ok": True, "expires": expires}
+    except PermissionError:
+        return {"ok": False, "reason": "owner_file_unsafe"}
     except OSError as exc:
         return {"ok": False, "reason": "write_failed:" + errno.errorcode.get(exc.errno or 0, "OSError")}
-    return {"ok": True, "expires": expires}
 
 
 def send(agent, req, sleep=time.sleep, clock=time.monotonic):
@@ -2480,24 +3677,127 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
     if rec["pid"] != req.get("pid") or rec["pane"] != req.get("pane"):
         return {"stage": "not_sent", "reason": "identity_changed"}
     kind = rec.get("agent") or "claude"
-    if rec.get("copy_mode"):
-        return {"stage": "not_sent", "reason": "copy_mode"}
     pane = rec["pane"]
+    pane_meta = panes.get(pane) or {}
+    if rec.get("copy_mode") or pane_meta.get("in_mode"):
+        return {"stage": "not_sent", "reason": "copy_mode"}
     escaped = _capture_escaped(pane, run)
     if escaped is None:
         return {"stage": "not_sent", "reason": "capture_failed"}
     status, _ = classify_screen(_ANSI.sub("", escaped))
     herdr = is_herdr(pane)
     hid = pane[len(HERDR_PREFIX):] if herdr else None
+    init_terminal_id = pane_meta.get("terminal_id") if herdr else None
+    init_agent_session = pane_meta.get("agent_session") if herdr else None
+    init_workspace = pane_meta.get("workspace") if herdr else None
+    initial_herdr_reported = pane_meta.get("status") if herdr else None
+    initial_herdr_blocked = bool(herdr and HERDR_STATUS.get(initial_herdr_reported) == "blocked")
     if herdr:
-        status = herdr_status((panes.get(pane) or {}).get("status"), status)
+        status = herdr_status(initial_herdr_reported, status)
     if kind != "claude":  # codex / agy: herdr's own state only (their screens are not Claude Code's)
-        status = HERDR_STATUS.get((panes.get(pane) or {}).get("status")) or "unknown"
+        status = HERDR_STATUS.get(initial_herdr_reported) or "unknown"
     draft_of = real_draft if kind == "claude" else (lambda esc: kind_draft(kind, esc))
 
     def still_ours():
         st = proc_stat(rec["pid"], agent.proc)
         return bool(st) and str(st["starttime"]) == str(rec.get("starttime")) and st["tpgid"] == st["pgrp"]
+
+    def _herdr_identity_valid(a):
+        if a.get("agent") != kind:
+            return False, "identity_changed"
+        if a.get("pid") is not None and a.get("pid") != rec["pid"]:
+            return False, "identity_changed"
+        tid = a.get("terminal_id")
+        if not isinstance(tid, str) or not tid.strip():
+            return False, "terminal_identity_required"
+        if init_terminal_id is not None and tid != init_terminal_id:
+            return False, "terminal_changed"
+        if init_workspace is not None and a.get("workspace_id") != init_workspace:
+            return False, "identity_changed"
+        asess = a.get("agent_session")
+        if init_agent_session != asess:
+            return False, "session_changed"
+        if isinstance(asess, dict):
+            if asess.get("agent") and asess.get("agent") != kind:
+                return False, "session_changed"
+            if asess.get("kind") == "id" and asess.get("value") and asess.get("value") != sid:
+                return False, "session_changed"
+        return True, None
+
+    def fresh_menu_ok():
+        """Freshly re-verify process identity, full pane/foreground binding, and explicit live blocked state."""
+        if not still_ours():
+            return False, "identity_changed"
+        if herdr:
+            listing = _herdr(["agent", "list"], run)
+            if not isinstance(listing, dict) or not isinstance(listing.get("agents"), list):
+                return False, "herdr_list_failed"
+            matches = [x for x in listing["agents"] if isinstance(x, dict) and x.get("pane_id") == hid]
+            if not matches:
+                return False, "pane_gone"
+            if len(matches) != 1:
+                return False, "ambiguous_pane"
+            a = matches[0]
+            ok_id, why_id = _herdr_identity_valid(a)
+            if not ok_id:
+                return False, why_id
+            # Verify the live foreground agent PID actually running inside this pane via `pane process-info`.
+            fg_pid, fg_err = _herdr_pane_fg_pid(hid, kind, run, agent.proc)
+            if fg_err:
+                return False, fg_err
+            if fg_pid != rec["pid"]:
+                return False, "foreground_pid_changed"
+            reported = a.get("agent_status")
+            if reported not in HERDR_STATUS:
+                return False, "herdr_status_missing"
+            if kind != "claude" or initial_herdr_blocked:
+                # When herdr itself reported blocked initially (or for codex/agy), require herdr to still report blocked.
+                st_now = HERDR_STATUS[reported]
+            else:
+                # Compatible with herdr 0.9.0 where Claude menus are detected from the screen while herdr reports
+                # working/idle: always re-read the live screen using the exact same coordinated rule.
+                cap = _capture_escaped(pane, run)
+                if cap is None:
+                    return False, "capture_failed"
+                scr_st, _ = classify_screen(_ANSI.sub("", cap))
+                st_now = herdr_status(reported, scr_st)
+            if st_now != "blocked":
+                return False, "left_menu_before_enter" if st_now in ("idle", "working") else "menu_state_unknown"
+            return True, "blocked"
+        live_panes = tmux_panes(run)
+        lp = live_panes.get(pane)
+        if not lp:
+            return False, "pane_gone"
+        if lp.get("in_mode") or lp.get("copy_mode"):
+            return False, "copy_mode"
+        if pane_meta.get("tty") and lp.get("tty") != pane_meta["tty"]:
+            return False, "pane_changed"
+        if not is_ancestor(lp["pane_pid"], rec["pid"], agent.proc):
+            return False, "pane_changed"
+        rdev_fn = getattr(agent, "rdev", None)
+        if callable(rdev_fn) and lp.get("tty"):
+            st = proc_stat(rec["pid"], agent.proc)
+            if not st or st["tty_nr"] == 0 or tty_rdev(st["tty_nr"]) != rdev_fn(lp["tty"]):
+                return False, "pane_changed"
+        cap = _capture_escaped(pane, run)
+        if cap is None:
+            return False, "capture_failed"
+        st_now, _ = classify_screen(_ANSI.sub("", cap))
+        if st_now != "blocked":
+            return False, "left_menu_before_enter" if st_now in ("idle", "working") else "menu_state_unknown"
+        return True, "blocked"
+
+    def pre_menu_identity_ok():
+        """Validate initial herdr binding identity before any menu keystroke/text reaches the terminal."""
+        if not herdr:
+            return True, None
+        return _herdr_identity_valid({
+            "agent": pane_meta.get("agent"),
+            "pid": pane_meta.get("agent_pid"),
+            "terminal_id": init_terminal_id,
+            "workspace_id": init_workspace,
+            "agent_session": init_agent_session,
+        })
 
     if action == "clear_draft":  # the owner's /discard: empty the input box (Ctrl+U, Backspace) while Claude is idle
         if status != "idle":
@@ -2514,7 +3814,7 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
                     return {"stage": "unknown", "reason": "send_keys_failed"}
                 sleep(0.15)
                 if draft_of(_capture_escaped(pane, run) or "") == "":
-                    return {"stage": "submitted", "dropped": (draft or "（多行草稿）")[:200]}
+                    return {"stage": "submitted", "dropped": redact(draft)[:200] if draft else "（多行草稿）"}
         return {"stage": "unknown", "reason": "draft_not_cleared"}
 
     if action == "relaunch":
@@ -2526,8 +3826,18 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
         keys = req.get("keys")
         if not isinstance(keys, list) or not keys or any(k not in TMUX_KEYS for k in keys):
             return {"stage": "not_sent", "reason": "key_not_allowed"}
+        if req.get("require_blocked"):
+            ok_pre, why_pre = pre_menu_identity_ok()
+            if not ok_pre:
+                return {"stage": "not_sent", "reason": why_pre}
+            if status != "blocked":
+                return {"stage": "not_sent", "reason": "not_ready:" + status}
         for i, k in enumerate(keys):
-            if not still_ours():
+            if req.get("require_blocked"):
+                ok_menu, why_menu = fresh_menu_ok()
+                if not ok_menu:
+                    return {"stage": "not_sent" if i == 0 else "unknown", "reason": why_menu}
+            elif not still_ours():
                 return {"stage": "not_sent" if i == 0 else "unknown", "reason": "identity_changed"}
             if not (_herdr(["agent", "send-keys", hid, HERDR_KEYS[k]], run) is not None if herdr else
                     _tmux(["send-keys", "-t", pane, TMUX_KEYS[k]], run)):
@@ -2535,13 +3845,12 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
             sleep(ESC_PAUSE if k == "esc" else 0.15)
         return {"stage": "submitted", "status_before": status}
 
-    text = req.get("text")
-    if not isinstance(text, str) or not text.strip():
-        return {"stage": "not_sent", "reason": "empty_text"}
-    if text.lstrip().startswith("!"):  # a leading "!" would switch Claude Code's input box to shell mode
-        text = "！" + text.lstrip()[1:]
-    if "\x00" in text or "\x1b" in text or (action == "type" and "\n" in text):
-        return {"stage": "not_sent", "reason": "control_characters"}
+    if action not in ("prompt", "type"):
+        return {"stage": "not_sent", "reason": "unknown_action"}
+    try:
+        text = sanitize_terminal_text(req.get("text"), action=action)
+    except ValueError as exc:
+        return {"stage": "not_sent", "reason": str(exc)}
     if action == "prompt":
         if status not in ("idle", "working"):
             return {"stage": "not_sent", "reason": "not_ready:" + status}
@@ -2551,10 +3860,11 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
         if draft:
             return {"stage": "not_sent", "reason": "draft_in_input_box"}
     elif action == "type":
-        if status == "working":
-            return {"stage": "not_sent", "reason": "not_ready:working"}
-    else:
-        return {"stage": "not_sent", "reason": "unknown_action"}
+        ok_pre, why_pre = pre_menu_identity_ok()
+        if not ok_pre:
+            return {"stage": "not_sent", "reason": why_pre}
+        if status != "blocked":
+            return {"stage": "not_sent", "reason": "not_ready:" + status}
     saved = None
     head = _norm(text)[:16]  # what must show in the input box after the paste (the user's words come first)
     if req.get("files") or req.get("stored"):
@@ -2581,15 +3891,23 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
     except (OSError, TypeError):
         start = 0
     buf = "lark-%s" % re.sub(r"[^A-Za-z0-9]", "", str(req.get("req") or "x"))[:24]
-    if not still_ours():
+    if action == "type":
+        ok_menu, why_menu = fresh_menu_ok()
+        if not ok_menu:
+            return {"stage": "not_sent", "reason": why_menu}
+    elif not still_ours():
         return {"stage": "not_sent", "reason": "identity_changed"}
     if herdr:  # herdr pastes and submits itself (prompt); a custom menu answer is typed, then Enter
         if action == "prompt":
             ok = _herdr(["agent", "prompt", hid, text], run, timeout=30) is not None
         else:
-            ok = _herdr(["pane", "send-text", hid, text], run) is not None
+            if _herdr(["pane", "send-text", hid, text], run) is None:
+                return {"stage": "unknown", "reason": "herdr_send_failed"}
             sleep(SUBMIT_PAUSE)
-            ok = ok and _herdr(["pane", "send-keys", hid, "enter"], run) is not None
+            ok_menu, why_menu = fresh_menu_ok()
+            if not ok_menu:
+                return {"stage": "unknown", "reason": why_menu}
+            ok = _herdr(["pane", "send-keys", hid, "enter"], run) is not None
         if not ok:
             return {"stage": "unknown", "reason": "herdr_send_failed"}
         if kind != "claude" and (rec.get("provisional") or not path):
@@ -2599,6 +3917,11 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
             path, start = info.get("transcript"), 0
         delivered = _delivered(path, start, text, clock() + DELIVERY_WAIT, clock, sleep, kind)
         out = {"stage": "submitted", "delivered": delivered}
+        if action == "prompt":
+            full_h, probe_h = prompt_digests(text)
+            if full_h:
+                out["prompt_full_sha256"] = full_h
+                out["probe_sha256"] = probe_h
         if saved:
             out["files"] = saved
             out["sizes"] = [e["size"] for e in got]
@@ -2609,23 +3932,141 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
     if not _tmux(["paste-buffer", "-p", "-d", "-b", buf, "-t", pane], run):
         _tmux(["delete-buffer", "-b", buf], run)
         return {"stage": "not_sent", "reason": "paste_failed"}
+    last_cap = None
     for attempt in range(PASTE_CHECKS):  # a long or multi-line paste takes a moment to show as [Pasted text #1 ...]
         sleep(SUBMIT_PAUSE)
         if not still_ours():
             return {"stage": "unknown", "reason": "identity_changed_after_paste"}
-        flat = _norm(_ANSI.sub("", _capture_escaped(pane, run) or ""))
+        cap = _capture_escaped(pane, run)
+        if cap is None:
+            continue
+        last_cap = cap
+        flat = _norm(_ANSI.sub("", last_cap))
         if head in flat or "[Pasted text" in flat:
             break
     else:
         return {"stage": "unknown", "reason": "text_not_seen_in_input_box"}
+    if action == "type":
+        ok_menu, why_menu = fresh_menu_ok()
+        if not ok_menu:
+            return {"stage": "unknown", "reason": why_menu}
     if not _tmux(["send-keys", "-t", pane, "Enter"], run):
         return {"stage": "unknown", "reason": "enter_failed"}
     delivered = _delivered(path, start, text, clock() + DELIVERY_WAIT, clock, sleep)
     out = {"stage": "submitted", "delivered": delivered}
+    if action == "prompt":
+        full_h, probe_h = prompt_digests(text)
+        if full_h:
+            out["prompt_full_sha256"] = full_h
+            out["probe_sha256"] = probe_h
     if saved:
         out["files"] = saved
         out["sizes"] = [e["size"] for e in got]
     return out
+
+
+WATCH_FRAME_MAX = 65536
+_WATCH_OPS = frozenset({"ping", "stop", "remember", "tail", "untail", "screen"})
+_WATCH_REMEMBER_KEYS = frozenset(REMEMBER_FIELDS) | {"sid", "seen"}
+_WATCH_FGEN_RE = re.compile(r"^(\d+):(\d+):([0-9a-f]{1,64})$")
+_WATCH_MAX_PID = 2147483647
+_WATCH_MAX_I64 = (1 << 63) - 1
+
+
+def _validate_watch_remember_record(rec):
+    if not isinstance(rec, dict) or not set(rec.keys()).issubset(_WATCH_REMEMBER_KEYS):
+        return False
+    pid = rec.get("pid")
+    if not _is_strict_int(pid) or not 2 <= pid <= _WATCH_MAX_PID:
+        return False
+    sid = rec.get("sid")
+    session_id = rec.get("sessionId")
+    if sid is None and session_id is None:
+        return False
+    if sid is not None and (not isinstance(sid, str) or not 1 <= _utf8_len(sid) <= 128 or _has_any_ctrl(sid)):
+        return False
+    if session_id is not None and (not isinstance(session_id, str) or not 1 <= _utf8_len(session_id) <= 128
+                                   or _has_any_ctrl(session_id)):
+        return False
+    if sid is not None and session_id is not None and sid != session_id:
+        return False
+    pstart = rec.get("procStart")
+    if _is_strict_int(pstart):
+        if not 0 <= pstart <= _WATCH_MAX_I64:
+            return False
+    elif isinstance(pstart, str):
+        if not 1 <= _utf8_len(pstart) <= 128 or _has_any_ctrl(pstart):
+            return False
+    else:
+        return False
+    cwd = rec.get("cwd")
+    if cwd is not None and (not isinstance(cwd, str) or not 1 <= _utf8_len(cwd) <= 4096 or _has_any_ctrl(cwd)):
+        return False
+    for desc in ("name", "kind", "entrypoint", "version", "tmux"):
+        v = rec.get(desc)
+        if v is not None and (not isinstance(v, str) or not 0 <= _utf8_len(v) <= 256 or _has_any_ctrl(v)):
+            return False
+    seen = rec.get("seen")
+    if seen is not None and (not _is_finite_num(seen) or seen < 0 or seen > _PAIRING_MAX_TS):
+        return False
+    return True
+
+
+def _validate_watch_frame(obj):
+    if not isinstance(obj, dict):
+        return False
+    op = obj.get("op")
+    if op not in _WATCH_OPS:
+        return False
+    if op in ("ping", "stop"):
+        return set(obj.keys()) == {"op"}
+    if op == "remember":
+        if set(obj.keys()) != {"op", "records"}:
+            return False
+        recs = obj["records"]
+        return isinstance(recs, list) and len(recs) <= 50 and all(_validate_watch_remember_record(r) for r in recs)
+    if op == "untail":
+        if set(obj.keys()) != {"op", "sid"}:
+            return False
+        sid = obj["sid"]
+        return isinstance(sid, str) and 1 <= _utf8_len(sid) <= 128 and not _has_any_ctrl(sid)
+    if op == "tail":
+        if not {"op", "sid", "path"}.issubset(obj.keys()) or not set(obj.keys()).issubset(
+                {"op", "sid", "path", "kind", "fgen", "offset", "since"}):
+            return False
+        sid, path = obj["sid"], obj["path"]
+        if (not isinstance(sid, str) or not 1 <= _utf8_len(sid) <= 128 or _has_any_ctrl(sid)
+                or not isinstance(path, str) or not 1 <= _utf8_len(path) <= 4096 or _has_any_ctrl(path)):
+            return False
+        kind = obj.get("kind")
+        if kind is not None and kind not in AGENT_KINDS:
+            return False
+        offset = obj.get("offset")
+        if offset is not None and (not _is_strict_int(offset) or not 0 <= offset <= _WATCH_MAX_I64):
+            return False
+        since = obj.get("since")
+        if since is not None and (not _is_finite_num(since) or since < 0 or since > _PAIRING_MAX_TS):
+            return False
+        fgen = obj.get("fgen")
+        if fgen is not None:
+            if not isinstance(fgen, str) or _utf8_len(fgen) > 128:
+                return False
+            m = _WATCH_FGEN_RE.fullmatch(fgen)
+            if not m or int(m.group(2)) > FileTail.HEAD:
+                return False
+        return True
+    if op == "screen":
+        if not {"op", "sid", "req"}.issubset(obj.keys()) or not set(obj.keys()).issubset({"op", "sid", "req", "lines"}):
+            return False
+        sid, req = obj["sid"], obj["req"]
+        if (not isinstance(sid, str) or not 1 <= _utf8_len(sid) <= 128 or _has_any_ctrl(sid)
+                or not isinstance(req, str) or not 1 <= _utf8_len(req) <= 64 or _has_any_ctrl(req)):
+            return False
+        lines = obj.get("lines")
+        if lines is not None and (not _is_strict_int(lines) or not 1 <= lines <= 200):
+            return False
+        return True
+    return False
 
 
 # ------------------------------------------------------------------ main loop
@@ -2696,23 +4137,44 @@ class Agent:
             self.emit(dict(snapshot, ev="sessions", gen=self.gen, panes=len(panes)))
 
     def handle(self, line):
-        try:
-            msg = json.loads(line)
-        except ValueError:
+        if isinstance(line, (bytes, bytearray)):
+            if len(line) > WATCH_FRAME_MAX:
+                self.emit({"ev": "error", "code": "frame_too_large"})
+                return
+            raw_bytes = bytes(line)
+        elif isinstance(line, str):
+            try:
+                raw_bytes = line.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                self.emit({"ev": "error", "code": "bad_watch_frame"})
+                return
+            if len(raw_bytes) > WATCH_FRAME_MAX:
+                self.emit({"ev": "error", "code": "frame_too_large"})
+                return
+        else:
             return
-        op = msg.get("op") if isinstance(msg, dict) else None
+        try:
+            msg = _pairing_strict_loads(raw_bytes)
+        except (UnicodeDecodeError, ValueError):
+            self.emit({"ev": "error", "code": "bad_watch_frame"})
+            return
+        if not _validate_watch_frame(msg):
+            self.emit({"ev": "error", "code": "bad_watch_frame"})
+            return
+        op = msg["op"]
         with self.lock:
             self.last_ping = self.clock()
             if op == "stop":
                 self.stop.set()
                 self.wake.set()
-            elif op == "remember" and isinstance(msg.get("records"), list):
+            elif op == "remember":
                 with self.remember_lock:
                     for r in msg["records"][:50]:
-                        if isinstance(r, dict) and isinstance(r.get("sid"), str) and r.get("procStart") is not None:
-                            self.remembered.setdefault(r["sid"], remember_info(r))
+                        sid = r.get("sid") or r.get("sessionId")
+                        if isinstance(sid, str) and r.get("procStart") is not None:
+                            self.remembered.setdefault(sid, remember_info(r))
                 self.wake.set()
-            elif op == "tail" and isinstance(msg.get("sid"), str) and isinstance(msg.get("path"), str):
+            elif op == "tail":
                 kind = msg.get("kind") if msg.get("kind") in AGENT_KINDS else "claude"
                 path = os.path.realpath(os.path.expanduser(msg["path"]))
                 if kind == "codex":
@@ -2731,14 +4193,20 @@ class Agent:
             elif op == "untail":
                 self.tails.pop(msg.get("sid"), None)
                 self.states.pop(msg.get("sid"), None)
-            elif op == "screen" and isinstance(msg.get("sid"), str):
+            elif op == "screen":
                 self.requests.append({"sid": msg["sid"], "req": msg.get("req"), "lines": msg.get("lines")})
                 self.wake.set()
 
     def read_stdin(self, stream):
         try:
-            for raw in iter(stream.readline, b""):
-                self.handle(raw.decode("utf-8", "replace"))
+            while True:
+                raw = stream.readline(WATCH_FRAME_MAX + 1)
+                if not raw:
+                    break
+                if len(raw) > WATCH_FRAME_MAX and not (len(raw) == WATCH_FRAME_MAX + 1 and raw.endswith(b"\n")):
+                    self.emit({"ev": "error", "code": "frame_too_large"})
+                    break
+                self.handle(raw.rstrip(b"\r\n"))
         except (OSError, ValueError):
             pass
         self.stop.set()  # stdin closed: the connection is gone
@@ -2836,16 +4304,20 @@ def main(stream=None):
             pass
     hello = {}
     try:
-        hello = json.loads(stream.readline().decode("utf-8", "replace") or "{}")
+        raw_hello = stream.readline(1 << 20)
+        parsed = json.loads(raw_hello.decode("utf-8", "replace") or "{}")
+        if isinstance(parsed, dict):
+            hello = parsed
     except ValueError:
         pass
     global HERDR_SESSION_NAME
-    label = hello.get("label")
-    HERDR_SESSION_NAME = label if isinstance(label, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", label) else None
+    mode = hello.get("mode")
+    host_label = hello.get("host_label") if mode == "spawn" else hello.get("label")
+    HERDR_SESSION_NAME = host_label if isinstance(host_label, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", host_label) else None
     agent = Agent()
     agent.emit({"ev": "hello", "version": VERSION, "domain_ok": agent.domain is not None,
                 "host": os.uname().nodename, "python": sys.version.split()[0]})
-    if hello.get("mode") == "lark_setup":  # needs no sessions or tmux
+    if mode == "lark_setup":  # needs no sessions or tmux
         try:
             result = lark_setup(agent.home, hello)
         except Exception as exc:
@@ -2853,14 +4325,14 @@ def main(stream=None):
         hello.clear()  # drop the secret
         agent.emit(dict(result, ev="result"))
         return
-    if hello.get("mode") == "server_pairing":  # server_bot_setup.py: a new one-time code for the server bot
+    if mode == "server_pairing":  # server_bot_setup.py: a new one-time code for the server bot
         try:
             result = pairing_setup(agent.home, hello)
         except Exception as exc:
             result = {"ok": False, "reason": "agent_error:" + type(exc).__name__}
         agent.emit(dict(result, ev="result"))
         return
-    if hello.get("mode") == "move_herdr":  # /move-herdr: a bare ssh session -> this host's herdr
+    if mode == "move_herdr":  # /move-herdr: a bare ssh session -> this host's herdr
         if agent.domain is None:
             agent.emit({"ev": "result", "stage": "not_sent", "reason": "no_host_domain"})
             return
@@ -2870,37 +4342,42 @@ def main(stream=None):
             result = {"stage": "unknown", "reason": "agent_error:" + type(exc).__name__}
         agent.emit(dict(result, ev="result"))
         return
-    if hello.get("mode") == "server_request":  # the Mac front desk -> the server bridge (server_link.py)
+    if mode == "server_request":  # the Mac front desk -> the server bridge (server_link.py)
         try:
             result = server_request(agent.home, hello, stream)
         except Exception as exc:
             result = {"ok": False, "reason": "agent_error:" + type(exc).__name__}
         agent.emit(dict(result, ev="result"))
         return
-    if hello.get("mode") == "store_files":  # pictures / files handed over on stdin (see store_files)
+    if mode == "store_files":  # pictures / files handed over on stdin (see store_files)
         try:
             result = store_files(agent.home, hello, stream)
         except Exception as exc:
             result = {"ok": False, "reason": "agent_error:" + type(exc).__name__}
         agent.emit(dict(result, ev="result"))
         return
-    if hello.get("mode") == "spawn":  # spawn_session.py --host: a new session in this host's herdr
+    if mode == "spawn":  # spawn_session.py --host: a new session in this host's herdr
         try:
             result = spawn_herdr(agent.home, hello)
         except Exception as exc:
             result = {"ok": False, "reason": "agent_error:" + type(exc).__name__}
         agent.emit(dict(result, ev="result"))
         return
-    if hello.get("mode") in ("make_test", "cleanup_test", "forget_projects"):  # test folders: no sessions needed
+    if mode in ("make_test", "cleanup_test", "forget_projects"):  # test folders: no sessions needed
         try:
-            if hello["mode"] == "make_test":
+            if mode == "make_test":
                 result = {"ok": True, "path": make_test_dir(str(hello.get("name") or "test"))}
-            elif hello["mode"] == "cleanup_test":
+            elif mode == "cleanup_test":
                 result = cleanup_test_dir(agent.home, str(hello.get("path") or ""))
             else:
-                gone, why = forget_projects(agent.home, [p for p in (hello.get("paths") or [])[:20]
-                                                         if isinstance(p, str)])
-                result = {"ok": why is None, "forgot": gone, "reason": why}
+                raw_paths = hello.get("paths")
+                if (not isinstance(raw_paths, list) or not 1 <= len(raw_paths) <= 20
+                        or len(set(p for p in raw_paths if isinstance(p, str))) != len(raw_paths)
+                        or not all(isinstance(p, str) and _strict_test_dir_path(p) for p in raw_paths)):
+                    result = {"ok": False, "forgot": [], "reason": "not_a_test_dir"}
+                else:
+                    gone, why = forget_projects(agent.home, raw_paths)
+                    result = {"ok": why is None, "forgot": gone, "reason": why}
         except Exception as exc:
             result = {"ok": False, "reason": "agent_error:" + type(exc).__name__}
         agent.emit(dict(result, ev="result"))
@@ -2908,18 +4385,21 @@ def main(stream=None):
     if agent.domain is None:
         agent.emit({"ev": "error", "code": "no_host_domain"})
         return
-    if hello.get("mode") == "probe":
+    if mode == "probe":
         agent.scan(with_orphans=True)
         agent.emit({"ev": "bye", "reason": "probe_done"})
         return
-    if hello.get("mode") == "send":
+    if mode == "send":
         try:
             result = send(agent, hello)
         except Exception as exc:  # anything unexpected mid-way: the text may or may not have reached the terminal
             result = {"stage": "unknown", "reason": "agent_error:" + type(exc).__name__}
         agent.emit(dict(result, ev="result", req=hello.get("req")))
         return
-    agent.watch(stream)
+    if mode == "watch":
+        agent.watch(stream)
+        return
+    agent.emit({"ev": "error", "code": "unknown_mode"})
 
 
 if __name__ == "__main__":

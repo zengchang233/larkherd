@@ -41,6 +41,7 @@ CODEX_EXTRA_ARGS = ["-c", "check_for_update_on_startup=false"]
 AGY_EXTRA_ARGS = []
 
 # Groups (second layer: on when ../herdr.local.json is valid; see router/herdr_config.py)
+ENABLE_TEST_INJECTION = False            # production stays False; only explicit True at startup polls router/inject/
 STYLE_SKIP_GROUPS = ()                   # group_style.py: session groups (e.g. "w1/name") left exactly as they are
 # USER_LARK_CONFIG_DIR = ""              # optional: lark-cli folder holding the owner's authorization for Lark tags;
 #                                          default: LARK_CONFIG_DIR here (the server derives its front desk node's folder)

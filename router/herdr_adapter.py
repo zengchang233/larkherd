@@ -101,7 +101,7 @@ class HerdrAdapter:
         if isinstance(allowed_workspace_ids, (str, bytes)) or not allowed_workspace_ids:
             raise AdapterError("workspace_allowlist_required")
         self.executable = executable
-        self.session = self._target(session)
+        self.session = self._session_name(session)
         self.allowed = frozenset(self._target(x) for x in allowed_workspace_ids)
         self.run = run
         # Without the herdr Claude hook, agent_session is absent. The resolver maps the verified foreground
@@ -118,9 +118,21 @@ class HerdrAdapter:
     @staticmethod
     def _target(value: str) -> str:
         if (not isinstance(value, str) or not value or value.startswith("-")
-                or any(c.isspace() or ord(c) < 32 for c in value)):
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)):
             raise AdapterError("invalid_target")
         return value
+
+    @staticmethod
+    def _session_name(value: str) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}", value):
+            raise AdapterError("invalid_target")
+        return value
+
+    @staticmethod
+    def _agent_name(value: str, fallback: str = "agent") -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise AdapterError("invalid_target")
+        return remote_agent.safe_herdr_name(value, fallback)
 
     def _env(self) -> Dict[str, str]:
         # Inherited socket/pane context must never override the chosen server.
@@ -204,7 +216,7 @@ class HerdrAdapter:
             raise AdapterError("claude_foreground_pid_not_unique")
         return pids.pop()
 
-    def _binding(self, agent: dict) -> Binding:
+    def _binding(self, agent: dict, *, fresh: bool = False) -> Binding:
         terminal_id = agent.get("terminal_id")
         if not isinstance(terminal_id, str) or not terminal_id:
             raise AdapterError("terminal_identity_required")
@@ -213,7 +225,7 @@ class HerdrAdapter:
         pid = self._pid(agent["pane_id"], kind)
         if kind != "claude":
             # codex / agy: their own lock files (or the codex thread list) name the session; "pid" until there is one
-            info = self.native_info(kind, pid, agent.get("cwd"))
+            info = self.native_info(kind, pid, agent.get("cwd"), fresh=fresh)
             kind_, value = ("id", info["sessionId"]) if info else ("pid", str(pid))
             return Binding(self.session, agent["workspace_id"], agent["pane_id"], terminal_id, kind_, value, pid, kind)
         if (isinstance(native, dict) and native.get("agent") == "claude"
@@ -235,11 +247,11 @@ class HerdrAdapter:
 
     NATIVE_TTL = 15
 
-    def native_info(self, kind: str, pid: int, cwd: str = None) -> Optional[dict]:
+    def native_info(self, kind: str, pid: int, cwd: str = None, *, fresh: bool = False) -> Optional[dict]:
         key = (kind, pid)
         hit = self._native_cache.get(key)
         now = time.monotonic()
-        if hit and now - hit[0] < self.NATIVE_TTL:
+        if not fresh and hit and now - hit[0] < self.NATIVE_TTL:
             return hit[1]
         try:
             info = self.kind_resolver(kind, pid, cwd)
@@ -253,11 +265,11 @@ class HerdrAdapter:
     def bind(self, pane_id: str) -> Binding:
         return self._binding(self._agent(pane_id))
 
-    def _check(self, binding: Binding) -> dict:
+    def _check(self, binding: Binding, *, fresh: bool = False) -> dict:
         if binding.session != self.session or binding.workspace_id not in self.allowed:
             raise AdapterError("binding_outside_scope")
         agent = self._agent(binding.pane_id)
-        if self._binding(agent) != binding:
+        if self._binding(agent, fresh=fresh) != binding:
             raise AdapterError("agent_identity_changed")
         return agent
 
@@ -274,9 +286,12 @@ class HerdrAdapter:
         return self._call(["pane", "read", binding.pane_id, "--source", "visible", "--format", "ansi"], raw=True)
 
     def prompt(self, binding: Binding, text: str) -> dict:
-        if not isinstance(text, str) or not text.strip() or "\x00" in text:
-            raise AdapterError("invalid_prompt")
-        agent = self._check(binding)
+        try:
+            text = remote_agent.sanitize_terminal_text(text, action="prompt")
+        except ValueError as exc:
+            code = str(exc)
+            raise AdapterError("invalid_prompt" if code == "empty_text" else code) from None
+        agent = self._check(binding, fresh=True)
         if agent.get("agent_status") == "blocked":
             raise AdapterError("agent_blocked")
         if agent.get("agent_status") not in ("idle", "done", "working"):
@@ -286,8 +301,9 @@ class HerdrAdapter:
         # prompt submits Enter itself; NEVER append a second send-keys Enter.
         return self._call(["agent", "prompt", binding.pane_id, text])
 
-    def send_keys(self, binding: Binding, keys: Sequence[str], *, human: bool) -> dict:
-        # Sender authentication is the caller's job. Untrusted bots get no keys.
+    def send_keys(self, binding: Binding, keys: Sequence[str], *, human: bool,
+                  require_blocked: bool = False) -> dict:
+        # Sender authentication is the caller's job. Untrusted bots and unauthorized senders get no keys.
         if human is not True:
             raise AdapterError("human_input_required")
         if isinstance(keys, (str, bytes)) or not keys:
@@ -301,7 +317,21 @@ class HerdrAdapter:
             if key not in self.KEYS:
                 raise AdapterError("key_not_allowed")
             normalized.append(key)
-        self._check(binding)
+        agent = self._check(binding, fresh=True)
+        if require_blocked and agent.get("agent_status") != "blocked":
+            raise AdapterError("not_in_menu")
+        if require_blocked and len(normalized) > 1:
+            self._call(["agent", "send-keys", binding.pane_id] + normalized[:-1])
+            try:
+                agent_after = self._check(binding, fresh=True)
+            except AdapterError as exc:
+                raise AdapterError(f"delivery_unknown:{exc.code}") from None
+            if agent_after.get("agent_status") != "blocked":
+                raise AdapterError("delivery_unknown:left_menu_before_enter")
+            try:
+                return self._call(["agent", "send-keys", binding.pane_id, normalized[-1]])
+            except AdapterError as exc:
+                raise AdapterError(f"delivery_unknown:{exc.code}") from None
         return self._call(["agent", "send-keys", binding.pane_id] + normalized)
 
     def status(self, binding: Binding) -> str:
@@ -357,9 +387,10 @@ class HerdrAdapter:
                 pass
             sleep(0.5)
         code = "relaunch_failed"
+        safe_name = self._agent_name(name, binding.kind)
         for attempt in range(4):
             try:
-                result = self.run([self.executable, "agent", "start", self._target(name), "--kind", binding.kind,
+                result = self.run([self.executable, "agent", "start", safe_name, "--kind", binding.kind,
                                    "--pane", binding.pane_id, "--timeout", "60000", "--"] + args,
                                   capture_output=True, text=True, env=self._env(), timeout=90)
             except (subprocess.TimeoutExpired, OSError):
@@ -433,8 +464,8 @@ class HerdrAdapter:
         if not isinstance(pane, str) or not pane:
             raise AdapterError("tab_create_returned_no_pane")
         try:
-            result = self.run([self.executable, "agent", "start", self._target(name), "--kind", kind, "--pane",
-                               pane, "--timeout", "60000", "--"] + list(args), capture_output=True, text=True,
+            result = self.run([self.executable, "agent", "start", self._agent_name(name, kind), "--kind", kind,
+                               "--pane", pane, "--timeout", "60000", "--"] + list(args), capture_output=True, text=True,
                               env=self._env(), timeout=90)
         except (subprocess.TimeoutExpired, OSError):
             raise AdapterError("resume_unknown") from None
@@ -443,15 +474,28 @@ class HerdrAdapter:
         return {"pane": pane, "reused": reused}
 
     def type_text(self, binding: Binding, text: str, *, human: bool) -> dict:
-        """Literal text then Enter, for a custom answer inside a menu (`/type`). Humans only.
+        """Literal text then Enter, for a custom answer inside a menu (`/type`). Authorized owner only, blocked menu only.
 
-        agent prompt refuses blocked agents by design, so menus use pane send-text after the identity check.
+        agent prompt refuses blocked agents by design, so menus use pane send-text after the identity and menu checks.
         """
         if human is not True:
             raise AdapterError("human_input_required")
-        if not isinstance(text, str) or not text.strip() or "\x00" in text or "\n" in text:
-            raise AdapterError("invalid_prompt")
-        self._check(binding)
+        try:
+            text = remote_agent.sanitize_terminal_text(text, action="type")
+        except ValueError as exc:
+            code = str(exc)
+            raise AdapterError("invalid_prompt" if code == "empty_text" else code) from None
+        agent = self._check(binding, fresh=True)
+        if agent.get("agent_status") != "blocked":
+            raise AdapterError("not_in_menu")
         self._call(["pane", "send-text", binding.pane_id, text])
-        self._check(binding)
-        return self._call(["agent", "send-keys", binding.pane_id, "enter"])
+        try:
+            agent_after = self._check(binding, fresh=True)
+        except AdapterError as exc:
+            raise AdapterError(f"delivery_unknown:{exc.code}") from None
+        if agent_after.get("agent_status") != "blocked":
+            raise AdapterError("delivery_unknown:left_menu_before_enter")
+        try:
+            return self._call(["agent", "send-keys", binding.pane_id, "enter"])
+        except AdapterError as exc:
+            raise AdapterError(f"delivery_unknown:{exc.code}") from None

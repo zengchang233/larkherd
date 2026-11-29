@@ -126,6 +126,8 @@ class DmQuotes:
         self.hold, self.ack_after = hold, ack_after
         self.lock = threading.Lock()
         self.cards: List[dict] = []  # {"mid", "at", "text"}
+        self._closed = False
+        self._timers: list = []
 
     def read(self, mid: str) -> Optional[list]:
         try:
@@ -143,18 +145,45 @@ class DmQuotes:
             return
         text = message_text(items)
         with self.lock:
+            if self._closed:
+                return
             self.cards = [c for c in self.cards if self.clock() - c["at"] <= self.hold] + [
                 {"mid": mid, "at": self.clock(), "text": text, "merged": items[0].get("msg_type") == "merge_forward"}]
-        t = self.timer(self.ack_after, self._ack, args=(mid, prefix, title_of(text)))
-        t.daemon = True
-        t.start()
+            self._timers = [t for t in self._timers if isinstance(t, threading.Thread) and t.is_alive()]
+            t = self.timer(self.ack_after, self._ack, args=(mid, prefix, title_of(text)))
+            t.daemon = True
+            self._timers.append(t)
+            t.start()
 
     def _ack(self, mid, prefix, title):
         with self.lock:
-            if not any(c["mid"] == mid for c in self.cards):
-                return  # the user's words came with it
+            if self._closed or not any(c["mid"] == mid for c in self.cards):
+                return  # closed or the user's words came with it
         self.send(prefix + f"📎 收到转发的「{title}」。接着发文字说要做什么（也可以引用它回复），"
                            f"{int(self.hold // 60)} 分钟内的下一条文字会带上它。")
+
+    def stop_and_join(self, timeout: float = 10.0) -> bool:
+        ok = True
+        eff = 10.0 if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + eff
+        with self.lock:
+            self._closed = True
+            timers = list(self._timers)
+            for t in timers:
+                try:
+                    t.cancel()
+                except Exception:
+                    ok = False
+        cur = threading.current_thread()
+        for t in timers:
+            if isinstance(t, threading.Thread) and t is not cur and t.ident is not None:
+                try:
+                    t.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if t.is_alive():
+                        ok = False
+                except Exception:
+                    ok = False
+        return ok
 
     def take(self) -> List[dict]:
         with self.lock:

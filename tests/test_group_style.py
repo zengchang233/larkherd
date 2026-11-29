@@ -138,7 +138,9 @@ class Avatars(Base):
         self.assertEqual(len(tries), 2)
 
     def test_bundle_carries_the_icons_flat(self):
-        names, _ = server_deploy.bundle()
+        import server_bridge
+        _, manifest = server_bridge.render_config("cli_bb112233445566aa77", {"node7": "h7"}, with_manifest=True)
+        names, _ = server_deploy.bundle(frontdesk_manifest=manifest)
         for n in ("avatar_claude.png", "avatar_codex.png", "avatar_gemini.png"):
             self.assertIn(n, names)
 

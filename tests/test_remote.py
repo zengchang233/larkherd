@@ -1103,16 +1103,25 @@ class RemoteInputTests(RemoteGroupTests):
         return dict(self.msg("", at=False), message_type="image", message_id=mid)
 
     def test_files_inside_a_post_go_out_as_references(self):
-        # Newer Lark clients put a file sent with text into the post's "files" list
+        # Newer Lark clients put a file sent with text into the post's "files" list.
+        # Valid files go out as references; any refused attachment aborts delivery of the entire post.
         self.picture_setup()
         self.open_input()
         self.gm.image_refs = lambda mid: []
         ref = {"kind": "file", "message_id": "om_p", "file_key": "file_k", "index": 1, "name": "note.pdf",
                "ref": "lark-file:om_p:1"}
-        self.gm.post_files = lambda mid: ([ref], [{"index": 2, "name": "a.exe", "code": "file_refused:blocked"}])
+        self.gm.post_files = lambda mid: ([ref], [])
         self.gm.handle(dict(self.msg("这个文件里写了什么", mid="om_p"), message_type="post"))
         w = self.writes[-1]
         self.assertEqual([(f["message_id"], f["file_key"]) for f in w["files"]], [("om_p", "file_k")])
+        self.assertEqual(self.downloads, [])
+
+        # If a post contains any refused file (e.g. blocked executable), the whole post is refused with zero writes
+        self.writes.clear()
+        self.sent.clear()
+        self.gm.post_files = lambda mid: ([ref], [{"index": 2, "name": "a.exe", "code": "file_refused:blocked"}])
+        self.gm.handle(dict(self.msg("这个文件里写了什么", mid="om_p2"), message_type="post"))
+        self.assertEqual(self.writes, [])
         self.assertTrue(any("a.exe" in t and "没有交给会话" in t for t in self.sent))
         self.assertEqual(self.downloads, [])
 
@@ -1495,7 +1504,7 @@ class SetupScriptTests(unittest.TestCase):
         import remote_lark_setup as rls
         app = "cli_macbotapp00000001"
         self.assertIsNone(rls.check_shape("Abc123" * 5 + "xy", app))
-        for bad in ("", app, "pbpaste | ~/work/lark-cc-bridge/.venv/bin/python router/remote_lark_setup.py",
+        for bad in ("", app, "pbpaste | ~/lark-bridge/.venv/bin/python router/remote_lark_setup.py",
                     '{"ok": false, "reason": "lark_auth_failed:10014"}', "short"):
             self.assertIsNotNone(rls.check_shape(bad, app), bad)
 

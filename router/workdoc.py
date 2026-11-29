@@ -42,7 +42,7 @@ class WorkdocError(RuntimeError):
 
 
 def esc(text) -> str:
-    return html.escape(str(text or ""), quote=True).replace("\n", "<br/>")
+    return html.escape(common.redact(str(text or "")), quote=True).replace("\n", "<br/>")
 
 
 # ---------------------------------------------------------------- document model
@@ -245,11 +245,15 @@ def group_for(session: str) -> dict:
 
 
 def check_caller(session: str, caller=identity.calling_session, tty=None) -> None:
+    """Verify `--session` matches the calling session. The no-session TTY fallback guards only against
+    non-interactive background misuse, not OS authentication against malicious same-UID code."""
     info = caller()
     if info is None:
         if (sys.stdin.isatty() if tty is None else tty):
-            return  # a human in a terminal
-        raise WorkdocError("找不到调用它的 Claude 会话；--session 只能写自己的会话名")
+            return  # interactive terminal troubleshooting only (no agent ancestry)
+        raise WorkdocError("找不到调用它的会话；--session 只能写自己的会话名")
+    if info.get("role") == "unverified":
+        raise WorkdocError("无法核验调用会话身份；--session 只能写自己的会话名")
     names = identity.names_for(info, common.read_json(GROUPS, {}).get("groups", {}))
     if session not in names:
         raise WorkdocError(f"--session 只能写自己的会话名（你是：{'、'.join(sorted(names)) or '未命名会话'}）")
@@ -261,7 +265,8 @@ def retry_shares(st: dict, now=None) -> list:
     now = now or time.time()
     if not st.get("doc_id") or now - st.get("share_tried", 0) < 600:
         return []
-    want = [("openid", common.USER_OPEN_ID, "full_access"), ("openchat", st.get("chat_id"), "view")]
+    owner = common.load_server_owner(sync=True)
+    want = [("openid", owner, "full_access"), ("openchat", st.get("chat_id"), "view")]
     todo = [w for w in want if w[1] and (st.get("shares") or {}).get(w[0]) != "granted"]
     if not todo:
         return []
@@ -299,13 +304,13 @@ def refresh(session: str, st: dict, blocks=None) -> list:
     notes += card_notes
     if mid:
         st["card_message_id"] = mid
-    want = f"{session} · {st.get('title') or session}"[:60]
+    want = common.redact(f"{session} · {st.get('title') or session}")[:60]
     if st.get("group_name") != want:
         ok, _, err = common.api("PUT", f"/open-apis/im/v1/chats/{chat}", data={"name": want})
         if ok:
             st["group_name"] = want
         else:
-            notes.append(f"群名没改成（{err}）")
+            notes.append(f"群名没改成（{common.redact(str(err))}）")
     st["updated"] = int(time.time())
     save_state(session, st)
     return notes
@@ -324,14 +329,15 @@ def cmd_init(session: str, spec: dict) -> dict:
         args += ["--parent-token", folder]
     ok, payload, err = common.lark(args)
     doc = (((payload or {}).get("data") or {}).get("document") or {}) if ok else {}
-    st.update(doc_id=doc.get("document_id"), doc_url=doc.get("url"), title=spec["title"],
-              goal=spec.get("goal", ""), summary=spec.get("summary", ""), origin=spec.get("origin", ""),
-              status=spec.get("status", "进行中"), created=int(time.time()))
+    st.update(doc_id=doc.get("document_id"), doc_url=doc.get("url"), title=common.redact(str(spec["title"])),
+              goal=common.redact(str(spec.get("goal", ""))), summary=common.redact(str(spec.get("summary", ""))),
+              origin=common.redact(str(spec.get("origin", ""))), status=spec.get("status", "进行中"),
+              created=int(time.time()))
     notes = []
     if not st["doc_id"]:
         # Card-only mode: keep subtasks locally so the pinned card still shows progress.
-        st["doc_error"] = err or "no document_id in response"
-        st["tasks"] = [{"text": t, "done": False} for t in spec.get("tasks") or []]
+        st["doc_error"] = common.redact(str(err or "no document_id in response"))
+        st["tasks"] = [{"text": common.redact(str(t)), "done": False} for t in spec.get("tasks") or []]
         notes.append(f"工作文档没建成，先只维护卡片（{st['doc_error']}；需要应用权限 docx:document 或 "
                      "docx:document:create）")
         save_state(session, st)
@@ -339,7 +345,8 @@ def cmd_init(session: str, spec: dict) -> dict:
         return {"doc_url": None, "card_message_id": st.get("card_message_id"), "notes": notes}
     save_state(session, st)
     group = group_for(session)
-    for member_type, member_id, perm in (("openid", common.USER_OPEN_ID, "full_access"),
+    owner = common.load_server_owner(sync=True)
+    for member_type, member_id, perm in (("openid", owner, "full_access"),
                                          ("openchat", group.get("chat_id"), "view")):
         if not member_id:
             continue
@@ -371,16 +378,16 @@ def cmd_card(session: str, **fields) -> list:
     st = need_state(session)
     if fields.get("status") is not None and fields["status"] not in cards.STATUSES:
         raise WorkdocError(f"--status 只能是：{'、'.join(cards.STATUSES)}")
+    safe_fields = {k: (common.redact(str(v)) if k in ("goal", "summary", "origin", "title") else v)
+                   for k, v in fields.items() if v is not None}
     if not st.get("doc_id"):
-        st.update({k: v for k, v in fields.items() if v is not None})
+        st.update(safe_fields)
         save_state(session, st)
         return refresh(session, st)
-    changed_callout = any(fields.get(k) is not None for k in ("goal", "summary", "origin"))
+    changed_callout = any(safe_fields.get(k) is not None for k in ("goal", "summary", "origin"))
     old_title = st.get("title")
-    for k, v in fields.items():
-        if v is not None:
-            st[k] = v
-    if fields.get("status") is not None and fields["status"] not in cards.STATUSES:
+    st.update(safe_fields)
+    if safe_fields.get("status") is not None and safe_fields["status"] not in cards.STATUSES:
         raise WorkdocError(f"--status 只能是：{'、'.join(cards.STATUSES)}")
     blocks = fetch(st["doc_id"])
     if changed_callout:
@@ -391,10 +398,10 @@ def cmd_card(session: str, **fields) -> list:
             first = next((b for b in blocks if b["tag"] != "title" and b.get("id")), None)
             update(st["doc_id"], "block_insert_after", block_id="-1" if not first else first["id"],
                    content=callout(st))
-    if fields.get("title") and fields["title"] != old_title:
+    if safe_fields.get("title") and safe_fields["title"] != old_title:
         title = next((b for b in blocks if b["tag"] == "title"), None)
         if title and title.get("text"):
-            update(st["doc_id"], "str_replace", pattern=title["text"], content=esc(f"{session} · {fields['title']}"))
+            update(st["doc_id"], "str_replace", pattern=title["text"], content=esc(f"{session} · {safe_fields['title']}"))
     save_state(session, st)
     return refresh(session, st)
 
@@ -422,7 +429,7 @@ def cmd_task(session: str, action: str, value: str) -> list:
     if not st.get("doc_id"):
         tasks = st.setdefault("tasks", [])
         if action == "add":
-            tasks.append({"text": value, "done": False})
+            tasks.append({"text": common.redact(str(value)), "done": False})
         else:
             try:
                 idx = int(value) - 1
@@ -495,10 +502,10 @@ def cmd_show(session: str) -> dict:
         tasks = [{"text": t["text"], "done": is_done(t)} for t in tasks_of(fetch(st["doc_id"]))]
     else:
         tasks = st.get("tasks") or []
-    return {"doc_error": st.get("doc_error"), "doc_url": st.get("doc_url"), "chat_id": st.get("chat_id"), "title": st.get("title"),
-            "status": st.get("status"), "goal": st.get("goal"), "summary": st.get("summary"),
+    return common.redact_obj({"doc_error": st.get("doc_error"), "doc_url": st.get("doc_url"), "chat_id": st.get("chat_id"),
+            "title": st.get("title"), "status": st.get("status"), "goal": st.get("goal"), "summary": st.get("summary"),
             "card_message_id": st.get("card_message_id"), "shares": st.get("shares"),
-            "tasks": [f"{i + 1}. [{'x' if t['done'] else ' '}] {t['text']}" for i, t in enumerate(tasks)]}
+            "tasks": [f"{i + 1}. [{'x' if t['done'] else ' '}] {t['text']}" for i, t in enumerate(tasks)]})
 
 
 def main(argv=None) -> int:
@@ -588,9 +595,9 @@ def main(argv=None) -> int:
         else:
             out = cmd_show(a.session)
     except WorkdocError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error": common.redact(str(exc))}, ensure_ascii=False))
         return 1
-    print(json.dumps(dict(ok=True, **out), ensure_ascii=False, indent=1))
+    print(json.dumps(common.redact_obj(dict(ok=True, **out)), ensure_ascii=False, indent=1))
     return 0
 
 

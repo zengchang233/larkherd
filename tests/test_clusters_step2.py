@@ -52,65 +52,125 @@ class Tmp(unittest.TestCase):
 
 # ---------------------------------------------------------------------------------------------- P0-1: entrypoints
 class FixedEntrypointTests(Tmp):
-    def conn(self, spec_obj):
-        d = self.root / "conn1"
-        d.mkdir(parents=True)
-        if spec_obj is not None:
-            (d / "spec.json").write_text(json.dumps(spec_obj))
-        return d
+    def _write_leader(self, node="node7", epoch="node7:1:ok"):
+        import server_frontdesk_exec as sfx
+        relay.private_dir(self.root)
+        sfx.secure_write_atomic(
+            self.root / "leader.json",
+            (json.dumps({"version": 1, "node": node, "pid": os.getpid(), "epoch": epoch,
+                         "since": time.time(), "active": True}) + "\n").encode("utf-8"),
+            mode=0o600, check_parent_private=True,
+        )
+        relay.write_heartbeat(self.root, node, leader=True, bus="running")
+        return epoch
 
-    def relay(self, me="node7"):
-        return relay.Relay(self.root, me, gateways=GW, argv=lambda: ["AGENT"])
+    def _auth(self, me, spec_obj, *, hello=None, eof=True, body_len=0):
+        import access_gate
+        owned = {n: n for n in NODES}
+        owned.update({"ext1": "ext1-ssh", "ext2": "ext2-ssh"})
+
+        def _leader_ok(owner):
+            return relay._check_admission_leader(self.root, owner, me=me, now=time.time())
+
+        def _gate_paused(node):
+            return bool(relay.Gate(self.root, node).paused())
+
+        ok, dec, why = relay.authorize_request(
+            spec_obj, hello, body_len,
+            has_eof=eof, me=me,
+            nodes=NODES, gateways=GW, owned_hosts=owned,
+            frontdesk_node="node7",
+            leader_check_fn=_leader_ok,
+            gate_paused_fn=_gate_paused,
+            gate_cmd_fn=access_gate.command,
+        )
+        if not ok:
+            return {"ok": False, "reason": why}
+        kind = dec["kind"]
+        if kind == "agent":
+            argv, prefix = ["AGENT"], b""
+        elif kind == "ssh":
+            argv = remote.command(dec["spec"]["target"])
+            prefix = remote.payload((ROUTER / "remote_agent.py").read_bytes())
+        elif kind == "gate":
+            argv, prefix = dec["cmd"], b""
+        else:
+            argv, prefix = relay.entry_argv("frontdesk"), b""
+        return {"ok": True, "argv": argv, "prefix": prefix, "decision": dec, "reason": ""}
+
+    def _owner(self, epoch=None, node="node7"):
+        return {"node": node, "pid": os.getpid(), "epoch": epoch}
 
     def test_only_named_kinds_run_and_never_code_from_the_folder(self):
-        r = self.relay()
-        argv, _, prefix, why = r._argv(self.conn({"kind": "agent"}))
-        self.assertEqual((argv, prefix, why), (["AGENT"], b"", None))
-        for bad in (None, {"kind": "python", "code": "print(1)"}, {"kind": "ssh", "target": "evil-host"},
-                    {"kind": "gate", "op": "login"}):
-            import shutil
-            shutil.rmtree(self.root / "conn1", ignore_errors=True)
-            argv, _, _, why = r._argv(self.conn(bad))
-            self.assertIsNone(argv)
-            self.assertTrue(why)
+        res = self._auth(
+            "node7",
+            {"version": 1, "kind": "agent", "owner": self._owner(None)},
+            hello={"op": "hello", "mode": "probe", "label": "node7"},
+            eof=True,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["argv"], res["prefix"]), (["AGENT"], b""))
+        # Kind-only spec (no version/owner), unknown kinds, bad ssh targets, and bad gate ops all fail closed
+        for bad_spec, hello in (
+            ({"kind": "agent"}, {"op": "hello", "mode": "probe"}),
+            ({"version": 1, "kind": "python", "code": "print(1)", "owner": self._owner(None)}, None),
+            ({"version": 1, "kind": "ssh", "target": "evil-host", "owner": self._owner(None)},
+             {"op": "hello", "mode": "probe"}),
+            ({"version": 1, "kind": "gate", "op": "login", "owner": self._owner(None)}, None),
+        ):
+            r = self._auth("node7", bad_spec, hello=hello, eof=True)
+            self.assertFalse(r["ok"], bad_spec)
+            self.assertTrue(r["reason"])
 
     def test_ssh_only_to_this_gateways_hosts_with_its_own_agent_copy(self):
-        argv, _, prefix, why = self.relay("node7")._argv(self.conn({"kind": "ssh", "target": "ext2-ssh"}))
-        self.assertIsNone(why)
-        self.assertEqual(argv, remote.command("ext2-ssh"))
-        self.assertEqual(prefix, remote.payload((ROUTER / "remote_agent.py").read_bytes()))
-        import shutil
-        shutil.rmtree(self.root / "conn1")
-        _, _, _, why = self.relay("node8")._argv(self.conn({"kind": "ssh", "target": "ext2-ssh"}))
-        self.assertEqual(why, "target_not_reached_from_here")
+        probe = {"op": "hello", "mode": "probe", "label": "ext2"}
+        res = self._auth("node7", {"version": 1, "kind": "ssh", "target": "ext2-ssh", "owner": self._owner(None)},
+                         hello=probe, eof=True)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["argv"], remote.command("ext2-ssh"))
+        self.assertEqual(res["prefix"], remote.payload((ROUTER / "remote_agent.py").read_bytes()))
+        denied = self._auth("node8", {"version": 1, "kind": "ssh", "target": "ext2-ssh", "owner": self._owner(None)},
+                            hello=probe, eof=True)
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["reason"], "target_not_reached_from_here")
 
     def test_gate_only_the_configured_status_and_renew_commands(self):
-        r = self.relay("node7")
-        argv, _, _, why = r._argv(self.conn({"kind": "gate", "op": "renew"}))
-        self.assertEqual(argv, ["gatectl", "renew"])  # from this node's config.ACCESS_GATE, never the request
-        import shutil
-        shutil.rmtree(self.root / "conn1")
-        _, _, _, why = r._argv(self.conn({"kind": "gate", "op": "renew", "args": ["--wait"], "cmd": ["sh"]}))
-        self.assertIsNone(why)
-        shutil.rmtree(self.root / "conn1")
-        _, _, _, why = r._argv(self.conn({"kind": "gate", "op": "login"}))
-        self.assertEqual(why, "gate_command_not_allowed")
-        shutil.rmtree(self.root / "conn1")
+        ep = self._write_leader("node7")
+        # Gate renewal without epoch fails closed
+        no_ep = self._auth("node7", {"version": 1, "kind": "gate", "op": "renew", "owner": self._owner(None)},
+                           hello=None, eof=True)
+        self.assertFalse(no_ep["ok"])
+        # Valid epoch-bearing renew runs configured gatectl command
+        ok = self._auth("node7", {"version": 1, "kind": "gate", "op": "renew", "owner": self._owner(ep)},
+                        hello=None, eof=True)
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["argv"], ["gatectl", "renew"])
+        # Extra args/cmd fields in spec.json must now be REJECTED
+        extra = self._auth("node7", {"version": 1, "kind": "gate", "op": "renew", "args": ["--wait"], "cmd": ["sh"],
+                                     "owner": self._owner(ep)}, hello=None, eof=True)
+        self.assertFalse(extra["ok"])
+        # Disallowed gate op rejected
+        bad_op = self._auth("node7", {"version": 1, "kind": "gate", "op": "login", "owner": self._owner(ep)},
+                            hello=None, eof=True)
+        self.assertFalse(bad_op["ok"])
         import config
         with patch.object(config, "ACCESS_GATE", {}):  # no gate configured: nothing to run
-            _, _, _, why = r._argv(self.conn({"kind": "gate", "op": "renew"}))
-        self.assertEqual(why, "gate_command_not_allowed")
+            no_cfg = self._auth("node7", {"version": 1, "kind": "gate", "op": "renew", "owner": self._owner(ep)},
+                                hello=None, eof=True)
+        self.assertFalse(no_cfg["ok"])
+        self.assertEqual(no_cfg["reason"], "gate_command_not_allowed")
 
     def test_stale_leader_epoch_and_paused_gateway_are_refused(self):
-        relay.private_dir(self.root)
-        relay.write_atomic(self.root / "leader.json", json.dumps({"epoch": "node8:2:3"}).encode())
-        _, _, _, why = self.relay()._argv(self.conn({"kind": "agent", "owner": {"epoch": "node7:1:1"}}))
-        self.assertEqual(why, "stale_leader")
-        import shutil
-        shutil.rmtree(self.root / "conn1")
+        self._write_leader("node8", epoch="node8:2:3")
+        stale = self._auth("node7", {"version": 1, "kind": "agent", "owner": self._owner("node7:1:1")},
+                           hello={"op": "hello", "mode": "probe", "label": "node7"}, eof=True)
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["reason"], "stale_leader")
         relay.Gate(self.root, "node7").pause("renew_required", "gatectl: renewal required: run gatectl renew")
-        _, _, _, why = self.relay()._argv(self.conn({"kind": "ssh", "target": "ext1-ssh"}))
-        self.assertEqual(why, "gateway_paused")
+        paused = self._auth("node7", {"version": 1, "kind": "ssh", "target": "ext1-ssh", "owner": self._owner(None)},
+                            hello={"op": "hello", "mode": "probe", "label": "ext1"}, eof=True)
+        self.assertFalse(paused["ok"])
+        self.assertEqual(paused["reason"], "gateway_paused")
 
     def test_callers_payload_is_stripped_unknown_payload_refused(self):
         known = relay.known_payloads()
@@ -134,8 +194,16 @@ class FixedEntrypointTests(Tmp):
             calls.append((argv, kw["input"]))
             return subprocess.CompletedProcess(argv, 0, b"ok", b"")
         t = relay.Transport(self.root, "node8", NODES, gateways=GW, local_run=local_run)
-        t.run(remote.command("node8"), input=remote.payload(b"# the agent before this deploy") + b'{"op":"hello"}\n')
-        self.assertEqual(calls[0], (relay.entry_argv("agent"), b'{"op":"hello"}\n'))
+        # Missing explicit mode fails closed (no protocol downgrade)
+        res_bad = t.run(remote.command("node8"), input=remote.payload(b"# old") + b'{"op":"hello"}\n')
+        self.assertEqual(res_bad.returncode, 125)
+        self.assertEqual(calls, [])
+        # Valid typed request after stripping old payload succeeds
+        probe = b'{"op":"hello","mode":"probe","label":"node8"}\n'
+        res_ok = t.run(remote.command("node8"), input=remote.payload(b"# the agent before this deploy") + probe)
+        self.assertEqual(res_ok.returncode, 0)
+        self.assertEqual(calls[0][0], relay.entry_argv("agent"))
+        self.assertEqual(json.loads(calls[0][1].decode("utf-8")), {"op": "hello", "mode": "probe", "label": "node8"})
 
     def test_route_names_only_the_agent_or_ssh_through_the_gateway(self):
         self.assertEqual(relay.route(remote.command("node8"), NODES, GW), ("agent", "node8", None))
@@ -178,10 +246,11 @@ class GateTests(Tmp):
             calls.append(argv)
             return subprocess.CompletedProcess(argv, 255, b"", (self.LINE + "\n").encode())
         t = relay.Transport(self.root, "node7", NODES, gateways=GW, local_run=local_run)
-        res = t.run(remote.command("ext1-ssh"), input=b"x", timeout=5)
+        probe = b'{"op":"hello","mode":"probe"}\n'
+        res = t.run(remote.command("ext1-ssh"), input=probe, timeout=5)
         self.assertEqual(len(calls), 1)
         self.assertEqual(relay.Gate(self.root, "node7").paused(), "approval_required")
-        res = t.run(remote.command("ext2-ssh"), input=b"x", timeout=5)
+        res = t.run(remote.command("ext2-ssh"), input=probe, timeout=5)
         self.assertEqual(len(calls), 1)  # nothing started: no new approval request
         self.assertEqual(res.returncode, 125)
         self.assertIsNone(remote.classify(res.returncode, res.stderr.decode())[0])
@@ -668,15 +737,41 @@ class ClustersHashTests(Tmp):
 
 class QueuedTurnsTests(Tmp):
     def test_accepted_turns_are_on_disk_until_they_start(self):
-        leader = sb.Leader.__new__(sb.Leader)
-        leader.state, leader.seen, leader.lock = {}, [], threading.Lock()
-        import queue
-        leader.turns, leader.desk = queue.Queue(), None
+        import server_frontdesk_exec as sfx
+        lb = self.home / ".config" / "lark-bridge"
+        lb.mkdir(parents=True, exist_ok=True)
+        os.chmod(lb, 0o700)
+        sfx.secure_write_atomic(
+            lb / "server-owner.json",
+            (json.dumps({"version": 1, "open_id": "ou_me", "chat_id": "oc_dm", "paired_at": 1000}) + "\n").encode(),
+            mode=0o600, check_parent_private=True,
+        )
+        stop = threading.Event()
+        state_file = self.home / "state.json"
+        leader = sb.Leader(
+            "node7", NODES, self.root, stop=stop, transport=None, log=lambda m: None, home=self.home,
+            state_path=state_file,
+            groups_store=self.home / "groups.json",
+            remote_state_path=self.home / "remote_state.json",
+            style_state_path=self.home / "group_style.json",
+        )
         leader.say = leader.say_fd = lambda *a, **k: None
-        with patch.object(sb, "STATE", self.home / "state.json"):
-            leader.enqueue("帮我做事", "om_1")
-            on_disk = json.loads((self.home / "state.json").read_text())
-        self.assertEqual(on_disk["queued"][0]["mid"], "om_1")
+        leader.claim()
+        try:
+            self.assertTrue(leader.enqueue("帮我做事", "om_1"))
+            on_disk = json.loads(state_file.read_text())
+            self.assertEqual(on_disk["queued"][0]["mid"], "om_1")
+            # Supersede epoch: subsequent enqueue must fail without mutating disk
+            sfx.secure_write_atomic(
+                self.root / "leader.json",
+                (json.dumps({"version": 1, "node": "node8", "pid": os.getpid(), "epoch": "node8:9:other",
+                             "since": time.time(), "active": True}) + "\n").encode("utf-8"),
+                mode=0o600, check_parent_private=True,
+            )
+            self.assertFalse(leader.enqueue("过期任务", "om_2"))
+            self.assertEqual(len(json.loads(state_file.read_text())["queued"]), 1)
+        finally:
+            leader.quiesce()
 
 
 if __name__ == "__main__":

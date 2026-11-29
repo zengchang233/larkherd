@@ -90,14 +90,14 @@ def ask(req, files, rid, transport=None, send_image=None) -> dict:
     if files and not exit_ and row.get("input"):  # closed input: the dispatch is refused anyway, keep the files here
         placed, why = place(host, files, rid, transport)
         if why:
-            return {"ok": False, "reason": "files_not_placed:" + why}
+            return {"ok": False, "reason": "files_not_placed:" + common.redact(str(why))}
         note = "\n\n" + attachments.remote_note_head(placed, "用户") + "\n" + "\n".join(
             ra.attachment_line(e["path"], e.get("kind") or "image", e.get("name"), e.get("size")) for e in placed)
     try:
         path = askmod.submit(SENDER, to, (text + note) if text or note else text, bool(req.get("info")),
                              kind="frontdesk", quote=req.get("quote"), exit=exit_)
     except ValueError as exc:
-        return {"ok": False, "reason": f"bad_ask:{exc}"}
+        return {"ok": False, "reason": f"bad_ask:{common.redact(str(exc))}"}
     outcome = askmod.wait_outcome(path, ASK_WAIT if not exit_ else 60)
     out = {"ok": outcome in ("delivered", "posted", "exited") or outcome is None, "request": path.name,
            "outcome": outcome or "queued (the server bridge has not finished it yet)", "host": host}
@@ -238,4 +238,5 @@ def spawn(req, files) -> dict:
             continue
         if isinstance(out, dict):
             return out
-    return {"ok": False, "reason": "spawn_no_answer", "rc": res.returncode, "err": (res.stderr or "")[-300:]}
+    return {"ok": False, "reason": "spawn_no_answer", "rc": res.returncode,
+            "err": common.redact((res.stderr or "").strip())[-300:]}

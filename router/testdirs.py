@@ -54,13 +54,17 @@ def is_test_path(path: str, remote_host: bool = False) -> bool:
 
 
 def one_shot(host: str, req: dict, run=None, timeout: int = 60) -> dict:
-    """Run one test-folder request with the remote agent on a host (same ssh path as everything else; on the
-    server the shared-folder relay, remote.default_run)."""
+    """Run one agent request on a host (ssh on Mac; shared-folder relay on server via remote.default_run).
+    For mode='spawn', req['label'] is the tab title and the route host label travels in 'host_label'."""
     target = remote.hosts().get(host)
     if not target:
         return {"ok": False, "reason": f"unknown_host:{host}"}
     run = run or remote.default_run()
-    body = remote.payload() + (json.dumps(dict(req, op="hello", label=host)) + "\n").encode()
+    if req.get("mode") == "spawn":
+        payload_obj = dict(req, op="hello", host_label=host)
+    else:
+        payload_obj = dict(req, op="hello", label=host)
+    body = remote.payload() + (json.dumps(payload_obj) + "\n").encode()
     try:
         res = run(remote.command(target), input=body, capture_output=True, timeout=timeout, start_new_session=remote.SSH_OWN_SESSION)
     except subprocess.TimeoutExpired:
