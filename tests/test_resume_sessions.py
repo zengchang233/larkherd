@@ -564,10 +564,12 @@ class MacDeskTests(unittest.TestCase):
             self.assertEqual((out["spawned"], out["kind"], out["host"]), (("t", "go"), "codex", "hx"))
 
     def test_refusals_come_back_redacted_and_never_as_a_new_session(self):
+        long_msg = "拒绝自动恢复（unsupported_flag:--allowedTools）：" + ("x" * 350) + " HF_TOKEN=hf_secret_value_123"
         with patch.object(server_macdesk, "_owned", return_value=True), \
-                patch.object(ss, "resume", side_effect=ss.ResumeRefused("没找到 HF_TOKEN=hf_secret_value_123")):
+                patch.object(ss, "resume", side_effect=ss.ResumeRefused(long_msg)):
             out = server_macdesk.handle({"request": {"kind": "resume", "host": "hx", "resume": "x"}})
         self.assertEqual((out["ok"], out["resumed"], out["reason"]), (False, False, "resume_refused"))
+        self.assertIn("unsupported_flag:--allowedTools", out["err"])
         self.assertNotIn("hf_secret_value_123", out["err"])
         with patch.object(server_macdesk, "_owned", return_value=False):
             for kind in ("resume", "history"):
@@ -622,6 +624,42 @@ class CommandLineTests(unittest.TestCase):
                     patch.object(ss, "resume", side_effect=AssertionError), contextlib.redirect_stdout(buf):
                 self.assertEqual(ss.main(argv), 2)
             self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+    def test_stdin_json_edge_cases_including_resume_recursion_oversize_and_history_conflict(self):
+        # 1) Deeply nested JSON triggering RecursionError -> clean exit 2 stdin_json_invalid (no traceback)
+        buf = io.StringIO()
+        with patch("sys.stdin", io.StringIO("[" * 5000 + "]" * 5000)), \
+                patch.object(ss.json, "loads", side_effect=RecursionError("max depth")), \
+                contextlib.redirect_stdout(buf):
+            rc = ss.main(["--stdin-json"])
+        self.assertEqual((rc, json.loads(buf.getvalue().strip())), (2, {"ok": False, "error": "stdin_json_invalid"}))
+        # 1b) Valid JSON array (non-object) -> clean exit 2 stdin_json_not_object
+        with patch("sys.stdin", io.StringIO("[1, 2, 3]")):
+            rc, out = self.run_main(["--stdin-json"])
+        self.assertEqual((rc, out), (2, {"ok": False, "error": "stdin_json_not_object"}))
+        # 2) Oversize stdin payload -> clean exit 2 stdin_json_too_large
+        huge = json.dumps({"title": "t", "task": "a" * (ss.STDIN_JSON_MAX_BYTES + 32)})
+        with patch("sys.stdin", io.StringIO(huge)):
+            rc, out = self.run_main(["--stdin-json"])
+        self.assertEqual((rc, out), (2, {"ok": False, "error": "stdin_json_too_large"}))
+        # 3) Non-string field -> clean exit 2
+        with patch("sys.stdin", io.StringIO(json.dumps({"title": 123, "task": "x"}))):
+            rc, out = self.run_main(["--stdin-json"])
+        self.assertEqual((rc, out), (2, {"ok": False, "error": "stdin_json_bad_title"}))
+        # 4) --stdin-json + --history rejected
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            ss.main(["--history", "--stdin-json"])
+        # 5) resume via --stdin-json works cleanly and rejects forbidden combinations (name/cwd/kind)
+        with patch("sys.stdin", io.StringIO(json.dumps({"resume": SID, "task": "go"}))), \
+                patch.object(ss, "resume", return_value={"ok": True, "resumed": True}) as rm:
+            rc, out = self.run_main(["--stdin-json"])
+        self.assertEqual((rc, out), (0, {"ok": True, "resumed": True}))
+        self.assertEqual(rm.call_args[0][0], SID)
+        for bad_extra in ({"name": "x"}, {"cwd": "/tmp"}, {"kind": "codex"}):
+            with self.subTest(bad_extra=bad_extra), \
+                    patch("sys.stdin", io.StringIO(json.dumps({"resume": SID, **bad_extra}))), \
+                    self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                ss.main(["--stdin-json"])
 
 
 if __name__ == "__main__":

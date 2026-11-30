@@ -1998,7 +1998,7 @@ class GroupManager:
             state, model, effort = transcript_state(g.get("transcript"), kind=kind)
             if state == "exited" or self._held(g, sid):
                 continue
-            args, reasons = resume_args(g, sid, model, effort)
+            args, reasons = resume_args(g, sid, fallback_model=model, fallback_effort=effort)
             if args is None:
                 refused.append((key, g, reasons))
             else:
@@ -2083,7 +2083,8 @@ class GroupManager:
                         self.save()
                     skip_item = True
                 else:
-                    args, reasons = resume_args(g, queued_sid, queued_model, queued_effort)
+                    args, reasons = resume_args(g, queued_sid, fallback_model=queued_model,
+                                                fallback_effort=queued_effort)
                     if args is None:
                         g.pop("restarting", None)
                         g.pop("restarting_reason", None)
@@ -3680,10 +3681,12 @@ def _provenance_matches(prov, kind: str, perm_info: dict, sid: Optional[str] = N
     return True
 
 
-def resume_args(g, sid, model=None, effort=None):
+def resume_args(g, sid, model=None, effort=None, *, fallback_model=None, fallback_effort=None):
     """Conservative automatic-resume argument builder.
     Returns (args_list, []) ONLY when complete validated permission evidence exists, or (None, [reason_code])
-    to refuse automatic resume without ever silently escalating to bypass."""
+    to refuse automatic resume without ever silently escalating to bypass.
+    Explicit `model`/`effort` strictly override recorded start flags (refusing invalid values);
+    `fallback_model`/`fallback_effort` only fill in when start_argv omitted them and never refuse."""
     if not isinstance(g, dict):
         return None, ["invalid_group"]
     kind = g.get("kind") or "claude"
@@ -3715,10 +3718,15 @@ def resume_args(g, sid, model=None, effort=None):
         if not resolved:
             return None, ["invalid_model"]
         eff_model = resolved
-    elif not eff_model and g.get("model_seen"):
-        cand = remote_agent.resolve_model(g["model_seen"]) if kind == "claude" else remote_agent.kind_resolve_model(kind, g["model_seen"])
-        if cand:
-            eff_model = cand
+    elif not eff_model:
+        for cand_raw in (fallback_model, g.get("model_seen")):
+            if not cand_raw:
+                continue
+            cand = (remote_agent.resolve_model(cand_raw) if kind == "claude"
+                    else remote_agent.kind_resolve_model(kind, cand_raw))
+            if cand:
+                eff_model = cand
+                break
 
     eff_effort = perm_info["effort"]
     valid_efforts = remote_agent.EFFORTS if kind == "claude" else remote_agent.kind_efforts(kind, eff_model)
@@ -3726,8 +3734,11 @@ def resume_args(g, sid, model=None, effort=None):
         if effort not in valid_efforts:
             return None, ["invalid_effort"]
         eff_effort = effort
-    elif not eff_effort and g.get("effort_seen") in valid_efforts:
-        eff_effort = g["effort_seen"]
+    elif not eff_effort:
+        for cand_eff in (fallback_effort, g.get("effort_seen")):
+            if cand_eff in valid_efforts:
+                eff_effort = cand_eff
+                break
 
     if kind == "claude":
         out = []

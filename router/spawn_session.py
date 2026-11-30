@@ -608,7 +608,7 @@ def _read_stdin_json(stream=None) -> dict:
             raise ValueError("stdin_json_too_large")
     try:
         obj = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError("stdin_json_invalid") from None
     if not isinstance(obj, dict):
         raise ValueError("stdin_json_not_object")

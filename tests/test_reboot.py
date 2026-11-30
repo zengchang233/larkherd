@@ -47,6 +47,25 @@ class TranscriptStateTests(unittest.TestCase):
                                              "claude-sonnet-5-5", "首个提示"]}
         self.assertEqual(groups.resume_args(g, "S"), (["-n", "alpha", "--dangerously-skip-permissions", "--resume", "S",
                                                        "--model", "claude-sonnet-5-5"], []))
+        # fallback_model / fallback_effort never override recorded start_argv flags and never refuse on unknown values
+        g_1m = {"name": "alpha", "start_argv": ["claude", "-n", "alpha", "--dangerously-skip-permissions",
+                                                "--model", "claude-fable-5-2[1m]", "--effort", "high"]}
+        self.assertEqual(
+            groups.resume_args(g_1m, "S", fallback_model="claude-fable-5-2", fallback_effort="bogus"),
+            (["-n", "alpha", "--dangerously-skip-permissions", "--resume", "S",
+              "--model", "claude-fable-5-2[1m]", "--effort", "high"], []),
+        )
+        # When start_argv omits --model/--effort, valid fallback fills in; invalid fallback is ignored cleanly
+        g_nomod = {"name": "alpha", "start_argv": ["claude", "-n", "alpha", "--dangerously-skip-permissions"]}
+        self.assertEqual(
+            groups.resume_args(g_nomod, "S", fallback_model="claude-fable-5-2", fallback_effort="medium"),
+            (["-n", "alpha", "--dangerously-skip-permissions", "--resume", "S",
+              "--model", "claude-fable-5-2", "--effort", "medium"], []),
+        )
+        self.assertEqual(
+            groups.resume_args(g_nomod, "S", fallback_model="unrecognized-future-model", fallback_effort="bogus"),
+            (["-n", "alpha", "--dangerously-skip-permissions", "--resume", "S"], []),
+        )
         g["start_argv"] = ["claude", "--add-dir", "/x"]
         args, reasons = groups.resume_args(g, "S", "claude-opus-5-5", "xhigh")
         self.assertIsNone(args)
@@ -111,6 +130,18 @@ class RebootResumeTests(ResumeBase):
         self.assertTrue(any("接回了 1 个会话：alpha" in t for t in self.dms()))
         self.gm.sync(force=True)  # once per boot
         self.assertEqual(len(self.resumed), 1)
+
+    def test_reboot_keeps_recorded_start_model_even_when_transcript_reports_different_or_unknown_id(self):
+        self.prep()
+        self.g["start_argv"] = ["claude", "-n", "alpha", "--dangerously-skip-permissions",
+                                "--model", "claude-fable-5-2[1m]", "--effort", "xhigh"]
+        self.write({"type": "user", "message": {"content": "长任务"}},
+                   {"type": "assistant", "effort": "bogus_level",
+                    "message": {"model": "future-unrecognized-id", "content": []}})
+        self.reboot()
+        self.assertEqual(self.resumed, [("w1", self.tmp.name, "alpha",
+                                         ["-n", "alpha", "--dangerously-skip-permissions", "--resume", "sid-1",
+                                          "--model", "claude-fable-5-2[1m]", "--effort", "xhigh"], "alpha · 写报告")])
 
     def test_first_run_and_sessions_already_gone_are_left_alone(self):
         self.prep()

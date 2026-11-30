@@ -454,7 +454,7 @@ def spawn(req, files, resume=False) -> dict:
                            effort=_text(req, "effort"), kind=_text(req, "agent") or "claude", host=host)
     except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
         out = {"ok": False, "reason": "resume_refused" if resume else "spawn_failed",
-               "err": common.redact(str(exc) or type(exc).__name__)[-300:]}
+               "err": common.redact(str(exc) or type(exc).__name__)[:300]}
         if resume:
             out["resumed"] = False
     return out
