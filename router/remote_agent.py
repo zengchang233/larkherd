@@ -2563,12 +2563,64 @@ def validate_spawn_args(kind, name, args):
     return False, None, "bad_spawn_kind"
 
 
-def spawn_herdr(home, req, run=subprocess.run, sleep=time.sleep):
+def resume_transcript(kind, home, cwd, sid):
+    """This host's own record of a session (what claude --resume / codex resume / agy --conversation read), or None."""
+    if kind == "claude":
+        path = os.path.join(home, ".claude", "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd), sid + ".jsonl")
+    else:
+        path = kind_transcript(kind, home, sid)
+    return path if path and os.path.isfile(path) and os.path.getsize(path) > 0 else None
+
+
+def resume_held(kind, sid, home, proc="/proc", run=subprocess.run, agent=None):
+    """Some process of this user already runs this session, or names its id on its command line (never two
+    writers). True when it cannot be told."""
+    try:
+        if kind in ("codex", "agy") and session_held(kind, sid, home, proc, run):
+            return True
+        if kind == "claude" and agent is not None:
+            found = discover(agent.sessions_dir(), agent.domain, agent.uid, all_panes(run, agent.proc), agent.proc,
+                             rdev=getattr(agent, "rdev", None))[0]
+            if any(r.get("sid") == sid for r in found):
+                return True
+        uid, me, names = os.getuid(), os.getpid(), os.listdir(proc)
+    except Exception:
+        return True
+    needle = sid.encode()
+    for p in names:
+        if not p.isdigit() or int(p) == me:
+            continue
+        try:
+            if os.stat(os.path.join(proc, p)).st_uid != uid:
+                continue
+            with open(os.path.join(proc, p, "cmdline"), "rb") as f:
+                if needle in f.read():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def with_resume(kind, args, sid):
+    """Start flags -> the same flags taking up session `sid` again."""
+    if kind == "codex":
+        return ["resume", sid] + list(args)
+    if kind == "agy":
+        return list(args) + ["--conversation=" + sid]
+    return list(args) + ["--resume", sid]
+
+
+def spawn_herdr(home, req, run=subprocess.run, sleep=time.sleep, agent=None):
     """A new Claude / codex / agy session in a new tab of this host's herdr, at the user's request through the front
-    desk (spawn_session.py --host). Its folder-trust question, if any, is answered Yes for that very folder only."""
+    desk (spawn_session.py --host). Its folder-trust question, if any, is answered Yes for that very folder only.
+    With "resume": <session id> it is that closed session taken up again in its folder (spawn_session.py --resume):
+    refused unless this host has its record and nothing here holds the id; "resumed" in the answer confirms it."""
     kind, name, label, args = req.get("kind"), req.get("name"), req.get("label"), req.get("args")
     if (kind not in AGENT_KINDS or not isinstance(name, str) or not _NAME.match(name) or not isinstance(label, str)
             or not label.strip() or len(label) > 60 or not 1 <= _utf8_len(label) <= 240 or _has_any_ctrl(label)):
+        return {"ok": False, "reason": "bad_request"}
+    sid = req.get("resume")
+    if sid is not None and (not isinstance(sid, str) or not _SID.match(sid)):
         return {"ok": False, "reason": "bad_request"}
     cwd_raw = req.get("cwd")
     if cwd_raw is None:
@@ -2589,6 +2641,12 @@ def spawn_herdr(home, req, run=subprocess.run, sleep=time.sleep):
         return {"ok": False, "reason": "no_such_folder", "cwd": cwd}
     if not (shutil.which(kind) or os.access(os.path.join(home, ".local", "bin", kind), os.X_OK)):
         return {"ok": False, "reason": "not_installed:" + kind}
+    if sid is not None:
+        if not resume_transcript(kind, home, cwd, sid):
+            return {"ok": False, "reason": "no_history", "cwd": cwd}
+        if resume_held(kind, sid, home, run=run, agent=agent):
+            return {"ok": False, "reason": "session_held"}
+        rebuilt_args = with_resume(kind, rebuilt_args, sid)
     listing, err = _herdr_err(["workspace", "list"], run)
     if err:
         return {"ok": False, "reason": "herdr:" + err}
@@ -2601,6 +2659,8 @@ def spawn_herdr(home, req, run=subprocess.run, sleep=time.sleep):
     if err or not pane:
         return {"ok": False, "reason": "tab_create:" + (err or "no_pane")}
     out = {"ok": True, "pane": pane, "workspace": spaces[0], "cwd": cwd, "trusted": False}
+    if sid is not None:
+        out["resumed"] = sid
     _, err = _herdr_err(["agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "60000", "--"] + rebuilt_args,
                         run, timeout=90)
     if err and err != "agent_not_ready":
@@ -4358,7 +4418,7 @@ def main(stream=None):
         return
     if mode == "spawn":  # spawn_session.py --host: a new session in this host's herdr
         try:
-            result = spawn_herdr(agent.home, hello)
+            result = spawn_herdr(agent.home, hello, agent=agent)
         except Exception as exc:
             result = {"ok": False, "reason": "agent_error:" + type(exc).__name__}
         agent.emit(dict(result, ev="result"))

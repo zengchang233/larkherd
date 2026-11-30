@@ -158,6 +158,8 @@ Please install and configure larkherd for me.
 | `/model` | Views or safely reopens the session with the same session ID to switch models (owner only, no `@` needed) |
 | `/exit` | Gracefully exits the session (waits up to 20 seconds) and dissolves the group (owner only, no `@` needed) |
 
+To pick up a session you already closed, just DM the front desk, e.g. 「把上次关掉的那个……接着做」 (continue the one I closed last time). The front desk takes it up again under its original session ID in a new group, with the session's own context intact; when it is not sure which one you mean, it lists the candidates for you to confirm first (see [guide 4.2](docs/usage.md#42-spawn_sessionpy新开会话接回已关闭的旧会话)).
+
 For the full command reference, card rules, and session tools, see [Daily usage and session tools guide](docs/usage.md).
 
 ## Terms and placeholders

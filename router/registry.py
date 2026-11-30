@@ -61,3 +61,27 @@ def upsert(name: str, directory: str = "", doing: str = "", path: Path = None) -
         if not done:
             out.append(" | ".join([name, directory, doing, stamp]))
         Path(path).write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+EXIT_NOTES = ("已退出，群已解散", "已退出（群未能解散）")
+
+
+def task_of(doing: str) -> str:
+    """The task a registry line describes, without the note the bridge adds when the session exits."""
+    text = str(doing or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for note in EXIT_NOTES:
+            if text == note:
+                return ""
+            if text.endswith(f"（{note}）"):
+                text, changed = text[:-len(note) - 2].rstrip(), True
+    return text
+
+
+def exit_doing(doing: str, dissolved: bool) -> str:
+    """The line's new `doing` once the session exited: its task kept, the exit noted after it."""
+    note = EXIT_NOTES[0] if dissolved else EXIT_NOTES[1]
+    task = task_of(doing)
+    return f"{task}（{note}）" if task else note

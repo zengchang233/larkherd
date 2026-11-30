@@ -9,6 +9,8 @@ new bot cannot read that chat): local copies only, the usual caps, checked by sh
   request({"kind": "ask", "to": "host-b/x", "text": ..., "quote": ..., "info": False, "exit": False}, files=[...])
   request({"kind": "spawn", "host": "host-a", "agent": "codex", "title": ..., "task": ..., "quote": ...})
   request({"kind": "sessions"})
+  request({"kind": "history", "host": "host-a", "query": ..., "limit": 20})      closed sessions that can be resumed
+  request({"kind": "resume", "host": "host-a", "resume": <session id or old name>, "title": ..., "task": ...})
 """
 import json
 import subprocess
@@ -20,7 +22,7 @@ import common
 import filepush
 import remote
 
-TIMEOUT = {"ask": 120, "spawn": 300, "sessions": 60}
+TIMEOUT = {"ask": 120, "spawn": 300, "resume": 300, "sessions": 60, "history": 60}
 
 
 def owned_by_server(target: str) -> bool:

@@ -57,6 +57,10 @@ def handle(payload: dict, transport=None, send_image=None) -> dict:
         return ask(req, files, payload.get("rid") or "x", transport, send_image)
     if kind == "spawn":
         return spawn(req, files)
+    if kind == "resume":
+        return spawn(req, files, resume=True)
+    if kind == "history":
+        return history(req)
     return {"ok": False, "reason": "bad_kind"}
 
 
@@ -215,28 +219,46 @@ def _send_image(chat, path):
     return False, (m.group(1) if m else err[-200:])
 
 
-def spawn(req, files) -> dict:
+def _text(req, key):
+    v = req.get(key)
+    return str(v) if isinstance(v, (str, int)) and str(v) else None
+
+
+def spawn(req, files, resume=False) -> dict:
+    """A new session (or, resume=True, a closed one taken up again) on a host the server bot owns. Run here, in
+    this request's own process: a child spawn_session.py would find no front desk or session above it and refuse
+    (identity.calling_session); this request's provenance is the person's own ssh (remote_agent server_request)."""
+    import spawn_session as ss
     host = str(req.get("host") or "")
     if not _owned(host):
         return {"ok": False, "reason": "not_owned_by_server", "host": host}
     if files:
         return {"ok": False, "reason": "spawn_takes_no_files", "hint": "开好以后再派一条带图的活"}
-    argv = [sys.executable or "python3", str(HERE / "spawn_session.py"), "--host", host,
-            "--kind", str(req.get("agent") or "claude"), "--title", str(req.get("title") or ""),
-            "--task", str(req.get("task") or "")]
-    for flag in ("quote", "name", "cwd", "model", "effort"):
-        if req.get(flag):
-            argv += [f"--{flag}", str(req[flag])]
     try:
-        res = subprocess.run(argv, capture_output=True, text=True, timeout=280, cwd=str(HERE))
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "reason": "spawn_timeout"}
-    for raw in reversed((res.stdout or "").splitlines()):
-        try:
-            out = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(out, dict):
-            return out
-    return {"ok": False, "reason": "spawn_no_answer", "rc": res.returncode,
-            "err": common.redact((res.stderr or "").strip())[-300:]}
+        if resume:
+            out = ss.resume(_text(req, "resume"), title=_text(req, "title"), task=_text(req, "task"),
+                            quote=_text(req, "quote"), model=_text(req, "model"), effort=_text(req, "effort"),
+                            host=host)
+        else:
+            out = ss.spawn(_text(req, "title") or "", _text(req, "task") or "", _text(req, "name"),
+                           _text(req, "cwd"), quote=_text(req, "quote"), model=_text(req, "model"),
+                           effort=_text(req, "effort"), kind=_text(req, "agent") or "claude", host=host)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        out = {"ok": False, "reason": "resume_refused" if resume else "spawn_failed",
+               "err": common.redact(str(exc) or type(exc).__name__)[-300:]}
+        if resume:
+            out["resumed"] = False
+    return out
+
+
+def history(req) -> dict:
+    """The closed sessions of a host the server bot owns that can be taken up again (read only)."""
+    import spawn_session as ss
+    host = str(req.get("host") or "")
+    if not _owned(host):
+        return {"ok": False, "reason": "not_owned_by_server", "host": host}
+    try:
+        limit = int(req.get("limit") or ss.HISTORY_LIMIT)
+    except (TypeError, ValueError):
+        limit = ss.HISTORY_LIMIT
+    return {"ok": True, "host": host, "sessions": ss.history(host, _text(req, "query"), limit)}

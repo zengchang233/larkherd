@@ -726,7 +726,9 @@ class GroupManager:
             for key, rec, binding in found:
                 seen.add(key)
                 g = self.groups.get(key)
+                reopened = None
                 if g and g.get("status") == "closed":
+                    reopened = int(g.get("closed") or now)
                     g = None  # reopened after its group was dissolved: start a fresh group
                 if g is None and rec["session_id"]:
                     old = next((k for k, v in self.groups.items() if k != key and v.get("status") == "active"
@@ -746,6 +748,8 @@ class GroupManager:
                         self.log(f"ambiguous session name {rec['name']} in {names[rec['name']]}; not grouping")
                         continue
                     g = dict(rec, status="pending", created=int(now))
+                    if reopened:
+                        g["reopened"] = reopened  # a new chat: the dissolved one's creation uuid is not reused
                     self.groups[key] = g
                 self._rebind(key, g, rec, binding)
                 if g.get("status") == "pending" and now - self.last_create >= 30:
@@ -901,14 +905,15 @@ class GroupManager:
 
     def _create_group(self, key, g):
         self.last_create = self.clock()
-        title = g.get("title") or (registry.find(g["name"], g["workspace_id"], self.registry_path) or {}).get(
-            "doing") or ""
+        title = g.get("title") or registry.task_of((registry.find(g["name"], g["workspace_id"], self.registry_path)
+                                                     or {}).get("doing") or "")
         shown = f"{g['workspace_id']}/{g['name']}" if g.get("remote") else g["name"]
         kind = g.get("kind") or "claude"
         if kind != "claude":
             shown += f"（{kind}）"  # the group name says which agent it is
         name = common.redact(f"{shown} · {title}" if title else shown)
-        seed = uuid.uuid5(uuid.NAMESPACE_URL, f"lark-cc-bridge:{key}:{g.get('session_id')}").hex
+        seed = uuid.uuid5(uuid.NAMESPACE_URL, f"lark-cc-bridge:{key}:{g.get('session_id')}"
+                          + (f":{g['reopened']}" if g.get("reopened") else "")).hex
         ok, data, err = self.api("POST", "/open-apis/im/v1/chats",
                                  params={"uuid": seed[:50], "set_bot_manager": True, "user_id_type": "open_id"},
                                  data={"name": name[:60], "owner_id": self.owner, "user_id_list": [self.owner],
@@ -2714,8 +2719,9 @@ class GroupManager:
         if g.get("chat_id"):
             levels.forget(g["chat_id"], root=self.poster.root)
         g["dissolve"] = "ok" if ok else f"failed: {err}"
-        try:
-            registry.upsert(g["name"], doing="已退出，群已解散" if ok else "已退出（群未能解散）",
+        try:  # the task stays on its line (spawn_session.py --history reads it), the exit noted after it
+            line = registry.find(g["name"], g.get("workspace_id") or "", self.registry_path) or {}
+            registry.upsert(line.get("name") or g["name"], doing=registry.exit_doing(line.get("doing"), ok),
                             path=self.registry_path)
         except OSError:
             pass
@@ -2897,9 +2903,10 @@ def boot_time():
         return None
 
 
-def session_running(sid, sessions_dir=None) -> bool:
+def session_running(sid, sessions_dir=None, skip_pids=()) -> bool:
     """Some live process on this machine already holds this session: a session file names it, or a command line
-    carries its id (herdr, Claude Desktop, a terminal)."""
+    carries its id (herdr, Claude Desktop, a terminal). skip_pids: the caller's own processes, whose command line
+    names the id only to ask about it (spawn_session.py --resume <id>)."""
     sessions_dir = Path(sessions_dir or Path.home() / ".claude" / "sessions")
     try:
         for f in sessions_dir.glob("*.json"):
@@ -2908,10 +2915,15 @@ def session_running(sid, sessions_dir=None) -> bool:
     except OSError:
         pass
     try:
-        out = subprocess.run(["ps", "-axww", "-o", "args="], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return True  # cannot tell: better not to start a second writer
-    return sid in (out or "")
+    skip = {int(p) for p in skip_pids or ()}
+    for line in (out or "").splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if sid in args and not (pid.isdigit() and int(pid) in skip):
+            return True
+    return False
 
 
 def fresh_offset(path, created):

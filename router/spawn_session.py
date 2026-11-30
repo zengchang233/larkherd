@@ -21,6 +21,20 @@ within ~10 s) and queues the task; the bridge posts "↪ Lark 前台派来" in t
 If herdr is not configured or not running, exits 3: fall back to spawn_worker.py (headless, DM only).
 A new folder makes Claude Code ask whether to trust it; for sessions opened here the bridge answers Yes by itself
 (only that dialog, only that folder, within 30 minutes; see groups.GroupManager._auto_trust).
+
+Closed sessions (their group was dissolved after /exit or when they went missing) can be taken up again:
+
+  spawn_session.py --history [--query "关键词 …"] [--host <host label>] [--limit N]
+  spawn_session.py --resume <session id | old session name> [--title ..] [--task ..] [--quote ..] [--host ..]
+                   [--model M] [--effort E]
+
+--history (read only) lists them, newest first: name, title, group, folder, kind, session id, when it closed and a
+short summary (redacted); test sessions are left out. Here: this machine's; with --host: that server host's (asked
+of the server bridge when the server bot owns its groups); on the server bridge: every host's.
+--resume starts that very session again (same folder, same session id, same name and start flags; --model / --effort
+override them for this start only) in a new herdr tab, so the bridge makes it a new group, and queues --task there.
+It refuses rather than open a new session in its place: no such closed record, a test session, the folder or the
+session's own transcript gone, a group still open on it, or any process already holding that session id.
 """
 import argparse
 import json
@@ -119,6 +133,20 @@ def spawn(title: str, task: str, name: str = None, cwd: str = None, cfg=None, ru
     workspace = cfg.get("spawn_workspace_id") or cfg["allowed_workspace_ids"][0]
     cwd = str(Path(cwd or cfg.get("spawn_cwd") or common.setting("WORKDIR") or Path.home()).expanduser())
     label = f"{name} · {title}"[:60]
+    pane, note = _open_tab(cfg, run_herdr, workspace, cwd, label, name, kind, args)
+    registry.upsert(name, cwd, title)
+    remember_spawn(name, cwd)
+    req = None
+    if task:
+        body = task + REMINDER.format(workdoc=HERE / "workdoc.py", name=name)
+        req = ask.submit(ask.FRONTDESK, name, body, kind="frontdesk", quote=quote)
+    (HERE / "sync.now").touch()
+    return {"ok": True, "name": name, "pane": pane, "workspace": workspace, "cwd": cwd, "label": label,
+            "request": req.name if req else None, "note": note, "model": model, "effort": effort, "kind": kind}
+
+
+def _open_tab(cfg, run_herdr, workspace, cwd, label, name, kind, args):
+    """A new tab in herdr's spawn workspace with `<kind> <args>` started in it -> (pane, note)."""
     created = run_herdr(cfg, "tab", "create", "--workspace", workspace, "--cwd", cwd, "--label", label, "--no-focus")
     pane = ((created.get("root_pane") or {}).get("pane_id")) or created.get("pane_id")
     if not pane:
@@ -134,15 +162,21 @@ def spawn(title: str, task: str, name: str = None, cwd: str = None, cfg=None, ru
         # the new group, the user picks there, and the queued task waits (up to 5 min) until the session is free.
         note = ("会话启动后停在确认界面。如果是「信任这个文件夹」，桥会自动选信任（只限这次新开的会话和目录）；"
                 "别的选项会贴在它的群里，请在群里选。")
-    registry.upsert(name, cwd, title)
-    remember_spawn(name, cwd)
-    req = None
-    if task:
-        body = task + REMINDER.format(workdoc=HERE / "workdoc.py", name=name)
-        req = ask.submit(ask.FRONTDESK, name, body, kind="frontdesk", quote=quote)
-    (HERE / "sync.now").touch()
-    return {"ok": True, "name": name, "pane": pane, "workspace": workspace, "cwd": cwd, "label": label,
-            "request": req.name if req else None, "note": note, "model": model, "effort": effort, "kind": kind}
+    return pane, note
+
+
+def _flag(args, names):
+    """The value after the first of these flags (or in -c model_reasoning_effort=…), None if absent."""
+    for i, a in enumerate(args[:-1]):
+        if a in names:
+            return args[i + 1]
+        if "effort" in names and a == "-c" and args[i + 1].startswith("model_reasoning_effort="):
+            return args[i + 1].split("=", 1)[1].strip('"')
+    for a in args:
+        flag, eq, val = a.partition("=")
+        if eq and flag in names:
+            return val
+    return None
 
 
 def spawn_remote(host, title, task, name, cwd, kind, args, quote, model, effort, one_shot=None) -> dict:
@@ -173,6 +207,291 @@ def spawn_remote(host, title, task, name, cwd, kind, args, quote, model, effort,
             "input": "远端群默认只出不进：请用户在新群里发 /input on，任务随后自动打进去（30 分钟内有效）"}
 
 
+# ------------------------------------------------------------------ closed sessions: --history and --resume
+HISTORY_LIMIT = 20
+SUMMARY_CAP = 160
+_TEST_SHAPE = re.compile(r"(?:^|/)tmp/lark-bridge-tests-\d+(?:/|$)")
+REMOTE_REASONS = {"no_history": "服务器上找不到这个会话的记录文件，不能按原会话恢复",
+                  "session_held": "服务器上还有进程在用这个会话号（不能两处同时写）",
+                  "no_such_folder": "服务器上的原目录不在了", "bad_request": "请求没通过服务器端的参数检查"}
+
+
+class ResumeRefused(ValueError):
+    """--resume or --history could not be done as asked; nothing was started in its place."""
+
+
+def load_groups(path=None) -> dict:
+    data = common.read_json(Path(path or HERE / "groups.json"), {}) or {}
+    found = data.get("groups") if isinstance(data, dict) else None
+    return {k: g for k, g in (found or {}).items() if isinstance(k, str) and isinstance(g, dict)}
+
+
+def host_of(key: str, g: dict) -> str:
+    """The host label of a server session's record; "" for a session of this machine."""
+    return str(g.get("workspace_id") or key.split("/", 1)[0]) if g.get("remote") else ""
+
+
+def test_shaped(cwd) -> bool:
+    """A test folder (/tmp/lark-bridge-tests-<uid>/…), here or on a host, even once it is gone."""
+    return bool(_TEST_SHAPE.search(str(cwd or "")))
+
+
+def _server_side(server=None) -> bool:
+    return bool(common.setting("SERVER_NODES")) if server is None else bool(server)
+
+
+def _in_scope(key, g, host=None, server=None) -> bool:
+    """host given: that host's sessions; else this machine's (the server bridge has none: every host's)."""
+    h = host_of(key, g)
+    return h == host if host else bool(h) == _server_side(server)
+
+
+def _live_sids(groups) -> set:
+    return {g.get("session_id") for g in groups.values() if g.get("status") != "closed" and g.get("session_id")}
+
+
+def closed_sessions(groups, host=None, server=None) -> dict:
+    """{session id: (key, record)} of the closed sessions in scope that could be taken up again (the latest record
+    of each id; none whose id an open group still has; no test sessions)."""
+    live, best = _live_sids(groups), {}
+    for key, g in groups.items():
+        sid, cwd = g.get("session_id"), g.get("cwd")
+        if (g.get("status") != "closed" or not isinstance(sid, str) or not remote_agent._SID.match(sid)
+                or not cwd or sid in live or not _in_scope(key, g, host, server) or test_shaped(cwd)):
+            continue
+        if sid not in best or int(best[sid][1].get("closed") or 0) < int(g.get("closed") or 0):
+            best[sid] = (key, g)
+    return best
+
+
+def _workdoc(g) -> dict:
+    name = str(g.get("name") or "")
+    if not name or g.get("remote"):  # server sessions keep no work doc on this side
+        return {}
+    doc = common.read_json(HERE / "workdocs" / (re.sub(r"[^\w.-]", "_", name) + ".json"), {})
+    return doc if isinstance(doc, dict) else {}
+
+
+def _title(g, doc, registry_path=None) -> str:
+    line = registry.find(str(g.get("name") or ""), str(g.get("workspace_id") or ""), registry_path) or {}
+    title = registry.task_of(line.get("doing") or "") or str(doc.get("title") or "")
+    if not title and " · " in str(g.get("group_name") or ""):
+        title = str(g["group_name"]).split(" · ", 1)[1]
+    return title
+
+
+def history_row(key, g, registry_path=None) -> dict:
+    h, doc = host_of(key, g), _workdoc(g)
+    summary = "；".join(s for s in (str(doc.get("goal") or "").strip(), str(doc.get("summary") or "").strip()) if s)
+    if not summary and g.get("last_reply"):
+        summary = " ".join(str(g["last_reply"]).split())
+    closed = int(g.get("closed") or 0)
+    sid = g["session_id"]
+    return {"name": g.get("name"), "host": h or None, "kind": g.get("kind") or "claude",
+            "title": common.redact(_title(g, doc, registry_path))[:60],
+            "group": common.redact(str(g.get("group_name") or ""))[:60], "cwd": g.get("cwd"), "session_id": sid,
+            "closed": closed, "closed_at": time.strftime("%m-%d %H:%M", time.localtime(closed)) if closed else "",
+            "summary": common.redact(summary)[:SUMMARY_CAP],
+            "resume": f"spawn_session.py --resume {sid}" + (f" --host {h}" if h else "")}
+
+
+def history(host=None, query=None, limit=HISTORY_LIMIT, groups_path=None, registry_path=None, server=None) -> list:
+    """Closed sessions that can be taken up again, newest first (read only). query: words that must all appear
+    (name, title, group, folder, summary, session id; case does not matter)."""
+    rows = [history_row(k, g, registry_path) for k, g in
+            closed_sessions(load_groups(groups_path), host, server).values()]
+    terms = [t.lower() for t in str(query or "").split()]
+    if terms:
+        fields = ("name", "host", "kind", "title", "group", "cwd", "session_id", "summary")
+        rows = [r for r in rows if all(t in " ".join(str(r.get(f) or "") for f in fields).lower() for t in terms)]
+    rows.sort(key=lambda r: -r["closed"])
+    return rows[:max(1, min(int(limit or HISTORY_LIMIT), 100))]
+
+
+def find_closed(ref, groups, host=None, server=None):
+    """(key, record) of the closed session `ref` names: its session id, or its old name when only one closed
+    session in scope had it. ResumeRefused otherwise, saying why."""
+    ref = str(ref or "").strip()
+    if not ref:
+        raise ResumeRefused("--resume 要给会话号或旧会话名（先用 --history 查）")
+    bare = ref.split("/", 1)[1] if host and ref.startswith(host + "/") else ref
+    scoped = {k: g for k, g in groups.items() if _in_scope(k, g, host, server)}
+    if any(g.get("status") != "closed" and (g.get("session_id") == ref or g.get("name") == bare or k == ref)
+           for k, g in scoped.items()):
+        raise ResumeRefused(f"{ref} 现在还开着（有群），直接在它的群里接着聊，不用恢复")
+    if any(g.get("session_id") == ref and g.get("status") != "closed" for g in groups.values()):
+        raise ResumeRefused(f"会话号 {ref} 现在有开着的群，不能再开一份")
+    closed = closed_sessions(groups, host, server)
+    if ref in closed:
+        return closed[ref]
+    hits = [(k, g) for k, g in closed.values() if g.get("name") == bare or k == ref]
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        raise ResumeRefused(f"叫 {bare} 的旧会话有 {len(hits)} 个，请改用会话号："
+                            + "、".join(g["session_id"] for _, g in hits))
+    if any(test_shaped(g.get("cwd")) and (g.get("session_id") == ref or g.get("name") == bare)
+           for g in scoped.values()):
+        raise ResumeRefused(f"{ref} 是测试会话，测试会话不恢复")
+    raise ResumeRefused(f"没找到可恢复的旧会话 {ref}（要有关闭记录，不含测试会话）；先用 spawn_session.py --history 查")
+
+
+def _check_override(kind, model, effort):
+    """--model / --effort for a resumed session -> the model id to start it with (ValueError if not valid)."""
+    if kind == "claude":
+        resolved = remote_agent.resolve_model(model) if model else None
+        if model and not resolved:
+            raise ResumeRefused(f"模型名不对：{model!r}")
+        try:
+            common.model_args(resolved, effort)
+        except ValueError as exc:
+            raise ResumeRefused(str(exc)) from None
+        return resolved
+    try:
+        remote_agent.kind_start_args(kind, model, effort)  # the same checks a new codex / agy session gets
+    except ValueError:
+        raise ResumeRefused(f"{kind} 不支持这个模型或推理强度：{model or '默认'} / {effort or '默认'}") from None
+    return model
+
+
+def resume_argv(g, name, sid, model=None, effort=None):
+    """(args, start flags not carried over): the session's own start flags (its recorded command line when there
+    is one) plus --resume <sid> (codex resume <id>, agy --conversation=<id>); --model / --effort given win."""
+    import groups as gm
+    kind = g.get("kind") or "claude"
+    if kind == "claude" and g.get("start_argv") and (model or effort):
+        try:
+            args, dropped = remote_agent.relaunch_args(g["start_argv"], sid, model, effort), []
+        except ValueError as exc:
+            args, dropped = gm.resume_args(dict(g, start_argv=None), sid, model, effort)
+            dropped = [str(exc)] + dropped
+    else:
+        args, dropped = gm.resume_args(g, sid, model, effort)
+    if kind == "claude" and "-n" not in args and "--name" not in args:
+        args = ["-n", name] + args
+    return args, dropped
+
+
+def local_transcript(kind, cwd, sid, home=None):
+    """The session's own record on this machine (what claude --resume / codex resume / agy --conversation read)."""
+    if kind == "claude":
+        import transcript
+        path = transcript.transcript_path(cwd, sid, transcript.PROJECTS)
+    else:
+        path = remote_agent.kind_transcript(kind, str(home or Path.home()), sid)
+    return str(path) if path and os.path.isfile(path) and os.path.getsize(path) > 0 else None
+
+
+def _own_pids() -> set:
+    """This process and its parents: their command lines name the session id only to ask for it."""
+    pids, pid = set(), os.getpid()
+    while pid and pid > 1 and pid not in pids and len(pids) < 64:
+        pids.add(pid)
+        pid = identity.parent_of(pid)
+    return pids
+
+
+def held_here(kind, sid) -> bool:
+    """Some process on this machine already runs this session (never two writers); True when it cannot be told."""
+    import groups as gm
+    try:
+        if kind in ("codex", "agy") and remote_agent.session_held(kind, sid, str(Path.home())):
+            return True
+        return gm.session_running(sid, skip_pids=_own_pids())
+    except Exception:
+        return True
+
+
+def resume(ref, title=None, task=None, quote=None, model=None, effort=None, host=None, cfg=None, run_herdr=herdr,
+           one_shot=None, groups_path=None, held=None, server=None) -> dict:
+    """Take a closed session up again under its own session id, in its own folder (see the module doc)."""
+    if not host and _server_side(server):
+        raise ResumeRefused(f"在服务器上恢复会话要加 --host（{'、'.join(common.setting('SERVER_NODES') or [])}）")
+    with common.file_lock(HERE / "resume"):  # one resume at a time: the checks and the start belong together
+        groups = load_groups(groups_path)
+        key, g = find_closed(ref, groups, host, server)
+        sid, kind, name, cwd = g["session_id"], g.get("kind") or "claude", str(g.get("name") or ""), str(g["cwd"])
+        if kind not in KIND_DEFAULTS:
+            raise ResumeRefused(f"不认识的会话种类 {kind}")
+        if not NAME_RE.fullmatch(name):
+            raise ResumeRefused(f"旧会话名 {name!r} 不合规，不能按原名恢复")
+        if any(k != key and v.get("status") != "closed" and v.get("name") == name and _in_scope(k, v, host, server)
+               for k, v in groups.items()):
+            raise ResumeRefused(f"会话名 {name} 现在被另一个开着的会话占用，不能同名恢复")
+        model = _check_override(kind, model, effort)
+        old = registry.find(name if not host else f"{host}/{name}", "" if host else str(g.get("workspace_id") or ""))
+        title = title or _title(g, _workdoc(g)) or name
+        if host:
+            return _resume_remote(host, key, g, title, task, quote, model, effort, old, one_shot)
+        if not os.path.isdir(cwd):
+            raise ResumeRefused(f"原目录 {cwd} 不在了，不能按原会话恢复")
+        if not local_transcript(kind, cwd, sid):
+            raise ResumeRefused(f"找不到这个会话的记录文件（{kind}，{sid}），不能按原会话恢复")
+        if (held or held_here)(kind, sid):
+            raise ResumeRefused(f"已经有进程在用会话号 {sid}（不能两处同时写），没有恢复")
+        args, dropped = resume_argv(g, name, sid, model, effort)
+        cfg = cfg or herdr_config.load()
+        allowed = list(cfg.get("allowed_workspace_ids") or [])
+        workspace = g.get("workspace_id") if g.get("workspace_id") in allowed else (
+            cfg.get("spawn_workspace_id") or allowed[0])
+        label = f"{name} · {title}"[:60]
+        registry.upsert(name, cwd, title)  # before the start: the group the bridge makes carries this title
+        try:
+            pane, note = _open_tab(cfg, run_herdr, workspace, cwd, label, name, kind, args)
+        except Exception:
+            registry.upsert(name, cwd, (old or {}).get("doing") or registry.exit_doing("", True))
+            raise
+    remember_spawn(name, cwd)
+    req = None
+    if task:
+        req = ask.submit(ask.FRONTDESK, name, task + REMINDER.format(workdoc=HERE / "workdoc.py", name=name),
+                         kind="frontdesk", quote=quote)
+    (HERE / "sync.now").touch()
+    return {"ok": True, "resumed": True, "name": name, "session_id": sid, "kind": kind, "cwd": cwd, "pane": pane,
+            "workspace": workspace, "label": label, "request": req.name if req else None, "note": note,
+            "closed_at": history_row(key, g)["closed_at"], "dropped": dropped,
+            "model": _flag(args, ("--model", "-m")), "effort": _flag(args, ("--effort", "effort"))}
+
+
+def _resume_remote(host, key, g, title, task, quote, model, effort, old, one_shot=None) -> dict:
+    """The same on a server host: its agent checks the session's record and that nothing holds the id there."""
+    import remote
+    import testdirs
+    if host not in remote.hosts():
+        raise ResumeRefused(f"--host 只能是 {'、'.join(remote.hosts())}")
+    sid, kind, name, cwd = g["session_id"], g.get("kind") or "claude", g["name"], str(g["cwd"])
+    m = model or g.get("model_seen") or common.setting(KIND_DEFAULTS[kind][0])
+    e = effort or g.get("effort_seen") or common.setting(KIND_DEFAULTS[kind][1])
+    dropped = []
+    try:
+        args = agent_args(kind, name, m, e)
+    except ValueError:
+        if model or effort:
+            raise
+        dropped = [f"上次的模型 {m} / {e}"]
+        m, e = common.setting(KIND_DEFAULTS[kind][0]), common.setting(KIND_DEFAULTS[kind][1])
+        args = agent_args(kind, name, m, e)
+    label = f"{name} · {title}"[:60]
+    full = f"{host}/{name}"
+    registry.upsert(full, f"{host}:{cwd}", title)
+    res = (one_shot or testdirs.one_shot)(host, {"mode": "spawn", "kind": kind, "name": name, "cwd": cwd,
+                                                 "label": label, "args": args, "resume": sid}, timeout=150)
+    if not res.get("ok") or res.get("resumed") != sid:
+        registry.upsert(full, f"{host}:{cwd}", (old or {}).get("doing") or registry.exit_doing("", True))
+        why = str(res.get("reason") or ("not_confirmed" if res.get("ok") else "unknown"))
+        raise ResumeRefused(f"{REMOTE_REASONS.get(why, '服务器上没恢复成')}（{why}）")
+    remember_spawn(full, res.get("cwd") or cwd, remote=True)
+    req = None
+    if task:
+        req = ask.submit(ask.FRONTDESK, full, task + REMOTE_REMINDER, kind="frontdesk", quote=quote, hold=True)
+    (HERE / "sync.now").touch()
+    return {"ok": True, "resumed": True, "name": name, "host": host, "session_id": sid, "kind": kind,
+            "cwd": res.get("cwd") or cwd, "pane": res.get("pane"), "label": label,
+            "request": req.name if req else None, "closed_at": history_row(key, g)["closed_at"], "model": m,
+            "effort": e, "dropped": dropped, "note": res.get("note") or "",
+            "input": "远端群默认只出不进：请用户在新群里发 /input on，任务随后自动打进去（30 分钟内有效）"}
+
+
 def authorize_caller(caller=None) -> dict:
     """Sensitive dispatch command: requires a verified frontdesk or ordinary session identity (never auto-allowed on TTY)."""
     caller = caller or identity.calling_session  # looked up now, so a patched identity applies
@@ -184,34 +503,78 @@ def authorize_caller(caller=None) -> dict:
     return info
 
 
+def _forward(req) -> dict:
+    """A request about a host whose groups the server bot owns: the server bridge does it (server_link)."""
+    import server_link
+    out = server_link.request(req)
+    out["via_server"] = True
+    return out
+
+
+def _owned_by_server(host) -> bool:
+    if not host or common.setting("SERVER_NODES"):
+        return False
+    import server_link
+    return server_link.owned_by_server(host)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--title", required=True)
-    ap.add_argument("--task", required=True)
+    ap.add_argument("--title")
+    ap.add_argument("--task")
     ap.add_argument("--name")
     ap.add_argument("--cwd")
     ap.add_argument("--quote", help="用户原话（原文），群里会先贴这一段")
-    ap.add_argument("--kind", default="claude", choices=("claude", "codex", "agy"), help="会话种类，默认 claude")
+    ap.add_argument("--kind", choices=("claude", "codex", "agy"), help="会话种类，默认 claude（--resume 时按原会话）")
     ap.add_argument("--host", help="clusters.json 里的主机标签：开在那台服务器自己的 herdr 里（默认本机）")
     ap.add_argument("--model", help="模型；默认 claude-opus-5-5 / gpt-6.2-astra / gemini-4-neon（见 config.py）")
     ap.add_argument("--effort", help="推理强度；默认 xhigh（codex 可选 low..ultra，agy 的 Neon 可选 low..xhigh）")
+    ap.add_argument("--resume", metavar="会话号或旧会话名", help="按原会话号恢复一个已关闭的会话（新群）")
+    ap.add_argument("--history", action="store_true", help="列出可恢复的已关闭会话（只读）")
+    ap.add_argument("--query", help="--history 的关键词（空格隔开，都要出现）")
+    ap.add_argument("--limit", type=int, default=HISTORY_LIMIT, help="--history 最多列几条")
     a = ap.parse_args(argv)
+    if a.history and (a.resume or a.task or a.title):
+        ap.error("--history 只查不开，不和 --resume / --task / --title 一起用")
+    if a.resume and (a.name or a.cwd or a.kind):
+        ap.error("--resume 沿用原会话的名字、目录和种类，不能再给 --name / --cwd / --kind")
+    if not a.history and not a.resume and (a.title is None or a.task is None):
+        ap.error("新开会话要给 --title 和 --task")
     try:
         authorize_caller()
     except PermissionError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 2
-    if a.host and not common.setting("SERVER_NODES"):
-        import server_link
-        if server_link.owned_by_server(a.host):  # its groups are the server bot's: the server bridge opens it
-            out = server_link.request({"kind": "spawn", "host": a.host, "agent": a.kind, "title": a.title,
-                                       "task": a.task, "quote": a.quote, "name": a.name, "cwd": a.cwd,
-                                       "model": a.model, "effort": a.effort})
-            out["via_server"] = True
+    if a.history:
+        if _owned_by_server(a.host):
+            out = _forward({"kind": "history", "host": a.host, "query": a.query, "limit": a.limit})
+        else:
+            out = {"ok": True, "sessions": history(a.host, a.query, a.limit)}
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok") else 3
+    if a.resume:
+        if _owned_by_server(a.host):
+            out = _forward({"kind": "resume", "host": a.host, "resume": a.resume, "title": a.title,
+                            "task": a.task, "quote": a.quote, "model": a.model, "effort": a.effort})
             print(json.dumps(out, ensure_ascii=False))
-            return 0 if out.get("ok") else 3
+            return 0 if out.get("ok") else 4
+        try:
+            out = resume(a.resume, a.title, a.task, a.quote, a.model, a.effort, a.host)
+        except (herdr_config.ConfigError, RuntimeError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            # never a fallback: a new session in its place would only look like the old one
+            print(json.dumps({"ok": False, "resumed": False, "error": common.redact(str(exc) or type(exc).__name__)},
+                             ensure_ascii=False))
+            return 4
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    kind = a.kind or "claude"
+    if _owned_by_server(a.host):  # its groups are the server bot's: the server bridge opens it
+        out = _forward({"kind": "spawn", "host": a.host, "agent": kind, "title": a.title, "task": a.task,
+                        "quote": a.quote, "name": a.name, "cwd": a.cwd, "model": a.model, "effort": a.effort})
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok") else 3
     try:
-        out = spawn(a.title, a.task, a.name, a.cwd, quote=a.quote, model=a.model, effort=a.effort, kind=a.kind,
+        out = spawn(a.title, a.task, a.name, a.cwd, quote=a.quote, model=a.model, effort=a.effort, kind=kind,
                     host=a.host)
     except herdr_config.ConfigError as exc:
         print(json.dumps({"ok": False, "error": str(exc), "fallback": str(HERE / "spawn_worker.py")}))

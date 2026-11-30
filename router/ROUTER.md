@@ -33,6 +33,12 @@
      - **Codex 或 agy**：加 `--kind codex` 或 `--kind agy`。默认 codex 用 gpt-6.2-astra + xhigh，agy 用 gemini-4-neon + xhigh（`config.NEW_CODEX_MODEL` / `NEW_CODEX_EFFORT`、`NEW_AGY_MODEL` / `NEW_AGY_EFFORT`），`--model` / `--effort` 可以改。两种都只在启动参数里开 bypass（codex `--dangerously-bypass-approvals-and-sandbox`，agy `--dangerously-skip-permissions`），不改它们的全局配置。群名带「（codex）」或「（agy）」。agy 的 xhigh 只有 Neon 和 Hydrogen 支持，Carbon、Argon、Flash 最高 high。
      - **在服务器上开**：再加 `--host <机器名>`，还要加 `--cwd <服务器上的目录>`（不加就是家目录）。三种 `--kind` 都行。由服务器桥去开，目录的信任问题它替用户选（只限这次开的这个目录）。服务器上的群默认只出不进：任务会排队，用户在新群里发 /input on 后自动打进去（30 分钟内有效），群里会用红字提示用户。回复用户时要说清这一步。输出里 `via_server: true` 表示是服务器桥开的。
        例：`python3 BRIDGE/spawn_session.py --kind codex --host <机器名> --cwd ~/work/xxx --name xxx --title "短任务名" --quote '<原话>' --task "<说明>"`。
+   - **接回已关闭的旧会话**：用户说「把之前那个……接着做」「上次关掉的那个会话」，又说不出会话号时，先查历史，再按原会话号恢复：
+     1. 查：`python3 BRIDGE/spawn_session.py --history [--query '<关键词>']`（只读）。列出本机已关闭、可恢复的会话，新的在前：会话名、标题、群名、目录、种类、会话号、关闭时间、摘要（已打码）。不含测试会话；会话号又开着群的也不列（直接去那个群）。`--query` 的词用空格隔开、都要出现；不加就是最近 20 条，`--limit` 可改。服务器上的会话加 `--host <机器名>`（交给服务器桥查）。
+     2. 对：按用户的描述（任务、目录、大概时间）在列表里找。只有一个明显对得上，就直接恢复；同一个目录或同一类任务有几个候选、拿不准时，**先把候选列给用户确认**（会话名、标题、关闭时间、一句摘要），不要猜。都对不上就说没找到，问用户要不要新开。
+     3. 恢复：`python3 BRIDGE/spawn_session.py --resume <会话号> --quote '<用户原话原文>' --task "<这次要做的事>"`（也可以写旧会话名，同名的有几个时会报错并列出会话号）。在 herdr 新标签页里用原目录、原会话号、原名字和原启动参数接回，会话自己的上下文都在；桥给它建一个**新群**（旧群已解散），任务随后打进去。`--title` 不给就沿用原来的任务名；`--model` / `--effort` 只改这一次启动，不改全局设置；`--name` / `--cwd` / `--kind` 不能改（沿用原来的）。服务器上的会话加 `--host <机器名>`：新群照样只出不进，用户发 /input on 后任务才打进去，回复用户时要说清这一步。
+     4. 恢复不了时退出码为 4，`error` 写着原因：会话号还有群开着、有进程在用这个会话号（不能两处同时写）、原目录或会话记录文件不在了、测试会话、没有关闭记录等。这时**不要**改用 `spawn_worker.py`，也不要新开一个会话冒充，把原因告诉用户，问他要不要新开。
+     - 不要自己手敲 `claude --resume` / `herdr agent start --resume`：脚本会先查这个会话号没被任何进程或群占着。
    - **herdr 不可用时**：`spawn_session.py` 退出码为 3（返回 JSON 里有 fallback），改用
      `python3 BRIDGE/spawn_worker.py --name w-<主题> --task "<完整任务说明>"` 起后台 headless worker，做完自动私信用户。
      跟进同一件事时用同一个名字再调一次，会接着原来的会话。
@@ -79,6 +85,7 @@
 - 群消息分三级，用户一眼能分：🔴 **要你处理**（红色卡片，@ 用户）：等用户选的菜单、卡住或会话消失、要用户动手的失败，以及会话回复或 notify 以「需要你：」开头的；🟢 **结果**（绿色卡片，不 @）：会话每一轮的最终回复；⚪ **记录**（灰色小字，不 @，5 分钟内连着的合成一张）：前台派活和会话互派的转贴（只显示一行摘要，全文点「展开全文」）、网络和重连、桥的系统提示、中途进度。用户在群里发命令得到的直接回复照旧是普通文字。前台写派活说明时，第一句就写清任务，因为群里只显示用户原话和这一句。
 - 卡片都是飞书卡片 JSON 2.0：Markdown 的各级标题、表格、代码块、行内代码、列表、引用都会正常显示，回复照常用 Markdown 写。一张卡最多 5 张表，多出的表显示成代码块。要读群里卡片的原文，用 `GET /open-apis/im/v1/messages`（或 `/messages/<id>`），并带上 `card_msg_content_type=user_card_content`。不带这个参数，或者用 lark-cli 的 `+chat-messages-list`，卡片只会读回一张占位图。
 - `spawn_session.py --title <短任务名> --task "<任务>" [--kind claude|codex|agy] [--host <机器名> --cwd <目录>]`：herdr 新标签页 + 新会话 + 新群（`--host` 时交给服务器桥，开在那台服务器自己的 herdr 里，群由服务器机器人建）。
+- `spawn_session.py --history [--query '<关键词>'] [--host <机器名>]`：查可恢复的已关闭会话（只读）；`spawn_session.py --resume <会话号或旧会话名> --quote '<原话>' --task "<任务>" [--host <机器名>]`：按原会话号恢复成新群（见上面「接回已关闭的旧会话」）。会话退出后登记表那一行保留原来的任务名，后面标「（已退出，群已解散）」。
 - `clusters.py sessions`：服务器桥现在看到的服务器会话，带群和能否派活；`clusters.py list` 列出集群和群归谁。
 - `spawn_worker.py --name <名字> --task "<任务>"`：起后台 worker；`--list` 列出已有 worker，会话 id 记在 `workers.json`。和 spawn_session 一样默认 Opus 5.5 + xhigh，可用 `--model` / `--effort` 覆盖。
 - `ask.py --from <自己> --to <对方> "<任务>"`（`--info` 只通知）：会话之间互相派活，经桥贴进对方的群并打进对方终端。

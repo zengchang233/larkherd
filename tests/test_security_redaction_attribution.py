@@ -611,11 +611,11 @@ class AllDisplayExitsRedactionTests(unittest.TestCase):
             self.assertNotIn("cmd_sec_999", rel_res.get("command", ""))
             self.assertIn("[已隐藏]", rel_res.get("command", ""))
 
-            # 6) server_macdesk spawn stderr redaction
+            # 6) server_macdesk spawn error redaction (spawn runs in the request's own process)
+            import spawn_session
             with patch.object(server_macdesk, "_owned", return_value=True), \
-                    patch.object(server_macdesk.subprocess, "run",
-                                 return_value=type("R", (), {"returncode": 1, "stdout": "",
-                                                             "stderr": f"boom {opaque} HF_TOKEN=macdesk_tok_123456"})()):
+                    patch.object(spawn_session, "spawn",
+                                 side_effect=RuntimeError(f"boom {opaque} HF_TOKEN=macdesk_tok_123456")):
                 sp = server_macdesk.spawn({"host": "h1", "title": "t", "task": "x"}, [])
             self.assertNotIn(opaque, sp["err"])
             self.assertNotIn("macdesk_tok_123456", sp["err"])

@@ -170,21 +170,35 @@ python3 router/ask.py [-h] [--from SENDER] --to TO [--info] [--frontdesk]
 
 按进程树核验调用者身份：`--from` 只能写自己；`--frontdesk` 在进程树里找得到调用它的 Claude/agent 会话时，要求其工作目录必须是 `config.WORKDIR`（因此在 Claude Code 等 agent 里直接跑会被拒「--frontdesk 只能由 Lark 前台调用」，人在普通终端里跑不会被拒）。输出单行 JSON `{"ok", "request", "outcome"}`。
 
-### 4.2 `spawn_session.py`（新开会话）
+### 4.2 `spawn_session.py`（新开会话、接回已关闭的旧会话）
 
 ```
-python3 router/spawn_session.py [-h] --title TITLE --task TASK [--name NAME]
+python3 router/spawn_session.py [-h] [--title TITLE] [--task TASK] [--name NAME]
                                 [--cwd CWD] [--quote QUOTE]
                                 [--kind {claude,codex,agy}] [--host HOST]
                                 [--model MODEL] [--effort EFFORT]
+                                [--resume 会话号或旧会话名] [--history]
+                                [--query QUERY] [--limit LIMIT]
   --quote QUOTE         用户原话（原文），群里会先贴这一段
-  --kind {claude,codex,agy}  会话种类，默认 claude
+  --kind {claude,codex,agy}  会话种类，默认 claude（--resume 时按原会话）
   --host HOST           开在指定主机的 herdr 里（默认本机）
   --model MODEL         模型；默认 claude-opus-5-5 / gpt-6.2-astra / gemini-4-neon（见 config.py）
   --effort EFFORT       推理强度；默认 xhigh（codex 可选 low..ultra，agy 的 Neon 可选 low..xhigh）
+  --resume 会话号或旧会话名  按原会话号恢复一个已关闭的会话（新群）
+  --history             列出可恢复的已关闭会话（只读）
+  --query QUERY         --history 的关键词（空格隔开，都要出现）
+  --limit LIMIT         --history 最多列几条
 ```
 
-`--name` 匹配 `[a-z][a-z0-9_-]{0,31}`（默认 `s<月日>-<时分秒>`）。在服务器上运行必须加 `--host`。herdr 未就绪或失败时退出码 3 并提示 `fallback: "<CODE_DIR>/router/spawn_worker.py"`。
+`--name` 匹配 `[a-z][a-z0-9_-]{0,31}`（默认 `s<月日>-<时分秒>`）。在服务器上运行必须加 `--host`。herdr 未就绪或失败时退出码 3 并提示 `fallback: "<CODE_DIR>/router/spawn_worker.py"`。新开会话必须给 `--title` 和 `--task`。
+
+**接回已关闭的旧会话**（会话 `/exit` 或消失后群已解散）：
+
+- 平时不用自己敲命令：私信前台「把上次关掉的那个……接着做」就行。前台会先查历史，再按原会话号恢复；同一个目录或同一类任务有几个候选、拿不准时，会先把候选列给你确认。
+- `--history [--query '<关键词>'] [--host <机器名>]`（只读）：列出可恢复的已关闭会话，新的在前。每条有会话名、标题、群名、目录、种类、会话号、关闭时间和打码后的摘要，默认 20 条。测试会话不列，会话号还开着群的也不列。
+- `--resume <会话号或旧会话名> --quote '<原话>' --task "<任务>" [--host <机器名>]`：在 herdr 新标签页里用原目录、原会话号、原名字和原启动参数接回，会话自己的上下文都在；桥给它建一个新群，任务随后打进去。`--title` 不给就沿用原来的任务名；`--model` / `--effort` 只改这一次启动；不能再给 `--name`、`--cwd`、`--kind`。服务器上的会话，新群照样只出不进，你发 `/input on` 后任务才打进去。
+- 恢复不了时退出码 4，`error` 里写原因：会话号还有群开着、有进程在用这个会话号（不能两处同时写）、原目录或会话记录文件不在了、测试会话、没有关闭记录等。不会改开一个新会话来代替。
+- 会话退出后，登记表那一行保留原来的任务名，后面标「（已退出，群已解散）」。
 
 ### 4.3 `spawn_worker.py`（无 herdr 时的后台 worker）
 

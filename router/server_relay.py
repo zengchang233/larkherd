@@ -945,8 +945,12 @@ def _validate_agent_hello(hello_obj, *, body_len: int, has_eof: bool, has_valid_
 
     if mode == "spawn":
         req_keys = {"op", "mode", "kind", "name", "label", "cwd", "args"}
-        if not req_keys.issubset(hello_obj.keys()) or not set(hello_obj.keys()).issubset(req_keys | {"host_label"}):
+        if not req_keys.issubset(hello_obj.keys()) or not set(hello_obj.keys()).issubset(
+                req_keys | {"host_label", "resume"}):
             return False, None, None, 0, "bad_spawn_keys"
+        if "resume" in hello_obj and not (isinstance(hello_obj["resume"], str)
+                                          and remote_agent._SID.match(hello_obj["resume"])):
+            return False, None, None, 0, "bad_spawn_resume"
         if body_len != 0:
             return False, None, None, 0, "trailing_bytes"
         skind, sname, slabel, scwd, sargs = (

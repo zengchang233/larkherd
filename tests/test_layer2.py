@@ -722,6 +722,19 @@ class GroupManagerTests(unittest.TestCase):
         self.assertEqual(len(dm), 1)
         self.assertIn("已退出", registry.find("alpha", path=self.reg)["doing"])
 
+    def test_a_closed_session_back_again_keeps_its_task_and_gets_a_new_chat(self):
+        self.ready()
+        posts = lambda: [c for c in self.api_calls if c[:2] == ("POST", "/open-apis/im/v1/chats")]  # noqa: E731
+        first = posts()[0][2]["uuid"]
+        self.gm.finalize("w1/alpha", "群里 /exit")
+        self.assertEqual(registry.find("alpha", path=self.reg)["doing"], "写报告（已退出，群已解散）")
+        self.now[0] += 60
+        self.gm.sync(force=True)  # the same session id under the same name again (spawn_session.py --resume)
+        self.assertEqual(len(posts()), 2)
+        self.assertNotEqual(posts()[1][2]["uuid"], first)  # the dissolved chat's creation uuid is not reused
+        self.assertEqual(posts()[1][3]["name"], "alpha · 写报告")  # without the exit note
+        self.assertEqual(self.gm.groups["w1/alpha"]["status"], "active")
+
     def test_style_hooks_on_create_and_before_the_group_is_dissolved(self):
         seen = []
 
