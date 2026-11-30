@@ -6,12 +6,14 @@ Child checks are OS snapshots, not proof that the bridge's queue is empty.
 """
 import argparse
 from contextlib import contextmanager
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,8 +55,12 @@ def process_signature(pid):
 
 
 def atomic_write(path, value):
+    path = Path(path)
+    if path.is_symlink():
+        raise ServiceError("unsafe_symlink_target")
     fd, name = tempfile.mkstemp(prefix="." + path.name, dir=str(path.parent))
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as stream:
             stream.write(value)
         os.replace(name, path)
@@ -63,9 +69,52 @@ def atomic_write(path, value):
             os.unlink(name)
 
 
+def _open_private_append(path):
+    """Open a regular current-UID non-symlink log file for append with mode 0600 (never blocks on FIFOs)."""
+    path = Path(path)
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+             | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_CLOEXEC", 0))
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.ENOTDIR):
+            raise ServiceError("unsafe_log_target") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise ServiceError("unsafe_log_target")
+        os.fchmod(fd, 0o600)
+        try:
+            os.set_blocking(fd, True)
+        except OSError:
+            pass
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 @contextmanager
 def control_lock(here):
-    fd = os.open(str(here / ".bridge-control.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    flags = (os.O_CREAT | os.O_RDWR
+             | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_CLOEXEC", 0))
+    fd = os.open(str(here / ".bridge-control.lock"), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise ServiceError("unsafe_lock_target")
+        os.fchmod(fd, 0o600)
+    except Exception:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "w") as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -224,6 +273,8 @@ def start(here=HERE, python=None, use_launchd=None):
             current = status(here)
             if current["running"]:
                 return {"status": "already_running", "pid": current["pid"]}
+            with _open_private_append(here / "bridge.out"):
+                pass
         subprocess.run(["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"],
                        capture_output=True, text=True, timeout=15)
         deadline = time.monotonic() + 10
@@ -238,7 +289,7 @@ def start(here=HERE, python=None, use_launchd=None):
         if current["running"]:
             return {"status": "already_running", "pid": current["pid"]}
         clear_record(here)
-        with open(here / "bridge.out", "a") as output:
+        with _open_private_append(here / "bridge.out") as output:
             # Started from a Claude Code session, the bridge (and every remote turn) would
             # otherwise carry that session's identity variables. Allowlisted environment only.
             child = subprocess.Popen([python or sys.executable, "-u", str(here / "bridge.py")],
@@ -259,7 +310,8 @@ def start(here=HERE, python=None, use_launchd=None):
             if awake:
                 try:
                     subprocess.Popen(awake, stdin=subprocess.DEVNULL, stdout=output,
-                                     stderr=subprocess.STDOUT, start_new_session=True)
+                                     stderr=subprocess.STDOUT, start_new_session=True,
+                                     env=clean_env())
                 except OSError:
                     return {"status": "started", "pid": child.pid, "keep_awake": False,
                             "delivery_verified": False}
@@ -281,7 +333,8 @@ def run(here=HERE):
         awake = platforms.keep_awake_command(pid)
         if awake:
             subprocess.Popen(awake, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+                             stderr=subprocess.DEVNULL, start_new_session=True,
+                             env=clean_env())
     env = clean_env()  # launchd's environment is already plain; this also covers a manual `service.py run`
     os.environ.clear()
     os.environ.update(env)

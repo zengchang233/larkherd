@@ -13,7 +13,7 @@ is ever lost. The state per group (the record card to append to, and what notify
 lives in grouplog/<chat>.json under a file lock, because notify.py runs in other processes.
 """
 import difflib
-import os
+import html
 import re
 import subprocess
 import time
@@ -40,8 +40,7 @@ def needs_user(text: str) -> bool:
 
 
 def _path(chat_id: str, root=None) -> Path:
-    root = Path(root or STATE_DIR)
-    root.mkdir(mode=0o700, exist_ok=True)
+    root = common.ensure_managed_dir(Path(root or STATE_DIR))
     return root / (re.sub(r"[^A-Za-z0-9_-]", "_", chat_id or "none")[:80] + ".json")
 
 
@@ -52,10 +51,6 @@ def _state(path):
 
 def _save(path, data):
     common.write_json(path, data)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
 
 
 # ------------------------------------------------------------------ cards
@@ -223,22 +218,31 @@ JUDGE_PROMPT = (
     "Answer NEW if B has any conclusion, number, link, path, decision, warning or question for the user that A "
     "lacks. If unsure, answer NEW.\n\n<A>\n{a}\n</A>\n\n<B>\n{b}\n</B>")
 JUDGE_LIMIT = 30000
+JUDGE_PROMPT_MAX_BYTES = 256 * 1024
 
 
 def judge(a, b, run=subprocess.run, timeout=90):
     """True: B only repeats A. False: B adds something. None: could not tell (then the reply is posted)."""
+    if not isinstance(a, str) or not isinstance(b, str):
+        return None
     if len(a) + len(b) > JUDGE_LIMIT:
         return None
     from envpolicy import clean_env
-    cwd = STATE_DIR / "judge"
-    cwd.mkdir(parents=True, exist_ok=True)
-    cmd = [common.setting("CLAUDE", "claude"), "-p", JUDGE_PROMPT.format(a=a, b=b), "--model", "claude-haiku-5-5",
-           "--effort", "low", "--tools", "", "--no-session-persistence", "--strict-mcp-config",
-           "--setting-sources", "project", "--system-prompt", JUDGE_SYSTEM, "--output-format", "text"]
+    safe_a = html.escape(common.redact(a), quote=False)
+    safe_b = html.escape(common.redact(b), quote=False)
+    prompt_text = JUDGE_PROMPT.format(a=safe_a, b=safe_b)
     try:
-        out = run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(cwd), stdin=subprocess.DEVNULL,
-                  env=clean_env())
-    except (OSError, subprocess.SubprocessError):
+        if len(prompt_text.encode("utf-8")) > JUDGE_PROMPT_MAX_BYTES:
+            return None
+        cwd = common.ensure_managed_dir(STATE_DIR / "judge", root=STATE_DIR)
+        with common.private_prompt_file(JUDGE_SYSTEM) as sys_file:
+            cmd = [common.setting("CLAUDE", "claude"), "-p", "--model", "claude-haiku-5-5",
+                   "--effort", "low", "--tools", "", "--no-session-persistence", "--strict-mcp-config",
+                   "--setting-sources", "project", "--system-prompt-file", str(sys_file),
+                   "--output-format", "text"]
+            out = run(cmd, input=prompt_text, capture_output=True, text=True, timeout=timeout,
+                      cwd=str(cwd), env=clean_env())
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
         return None
     word = (out.stdout or "").strip().strip(".").upper() if out.returncode == 0 else ""
     return True if word == "DUPLICATE" else False if word == "NEW" else None

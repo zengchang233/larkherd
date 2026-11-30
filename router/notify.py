@@ -169,13 +169,7 @@ def target_group(sender: str, info=None, *, groups_path: Path = None):
 
 
 def _open_log(path: Path):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-    except OSError:
-        pass
-    return os.fdopen(fd, "a", encoding="utf-8")
+    return common.open_private_append(path)
 
 
 def main(argv=None) -> None:

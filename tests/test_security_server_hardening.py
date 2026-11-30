@@ -5097,6 +5097,17 @@ with sb.fence_lock(root):
                                 self._f.close()
                             raise OSError(errno.EIO, "injected consumer log close EIO")
 
+                    real_open_private_append = sb.common.open_private_append
+
+                    def patched_open_private_append(file):
+                        fobj = real_open_private_append(file)
+                        try:
+                            if Path(file) == target_log_path:
+                                return FailingCloseLog(fobj)
+                        except TypeError:
+                            pass
+                        return fobj
+
                     def patched_open(file, *args, **kwargs):
                         fobj = real_open(file, *args, **kwargs)
                         try:
@@ -5173,6 +5184,7 @@ with sb.fence_lock(root):
                              patch.object(sb, "ensure_profile", return_value=""), \
                              patch.object(sb.Leader, "catch_up", lambda _s, since=None: None), \
                              patch.object(sb, "leader_lock", side_effect=track_lk), \
+                             patch.object(sb.common, "open_private_append", side_effect=patched_open_private_append), \
                              patch.object(sb, "open", side_effect=patched_open, create=True):
                             def _run_node():
                                 node_rc_box.append(sb.run_node(

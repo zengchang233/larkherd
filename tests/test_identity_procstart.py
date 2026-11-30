@@ -1,10 +1,14 @@
 """Claude Code's own session file (~/.claude/sessions/<pid>.json) records procStart as a ctime-style UTC string,
 truncated to the second, not the bridge's darwin:<sec>:<usec> token. A live session must still verify."""
+import locale
 import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+sys.path.insert(0, os.path.join(TESTS_DIR, "..", "router"))
 import _bootstrap  # noqa: E402,F401
 import identity  # noqa: E402
 
@@ -33,9 +37,21 @@ class ClaudeCodeProcStartTests(unittest.TestCase):
 
     def test_a_ctime_string_never_matches_a_linux_token_or_garbage(self):
         self.assertFalse(identity._match_proc_start("Thu Nov 26 14:18:42 2026", "linux:boot-id:123456"))
-        for bad in ("Thu Nov 26 14:18:42", "yesterday", "Thu Nov 26 14:18:42 2026 extra", "Xyz Nov 26 14:18:42 2026"):
+        for bad in ("Thu Nov 26 14:18:42", "yesterday", "Thu Nov 26 14:18:42 2026 extra",
+                    "Xyz Nov 26 14:18:42 2026", "Mon Nov 26 14:18:42 2026"):
             with self.subTest(bad=bad):
                 self.assertFalse(identity._match_proc_start(bad, LIVE))
+
+    def test_ctime_parsing_is_independent_of_lc_time_locale(self):
+        prev = locale.setlocale(locale.LC_TIME)
+        try:
+            try:
+                locale.setlocale(locale.LC_TIME, "zh_CN.UTF-8")
+            except locale.Error:
+                self.skipTest("zh_CN.UTF-8 locale unavailable")
+            self.assertTrue(identity._match_proc_start("Thu Nov 26 14:18:42 2026", LIVE))
+        finally:
+            locale.setlocale(locale.LC_TIME, prev)
 
     def test_a_live_claude_code_session_file_has_lifecycle_proof(self):
         snap = {"process_start": LIVE, "comm": "claude", "uid": os.getuid()}

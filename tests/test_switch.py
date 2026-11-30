@@ -379,11 +379,22 @@ class RemoteAgentRelaunchTests(unittest.TestCase):
         self.rec = {"pane": "%3", "pid": 500, "sid": SID}
         self.panes = {"%3": {"pane_pid": 400, "session": "lark"}}
         stats = {500: {"ppid": 400, "comm": "claude"}, 400: {"ppid": 1, "comm": "-bash"}}
+        def fake_tmux(args, run, data=None, *, output=None):
+            if output is not None:
+                r = run(["tmux"] + list(args), capture_output=True, timeout=10)
+                if r.returncode != 0:
+                    return None
+                out = r.stdout
+                if output == "bytes":
+                    return out.decode("utf-8", "replace") if isinstance(out, (bytes, bytearray)) else str(out or "")
+                return out if isinstance(out, str) else out.decode("utf-8", "replace")
+            self.typed.append(args)
+            return True
         self.patches = [
             patch.object(ra, "proc_stat", lambda pid, proc="/proc": stats.get(pid)),
             patch.object(ra, "_cmdline", lambda pid, proc="/proc": ["/hm/x/.local/bin/claude", "-n", "lark-test",
                                                                    "--dangerously-skip-permissions", "做点事"]),
-            patch.object(ra, "_tmux", lambda args, run: self.typed.append(args) or True),
+            patch.object(ra, "_tmux", fake_tmux),
             patch.object(ra, "tmux_panes", lambda run: self.panes),
             patch.object(ra, "discover", lambda *a, **k: ([{"sid": SID, "pid": 777, "pane": "%3"}], [])),
         ]

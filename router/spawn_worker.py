@@ -4,7 +4,7 @@ ROUTER.md). The worker runs headless and detached; when it finishes, its final a
 notify.py over stdin under the worker's verified registered name. Session ids are kept in workers.json under a
 cross-process lock, so `--name` again continues the same worker.
 
-  spawn_worker.py --name w-caption-review --task "……"    (new worker, or a follow-up to an existing one)
+  printf '%s' "……" | spawn_worker.py --name w-caption-review --task -    (new worker, or a follow-up to an existing one)
   spawn_worker.py --list
 """
 import argparse
@@ -36,9 +36,10 @@ PY = sys.executable
 WORKDIR = str(config.WORKDIR)  # same cwd as the bridge: --resume only finds sessions of this project dir
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 RESERVED_NAMES = frozenset({"frontdesk", "lark-frontdesk"})
+TASK_MAX_BYTES = 256 * 1024
 SYSTEM = (
     "你是用户通过 Lark 前台派出的后台 worker（会话名 {name}），独立完成任务。用户在手机上，看不到你的终端："
-    "过程中如需用户拍板，用 {notify} --from {name} '<问题>' 私信问用户，然后先做不依赖这个决定的部分；"
+    "过程中如需用户拍板，用 {notify} --from {name} 私信问用户（通过 stdin 传入内容），然后先做不依赖这个决定的部分；"
     "你最终的回复会自动私信给用户，写给手机看：先结论、短句，细节写进文件给路径。"
     "长任务用 nohup/setsid 脱管跑。不打印任何凭据。"
 )
@@ -155,18 +156,81 @@ def worker_model_args(a) -> list:
                              a.effort or getattr(config, "NEW_SESSION_EFFORT", None))
 
 
+def _validate_task_text(text: str, max_bytes: int = TASK_MAX_BYTES) -> str:
+    if not isinstance(text, str):
+        raise ValueError("task_invalid")
+    if "\x00" in text:
+        raise ValueError("task_contains_nul")
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("task_invalid_utf8") from None
+    if len(raw) > max_bytes:
+        raise ValueError("task_too_large")
+    if not text.strip():
+        raise ValueError("task_empty")
+    return text
+
+
+def _read_task_stream(stream, max_bytes: int = TASK_MAX_BYTES) -> str:
+    buf = getattr(stream, "buffer", None)
+    data = buf.read(max_bytes + 1) if buf is not None else stream.read(max_bytes + 1)
+    if buf is not None and not isinstance(data, (bytes, bytearray)):
+        data = str(data or "").encode("utf-8")
+    if isinstance(data, (bytes, bytearray)):
+        if len(data) > max_bytes:
+            raise ValueError("task_too_large")
+        try:
+            text = bytes(data).decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("task_invalid_utf8") from None
+        return _validate_task_text(text, max_bytes=max_bytes)
+    return _validate_task_text(str(data or ""), max_bytes=max_bytes)
+
+
+def _create_unlinked_task_fd(task_text: str) -> int:
+    """Write validated task bytes into a private 0600 temp file, unlink it immediately, and rewind to offset 0.
+    Passing this fd as child stdin avoids pipe-buffer deadlocks while the detached wrapper waits on ready_fd."""
+    raw = _validate_task_text(task_text).encode("utf-8")
+    tmp_root = common.ensure_managed_dir(HERE / ".tmp-tasks")
+    dir_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    dfd = os.open(str(tmp_root), dir_flags)
+    fd = -1
+    fname = f"task-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    try:
+        oflags = (os.O_RDWR | os.O_CREAT | os.O_EXCL
+                  | getattr(os, "O_NOFOLLOW", 0)
+                  | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(fname, oflags, 0o600, dir_fd=dfd)
+        try:
+            os.unlink(fname, dir_fd=dfd)
+        except OSError:
+            os.close(fd)
+            fd = -1
+            raise
+        os.fchmod(fd, 0o600)
+        view = memoryview(raw)
+        sent = 0
+        while sent < len(view):
+            n = os.write(fd, view[sent:])
+            if n <= 0:
+                raise OSError("short_write_task_file")
+            sent += n
+        os.lseek(fd, 0, os.SEEK_SET)
+        out_fd, fd = fd, -1
+        return out_fd
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(dfd)
+
+
 def _open_worker_log(name: str):
-    path = HERE / f"worker_{name}.log"
-    if path.is_symlink():
-        raise RuntimeError(f"unsafe symlink log: {path}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags, 0o600)
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-        os.close(fd)
-        raise RuntimeError(f"unsafe log file: {path}")
-    os.fchmod(fd, 0o600)
-    return os.fdopen(fd, "a", encoding="utf-8")
+    return common.open_private_append(HERE / f"worker_{name}.log")
 
 
 def _verify_self_run(name: str, run_id: str, *, reg_path: Path = None, snapshot_fn=None) -> tuple:
@@ -190,7 +254,7 @@ def _verify_self_run(name: str, run_id: str, *, reg_path: Path = None, snapshot_
 
 
 def _run_worker(a, *, reg_path: Path = None, claude_bin: str = None, notify_script: str = None,
-                run_fn=subprocess.run, popen_fn=subprocess.Popen) -> int:
+                run_fn=subprocess.run, popen_fn=subprocess.Popen, task_stream=None) -> int:
     if a.ready_fd is not None:
         try:
             while os.read(a.ready_fd, 64):
@@ -201,30 +265,56 @@ def _run_worker(a, *, reg_path: Path = None, claude_bin: str = None, notify_scri
             except OSError:
                 pass
     p = Path(reg_path or REG)
-    entry, my_snap = _verify_self_run(a.name, a.run_id, reg_path=p)
+    entry, _ = _verify_self_run(a.name, a.run_id, reg_path=p)
     if entry is None:
         print(json.dumps({"ok": False, "error": "unregistered_worker_run"}, ensure_ascii=False), file=sys.stderr)
         return 2
 
-    notify = notify_script or str(HERE / "notify.py")
-    cmd = [claude_bin or CLAUDE, "-p", a.task, "--output-format", "json"] + PERM_ARGS + worker_model_args(a) + [
-           "--append-system-prompt", SYSTEM.format(name=a.name, notify=notify)]
-    sid = entry.get("session_id")
-    if sid:
-        cmd += ["--resume", sid]
-    child = popen_fn(cmd, cwd=WORKDIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                     stdin=subprocess.DEVNULL, env=clean_env())
-    child_snap = fdexec.process_snapshot(child.pid)
-    if child_snap and child_snap.get("uid") == os.getuid():
+    try:
+        if task_stream is not None or not getattr(a, "task", None) or a.task == "-":
+            task_text = _read_task_stream(sys.stdin if task_stream is None else task_stream)
+        else:
+            task_text = _validate_task_text(a.task)
+    except (ValueError, OSError) as exc:
         with common.file_lock(p):
             reg = _read_registry_unlocked(p)
             w = reg.get(a.name)
             if isinstance(w, dict) and w.get("run_id") == a.run_id:
-                w["child_pid"] = child.pid
-                w["child_process_start"] = child_snap["process_start"]
-                w["child_comm"] = child_snap["comm"]
+                w.update(status="error", finished=time.strftime("%m-%d %H:%M"))
                 _write_registry_unlocked(reg, p)
-    stdout, stderr = child.communicate()
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+    notify = notify_script or str(HERE / "notify.py")
+    sid = entry.get("session_id")
+    system_text = SYSTEM.format(name=a.name, notify=notify)
+    with common.private_prompt_file(system_text) as sys_file:
+        cmd = [claude_bin or CLAUDE, "-p", "--output-format", "json"] + PERM_ARGS + worker_model_args(a) + [
+               "--append-system-prompt-file", str(sys_file)]
+        if sid:
+            cmd += ["--resume", sid]
+        child = popen_fn(cmd, cwd=WORKDIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         stdin=subprocess.PIPE, env=clean_env())
+        try:
+            child_snap = fdexec.process_snapshot(child.pid)
+            if child_snap and child_snap.get("uid") == os.getuid():
+                with common.file_lock(p):
+                    reg = _read_registry_unlocked(p)
+                    w = reg.get(a.name)
+                    if isinstance(w, dict) and w.get("run_id") == a.run_id:
+                        w["child_pid"] = child.pid
+                        w["child_process_start"] = child_snap["process_start"]
+                        w["child_comm"] = child_snap["comm"]
+                        _write_registry_unlocked(reg, p)
+            stdout, stderr = child.communicate(input=task_text)
+        except BaseException:
+            for fn in (getattr(child, "kill", None), getattr(child, "wait", None)):
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+            raise
     try:
         out = json.loads(stdout)
     except ValueError:
@@ -263,7 +353,7 @@ def _run_worker(a, *, reg_path: Path = None, claude_bin: str = None, notify_scri
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name")
-    ap.add_argument("--task")
+    ap.add_argument("--task", help="任务说明；传 '-' 从标准输入读取（推荐，不出现在命令行参数中）")
     ap.add_argument("--model", help="模型，默认 config.NEW_SESSION_MODEL")
     ap.add_argument("--effort", help="推理强度 low/medium/high/xhigh/max，默认 config.NEW_SESSION_EFFORT")
     ap.add_argument("--list", action="store_true")
@@ -277,7 +367,7 @@ def main(argv=None) -> int:
             if isinstance(w, dict):
                 print(n, w.get("session_id"), w.get("status"), w.get("started"), str(w.get("task", ""))[:60])
         return 0
-    if not a.name or not a.task:
+    if not a.name or (not a.run and not a.task):
         sys.exit("--name and --task are required")
     try:
         validate_name(a.name)
@@ -287,6 +377,11 @@ def main(argv=None) -> int:
 
     if a.run:
         return _run_worker(a)
+
+    try:
+        task_text = _read_task_stream(sys.stdin) if a.task == "-" else _validate_task_text(a.task)
+    except (ValueError, OSError) as exc:
+        sys.exit(str(exc))
 
     _check_safe_file(Path(str(REG) + ".lock"))
     run_id = uuid.uuid4().hex
@@ -302,17 +397,21 @@ def main(argv=None) -> int:
             print(json.dumps({"ok": False, "error": f"worker {a.name} 正在运行中"}, ensure_ascii=False), file=sys.stderr)
             return 1
         r_fd, w_fd = os.pipe()
+        task_fd = -1
         log_fh = _open_worker_log(a.name)
         try:
+            task_fd = _create_unlinked_task_fd(task_text)
             extra = (["--model", a.model] if a.model else []) + (["--effort", a.effort] if a.effort else [])
             p = subprocess.Popen(
-                [PY, __file__, "--name", a.name, "--task", a.task, "--run", "--run-id", run_id,
+                [PY, __file__, "--name", a.name, "--run", "--run-id", run_id,
                  "--ready-fd", str(r_fd)] + extra,
-                cwd=WORKDIR, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+                cwd=WORKDIR, stdin=task_fd, stdout=log_fh, stderr=subprocess.STDOUT,
                 start_new_session=True, pass_fds=(r_fd,), env=clean_env(),
             )
             os.close(r_fd)
             r_fd = -1
+            os.close(task_fd)
+            task_fd = -1
             snap = fdexec.process_snapshot(p.pid)
             if not snap or snap.get("uid") != os.getuid():
                 p.terminate()
@@ -321,7 +420,7 @@ def main(argv=None) -> int:
             entry.update(
                 status="running",
                 started=time.strftime("%m-%d %H:%M"),
-                task=a.task[:200],
+                task=common.redact(task_text)[:200],
                 pid=p.pid,
                 host=socket.gethostname(),
                 process_start=snap["process_start"],
@@ -339,6 +438,8 @@ def main(argv=None) -> int:
         finally:
             if r_fd >= 0:
                 os.close(r_fd)
+            if task_fd >= 0:
+                os.close(task_fd)
             os.close(w_fd)
             log_fh.close()
     print(f"worker {a.name} started (pid {p.pid})")

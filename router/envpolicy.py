@@ -24,7 +24,6 @@ KEEP = frozenset({
     # bridge's own knobs
     "BRIDGE_PYTHON",
 })
-KEEP_PREFIXES = ("LC_",)
 EXPLICIT_LOCALE_KEYS = frozenset({
     "LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY",
     "LC_MESSAGES", "LC_PAPER", "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
@@ -37,13 +36,13 @@ IDENTITY_PREFIXES = ("CLAUDECODE", "CLAUDE_CODE_SESSION", "CLAUDE_CODE_MESSAGING
 
 
 def clean_env(base: Optional[Mapping[str, str]] = None, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
-    """Return a fresh environment for a detached bridge child."""
+    """Return a fresh environment for a detached bridge child using the exact allowlist ceiling."""
     base = os.environ if base is None else base
     env = {}
     for key, value in base.items():
         if key.startswith(IDENTITY_PREFIXES):
             continue
-        if key in KEEP or key.startswith(KEEP_PREFIXES):
+        if key in MANIFEST_ENV_CEILING:
             env[key] = value
     env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
     if extra:

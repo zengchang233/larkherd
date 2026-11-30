@@ -563,6 +563,7 @@ class AllDisplayExitsRedactionTests(unittest.TestCase):
             self.assertNotIn(opaque, str(cm.exception))
             self.assertNotIn("voice_sec_999", str(cm.exception))
 
+            (root / "a.opus").write_bytes(b"OggSfake")
             with patch.object(voice.subprocess, "run",
                               side_effect=subprocess.CalledProcessError(1, ["ffmpeg"], stderr=f"ff {opaque}")):
                 with self.assertRaises(RuntimeError) as cm2:
@@ -600,7 +601,7 @@ class AllDisplayExitsRedactionTests(unittest.TestCase):
             # relaunch command redaction (e.g. secret in argv[0] or flag value returned in error/submitted command)
             with patch.object(ra, "proc_stat", side_effect=lambda p, *a: {"pid": p, "ppid": 50, "comm": "bash", "starttime": "1"}), \
                     patch.object(ra, "_cmdline", return_value=["/opt/APP_SECRET=cmd_sec_999/claude", "--dangerously-skip-permissions"]), \
-                    patch.object(ra, "_tmux", return_value=True), \
+                    patch.object(ra, "_tmux", side_effect=lambda args, *a, output=None, **kw: "" if output is not None else True), \
                     patch.object(ra, "exit_dialog", return_value=False):
                 calls_still = iter([True, False])
                 rel_res = ra.relaunch(
@@ -2330,7 +2331,7 @@ sys.exit(1)
             class _FakeChild:
                 pid = os.getpid()
                 returncode = 1
-                def communicate(self):
+                def communicate(self, input=None):
                     return ("not json", f"Authorization:\nBasic\nopaqueSYNTHETIC_wkr_7766\n{long_exact}\n")
 
             ns = type("Args", (), {"name": "w-err", "task": "t", "model": None, "effort": None,

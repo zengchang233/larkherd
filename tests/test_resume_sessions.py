@@ -4,19 +4,24 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+sys.path.insert(0, os.path.join(TESTS_DIR, "..", "router"))
 import _bootstrap  # noqa: E402,F401
 import ask  # noqa: E402
 import common  # noqa: E402
 import groups  # noqa: E402
 import registry  # noqa: E402
 import remote_agent as ra  # noqa: E402
+import server_link  # noqa: E402
 import server_macdesk  # noqa: E402
 import server_relay  # noqa: E402
 import spawn_session as ss  # noqa: E402
@@ -198,16 +203,48 @@ class LocalResumeTests(Base):
         self.assertEqual(self.asks(), [])  # no task given: nothing queued
 
     def test_codex_and_agy_resume_their_own_way(self):
-        for kind, check in (("codex", lambda a: a[:2] == ["resume", SID]),
-                            ("agy", lambda a: f"--conversation={SID}" in a)):
+        cases = (
+            ("codex", ["codex", "--dangerously-bypass-approvals-and-sandbox"], lambda a: a[:2] == ["resume", SID]),
+            ("agy", ["agy", "--dangerously-skip-permissions"], lambda a: f"--conversation={SID}" in a),
+        )
+        for kind, start_argv, check in cases:
             with self.subTest(kind=kind):
                 self.calls.clear()
-                self.groups(**{"w1/beta": rec("beta", SID, str(self.work), kind=kind)})
+                self.groups(**{"w1/beta": rec("beta", SID, str(self.work), kind=kind, start_argv=start_argv)})
                 with patch.object(ss, "local_transcript", return_value="/some/record.jsonl"):
                     out = self.resume()
                 self.assertEqual(out["kind"], kind)
                 self.assertEqual(self.calls[1][3:5], ("--kind", kind))
                 self.assertTrue(check(self.started()), self.started())
+
+    def test_local_resume_refuses_missing_provenance_or_restricted_flags_without_escalating(self):
+        # 1) Missing start_argv
+        self.groups(**{"w1/alpha": rec("alpha", SID, str(self.work))})
+        self.refused("拒绝自动恢复")
+        # 2) Restricted --allowedTools even when model/effort override is passed
+        self.groups(**{"w1/alpha": rec(
+            "alpha", SID, str(self.work),
+            start_argv=["claude", "-n", "alpha", "--allowedTools", "Read"],
+        )})
+        with self.assertRaises(ss.ResumeRefused) as cm:
+            self.resume(model="fable", effort="medium")
+        self.assertIn("unsupported_flag:--allowedTools", str(cm.exception))
+        self.assertNotIn("--dangerously-skip-permissions", str(cm.exception))
+        self.assertEqual(self.calls, [])
+        # 3) Verified default non-bypass provenance resumes WITHOUT bypass
+        self.groups(**{"w1/alpha": rec(
+            "alpha", SID, str(self.work),
+            start_argv=["claude", "-n", "alpha"],
+            permission_provenance={
+                "version": 1, "source": "observed_argv", "kind": "claude",
+                "policy": "default", "perm_args": [], "complete": True, "session_id": SID,
+            },
+        )})
+        out = self.resume(model="fable", effort="medium")
+        self.assertTrue(out["resumed"])
+        args = self.started()
+        self.assertNotIn("--dangerously-skip-permissions", args)
+        self.assertIn("--resume", args)
 
     def refused(self, why, **kw):
         with self.assertRaises(ss.ResumeRefused) as cm:
@@ -286,12 +323,44 @@ class RemoteResumeTests(Base):
                                                                                        "/srv/p"))
         self.assertEqual(req["args"][:2], ["-n", "gamma"])
         self.assertNotIn("--resume", req["args"])  # the agent adds it after its own checks
+        self.assertNotIn("--dangerously-skip-permissions", req["args"])  # unrecorded provenance: never silently escalate
         self.assertEqual(req["args"][req["args"].index("--effort") + 1], "high")
         self.assertTrue(out["resumed"])
+        self.assertTrue(out["dropped"])
         self.assertEqual(registry.find("hx/gamma")["doing"], "跑评测")
         ask_req = self.asks()[0]
         self.assertEqual((ask_req["to"], ask_req.get("hold_for_input")), ("hx/gamma", True))
         self.assertIn("/input on", out["input"])
+
+    def test_remote_resume_respects_recorded_provenance_and_refuses_restricted_flags(self):
+        # 1) Verified bypass provenance preserves bypass over direct SSH (no SERVER_NODES)
+        self.groups(**{"hx/gamma": rec(
+            "gamma", SID, "/srv/p", host="hx", model_seen="claude-opus-5-5", effort_seen="high",
+            start_argv=["claude", "-n", "gamma", "--dangerously-skip-permissions"],
+        )})
+        out = ss.resume("gamma", host="hx", server=True,
+                        one_shot=self.one_shot({"ok": True, "resumed": SID, "cwd": "/srv/p", "pane": "%3"}))
+        self.assertTrue(out["resumed"])
+        self.assertIn("--dangerously-skip-permissions", self.sent[-1][1]["args"])
+        self.assertEqual(out["dropped"], [])
+        # 1b) On server-relay deployment (SERVER_NODES set), bypass safely downgrades to non-bypass
+        with patch.object(common, "setting",
+                          side_effect=lambda k, d=None: {"hx": "hx"} if k == "SERVER_NODES" else d):
+            out_srv = ss.resume("gamma", host="hx", server=True,
+                                one_shot=self.one_shot({"ok": True, "resumed": SID, "cwd": "/srv/p", "pane": "%3"}))
+        self.assertTrue(out_srv["resumed"])
+        self.assertNotIn("--dangerously-skip-permissions", self.sent[-1][1]["args"])
+        self.assertTrue(out_srv["dropped"])
+        # 2) Restricted --allowedTools or non-bypass --permission-mode plan is refused before touching remote host
+        before = len(self.sent)
+        for bad_argv in (["claude", "-n", "gamma", "--allowedTools", "Read"],
+                         ["claude", "-n", "gamma", "--permission-mode", "plan"]):
+            with self.subTest(bad_argv=bad_argv):
+                self.groups(**{"hx/gamma": rec("gamma", SID, "/srv/p", host="hx", start_argv=bad_argv)})
+                with self.assertRaises(ss.ResumeRefused):
+                    ss.resume("gamma", host="hx", server=True,
+                              one_shot=self.one_shot({"ok": True, "resumed": SID, "cwd": "/srv/p", "pane": "%3"}))
+        self.assertEqual(len(self.sent), before)
 
     def test_the_agents_refusal_is_said_and_nothing_is_queued(self):
         for answer, why in (({"ok": False, "reason": "no_history"}, "记录文件"),
@@ -386,21 +455,94 @@ class HostAgentTests(unittest.TestCase):
         self.assertTrue(ra.resume_held("claude", SID2, self.home, proc=proc))
         self.assertTrue(ra.resume_held("claude", SID, self.home, proc=os.path.join(self.home, "no-proc")))
 
-    def test_the_relay_admits_only_a_session_id_as_resume(self):
-        args = ["-n", "s1", "--dangerously-skip-permissions"]
-        base = {"op": "hello", "mode": "spawn", "kind": "claude", "name": "s1", "label": "s1 · x", "cwd": "~",
-                "args": args, "host_label": "hx"}
+    def test_resume_held_ignores_own_ancestor_chain_on_linux(self):
+        proc = os.path.join(self.home, "proc_anc")
+        me = os.getpid()
+        parent = 999991 if me != 999991 else 999992
+        grand = 999993 if me != 999993 else 999994
+        for pid, ppid, cmd in (
+            (me, parent, b"python3\0remote_agent.py\0"),
+            (parent, grand, b"python3\0spawn_session.py\0--resume\0" + SID.encode() + b"\0"),
+            (grand, 1, b"bash\0"),
+        ):
+            pdir = os.path.join(proc, str(pid))
+            os.makedirs(pdir)
+            with open(os.path.join(pdir, "stat"), "w") as f:
+                f.write(f"{pid} (python3) S {ppid} 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 100\n")
+            with open(os.path.join(pdir, "cmdline"), "wb") as f:
+                f.write(cmd)
+        # Ancestor carrying --resume <SID> must NOT self-collide
+        self.assertFalse(ra.resume_held("claude", SID, self.home, proc=proc))
+        # An unrelated peer process carrying <SID> MUST still be reported as holding the session
+        peer = os.path.join(proc, "4242")
+        os.makedirs(peer)
+        with open(os.path.join(peer, "cmdline"), "wb") as f:
+            f.write(b"claude\0--resume\0" + SID.encode() + b"\0")
+        self.assertTrue(ra.resume_held("claude", SID, self.home, proc=proc))
 
-        def check(**extra):
+    def test_the_relay_admits_only_a_session_id_as_resume(self):
+        base = {"op": "hello", "mode": "spawn", "kind": "claude", "name": "s1", "label": "s1 · x", "cwd": "~",
+                "args": ["-n", "s1"], "host_label": "hx"}
+
+        def check(*, has_valid_epoch=False, **extra):
             return server_relay._validate_agent_hello(dict(base, **extra), body_len=0, has_eof=True,
-                                                      has_valid_epoch=False, expected_route_labels={"hx"})
-        self.assertTrue(check()[0])
+                                                      has_valid_epoch=has_valid_epoch, expected_route_labels={"hx"})
+        # Fresh spawn (without resume) still allows bypass without epoch
+        self.assertTrue(check(args=["-n", "s1", "--dangerously-skip-permissions"])[0])
+        # Non-bypass resume is allowed without epoch
         ok, _, norm, _, _ = check(resume=SID)
         self.assertTrue(ok)
         self.assertEqual(norm["resume"], SID)
+        # Bypass flags on resume are REFUSED without valid leader epoch across all engines
+        for kind, b_args in (
+            ("claude", ["-n", "s1", "--dangerously-skip-permissions"]),
+            ("codex", ["--dangerously-bypass-approvals-and-sandbox"]),
+            ("agy", ["--dangerously-skip-permissions"]),
+        ):
+            with self.subTest(kind=kind):
+                self.assertEqual(check(kind=kind, args=b_args, resume=SID)[4], "resume_bypass_requires_epoch")
+                self.assertTrue(check(kind=kind, args=b_args, resume=SID, has_valid_epoch=True)[0])
+        # Trailing newline or invalid session id is rejected
+        self.assertEqual(check(resume=SID + "\n")[4], "bad_spawn_resume")
         self.assertEqual(check(resume="$(id)")[4], "bad_spawn_resume")
         self.assertEqual(check(resume=["x"])[4], "bad_spawn_resume")
         self.assertEqual(check(other=1)[4], "bad_spawn_keys")
+
+
+class ServerLinkFailoverTests(unittest.TestCase):
+    def test_write_kinds_including_resume_never_fail_over_on_timeout_or_no_result(self):
+        for write_kind in ("ask", "spawn", "resume"):
+            for mode in ("timeout", "no_result"):
+                with self.subTest(kind=write_kind, mode=mode):
+                    tried = []
+
+                    def run(cmd, **kw):
+                        tried.append(cmd[3])
+                        if mode == "timeout":
+                            raise subprocess.TimeoutExpired(cmd, 1)
+                        return subprocess.CompletedProcess(cmd, 255, b"", b"connection dropped\n")
+
+                    out = server_link.request({"kind": write_kind, "host": "hx", "resume": SID},
+                                              run=run, targets=["node7-ssh", "node8-ssh"])
+                    self.assertFalse(out["ok"])
+                    self.assertEqual(out["reason"], mode)
+                    self.assertEqual(tried, ["node7-ssh"])
+
+    def test_read_only_kinds_sessions_and_history_still_fail_over(self):
+        for read_kind in ("sessions", "history"):
+            with self.subTest(kind=read_kind):
+                tried = []
+
+                def run(cmd, **kw):
+                    tried.append(cmd[3])
+                    if cmd[3] == "node7-ssh":
+                        raise subprocess.TimeoutExpired(cmd, 1)
+                    return subprocess.CompletedProcess(cmd, 0, b'{"ev": "result", "ok": true}\n', b"")
+
+                out = server_link.request({"kind": read_kind, "host": "hx"},
+                                          run=run, targets=["node7-ssh", "node8-ssh"])
+                self.assertTrue(out["ok"])
+                self.assertEqual(tried, ["node7-ssh", "node8-ssh"])
 
 
 class MacDeskTests(unittest.TestCase):

@@ -7,12 +7,14 @@
 - redact(): exact secrets from local key files first, then common token formats.
 """
 import codecs
+import errno
 import fcntl
 import hashlib
 import io
 import json
 import os
 import re
+import secrets
 import selectors
 import shutil
 import stat
@@ -67,9 +69,40 @@ CHUNK = 3500
 OUTBOX = HERE / "outbox.json"
 LOG = HERE / "bridge.log"
 RETRYABLE = ("429", "timeout", "TimeoutExpired", "network", "connection", "ENOTFOUND", "ECONNRESET", "EOF",
-             "dial tcp", "no such host", "i/o timeout", "TLS", "99991400", "context deadline")
+             "dial tcp", "no such host", "i/o timeout", "TLS", "99991400", "context deadline",
+             "malformed_response", "missing_message_id")
+
+MAX_TEXT_CONTENT_BYTES = 150 * 1024
+MAX_POST_CONTENT_BYTES = 30 * 1024
+MAX_CARD_CONTENT_BYTES = 30 * 1024
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,50}$")
+_SAFE_TOKEN_RE = re.compile(r"^[^\s\x00-\x1f\x7f]{1,128}$")
+_MESSAGE_ID_RE = re.compile(r"^om_[A-Za-z0-9_]{1,80}$")
+
+_FSIZE_EXEC = (
+    "import os, resource, signal, sys\n"
+    "lim = int(sys.argv[1])\n"
+    "os.umask(0o077)\n"
+    "if lim > 0:\n"
+    "    if hasattr(signal, 'SIGXFSZ'):\n"
+    "        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+    "    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)\n"
+    "    if hard != resource.RLIM_INFINITY:\n"
+    "        lim = min(lim, hard)\n"
+    "    resource.setrlimit(resource.RLIMIT_FSIZE, (lim, lim))\n"
+    "os.execvpe(sys.argv[2], sys.argv[2:], os.environ)\n"
+)
 
 _log_lock = threading.Lock()
+
+
+def wrap_fsize_argv(cmd, max_bytes: int):
+    """Wrap an argv list so the target process executes with umask(077) and RLIMIT_FSIZE=max_bytes+1
+    without using preexec_fn in a multithreaded process."""
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
+        return list(cmd)
+    py = sys.executable or "python3"
+    return [py, "-I", "-c", _FSIZE_EXEC, str(max_bytes + 1)] + list(cmd)
 
 
 def setting(name, default=None):
@@ -95,10 +128,193 @@ def model_args(model=None, effort=None) -> list:
     return args
 
 
+def ensure_managed_dir(path: Path, *, root: Path = None, create_root_parents: bool = False) -> Path:
+    """Create/verify a bridge-managed directory (0700) without following symlinks or chmodding host ancestors.
+    When root is provided, every component from root down to path is verified/tightened via O_NOFOLLOW descriptors."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise PermissionError("nofollow_unsupported")
+    target = Path(os.path.abspath(str(path)))
+    uid = os.getuid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+    def _ensure_one(base_path: Path, *, allow_parents: bool) -> int:
+        try:
+            st = os.lstat(base_path)
+        except FileNotFoundError:
+            if allow_parents:
+                parent = base_path.parent
+                if parent != base_path and not os.path.exists(parent):
+                    os.makedirs(parent, exist_ok=True)
+            try:
+                os.mkdir(base_path, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(base_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            raise PermissionError(f"unsafe_dir:{base_path}")
+        fd = os.open(str(base_path), dir_flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != uid:
+                raise PermissionError(f"unsafe_dir:{base_path}")
+            if stat.S_IMODE(fst.st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
+    if root is None:
+        fd = _ensure_one(target, allow_parents=create_root_parents)
+        os.close(fd)
+        return target
+
+    root_abs = Path(os.path.abspath(str(root)))
+    try:
+        rel = target.relative_to(root_abs)
+    except ValueError as exc:
+        raise PermissionError(f"dir_outside_root:{target}") from exc
+
+    cur_fd = _ensure_one(root_abs, allow_parents=create_root_parents)
+    try:
+        for seg in rel.parts:
+            if seg in ("", ".", ".."):
+                raise PermissionError(f"unsafe_dir_segment:{seg}")
+            try:
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(seg, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise PermissionError(f"unsafe_dir:{target}") from exc
+                raise
+            try:
+                fst = os.fstat(nxt_fd)
+                if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != uid:
+                    raise PermissionError(f"unsafe_dir:{target}")
+                if stat.S_IMODE(fst.st_mode) != 0o700:
+                    os.fchmod(nxt_fd, 0o700)
+            except Exception:
+                os.close(nxt_fd)
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+    finally:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+    return target
+
+
+def open_private_append(path: Path):
+    """Open a regular current-UID private log file (0600) for append without following symlinks or blocking on FIFOs."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise PermissionError("nofollow_unsupported")
+    target = Path(path)
+    if target.is_symlink():
+        raise PermissionError(f"unsafe_log_symlink:{target}")
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+             | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    fd = -1
+    try:
+        fd = os.open(str(target), flags, 0o600)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise PermissionError(f"unsafe_log_file:{target}")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+        try:
+            os.set_blocking(fd, True)
+        except OSError:
+            pass
+        fh = os.fdopen(fd, "a", encoding="utf-8")
+        fd = -1
+        return fh
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.ENOTDIR):
+            raise PermissionError(f"unsafe_log_file:{target}") from exc
+        raise
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@contextmanager
+def private_prompt_file(text: str, *, root: Path = None):
+    """Create a per-invocation 0700 directory under a bridge-owned temp root containing a 0600 UTF-8 prompt file,
+    closed before yielding its path and cleaned up on exit."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise PermissionError("nofollow_unsupported")
+    if not isinstance(text, str) or "\x00" in text:
+        raise ValueError("invalid_prompt_file_text")
+    data = text.encode("utf-8", errors="strict")
+    base = Path(root) if root is not None else (HERE / ".tmp-prompts")
+    ensure_managed_dir(base)
+    inv_dir = None
+    for _ in range(16):
+        cand = base / f"p-{os.getpid()}-{secrets.token_hex(8)}"
+        try:
+            os.mkdir(cand, 0o700)
+            inv_dir = cand
+            break
+        except FileExistsError:
+            continue
+    if inv_dir is None:
+        raise OSError(errno.EEXIST, "prompt_dir_create_failed")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    dfd = -1
+    fd = -1
+    try:
+        dfd = os.open(str(inv_dir), dir_flags)
+        dst = os.fstat(dfd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != os.getuid():
+            raise PermissionError("unsafe_prompt_dir")
+        if stat.S_IMODE(dst.st_mode) != 0o700:
+            os.fchmod(dfd, 0o700)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open("system.txt", flags, 0o600, dir_fd=dfd)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid() or fst.st_nlink != 1:
+            raise PermissionError("unsafe_prompt_file")
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            n = os.write(fd, view[sent:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short_write")
+            sent += n
+        os.close(fd)
+        fd = -1
+        os.close(dfd)
+        dfd = -1
+        yield str(inv_dir / "system.txt")
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dfd >= 0:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+        shutil.rmtree(inv_dir, ignore_errors=True)
+
+
 def log(msg: str, logfile: Path = None) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {redact(str(msg))}"
     with _log_lock:
-        with open(logfile or LOG, "a", encoding="utf-8") as f:
+        with open_private_append(logfile or LOG) as f:
             f.write(line + "\n")
 
 
@@ -112,8 +328,11 @@ def read_json(path: Path, default):
 
 def write_json(path: Path, value) -> None:
     path = Path(path)
+    if path.is_symlink():
+        raise PermissionError(f"unsafe_json_symlink:{path}")
     fd, tmp = tempfile.mkstemp(prefix="." + path.name, dir=str(path.parent))
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(value, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
@@ -125,7 +344,18 @@ def write_json(path: Path, value) -> None:
 @contextmanager
 def file_lock(path: Path):
     """Cross-process lock for small JSON stores shared by the bridge and session-side scripts."""
-    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    lock_path = str(path) + ".lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise PermissionError(f"unsafe_lock:{lock_path}")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+    except Exception:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
@@ -145,27 +375,50 @@ def lark_env() -> dict:
     return env
 
 
-def _short_error(proc) -> str:
-    raw = (proc.stderr or "") or (proc.stdout or "")
-    try:
-        err = json.loads(raw).get("error") or {}
+def _extract_payload_error(obj) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    err = obj.get("error")
+    if isinstance(err, dict):
         parts = [str(err.get(k)) for k in ("type", "code", "message") if err.get(k) not in (None, "")]
         if parts:
             return redact(" ".join(parts))[:300]
-    except (ValueError, AttributeError):
-        pass
+    elif isinstance(err, str) and err.strip():
+        return redact(err.strip())[:300]
+    code = obj.get("code")
+    if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+        msg = obj.get("msg") or obj.get("message") or ""
+        text = f"{code} {msg}".strip() if msg else str(code)
+        return redact(text)[:300]
+    return ""
+
+
+def _short_error(proc) -> str:
+    for raw in (proc.stderr or "", proc.stdout or ""):
+        if not raw or not raw.strip():
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        msg = _extract_payload_error(parsed)
+        if msg:
+            return msg
+    raw = (proc.stderr or "") or (proc.stdout or "")
     red = redact(raw).strip()
     lines = [ln for ln in red.splitlines() if ln.strip()]
     return (lines[-1] if lines else f"exit {proc.returncode}")[:300]
 
 
-def lark(args, data=None, timeout=90, runner=subprocess.run, cwd=None):
+def lark(args, data=None, timeout=90, runner=None, cwd=None):
     """Run lark-cli; return (ok, envelope_or_None, short_error). data (dict) goes through stdin, never argv.
     cwd: lark-cli only accepts file paths relative to its working directory."""
+    runner = runner or subprocess.run
     cmd = [CLI, "--profile", PROFILE] + list(args)
     stdin = None
     if data is not None:
-        cmd += ["--data", "-"]
+        if "--data" not in cmd:
+            cmd += ["--data", "-"]
         stdin = json.dumps(data, ensure_ascii=False)
     try:
         kwargs = {"cwd": str(cwd)} if cwd else {}
@@ -175,13 +428,42 @@ def lark(args, data=None, timeout=90, runner=subprocess.run, cwd=None):
     except OSError as exc:
         return False, None, f"oserror {type(exc).__name__}"
     payload = None
-    try:
-        payload = json.loads(proc.stdout) if proc.stdout.strip() else None
-    except ValueError:
-        payload = None
-    if proc.returncode == 0 and (payload is None or payload.get("ok", True) is not False):
-        return True, payload, ""
-    return False, payload, _short_error(proc)
+    bad_json = False
+    out_raw = proc.stdout or ""
+    if out_raw.strip():
+        try:
+            parsed = json.loads(out_raw)
+        except ValueError:
+            bad_json = True
+        else:
+            if isinstance(parsed, dict):
+                payload = parsed
+            else:
+                bad_json = True
+    if proc.returncode != 0:
+        return False, payload, _short_error(proc)
+    if bad_json:
+        return False, None, "malformed_response"
+    if isinstance(payload, dict):
+        has_ok = "ok" in payload
+        has_code = "code" in payload
+        if has_ok:
+            if not isinstance(payload["ok"], bool):
+                return False, payload, "malformed_response"
+        if has_code:
+            code = payload["code"]
+            if isinstance(code, bool) or not isinstance(code, int):
+                return False, payload, "malformed_response"
+        if has_ok and has_code:
+            if (payload["ok"] is True and payload["code"] != 0) or (payload["ok"] is False and payload["code"] == 0):
+                return False, payload, "malformed_response_contradictory_status"
+        if has_ok and payload["ok"] is False:
+            return False, payload, _short_error(proc)
+        if has_code and payload["code"] != 0:
+            return False, payload, _short_error(proc)
+        if payload.get("error"):
+            return False, payload, _short_error(proc)
+    return True, payload, ""
 
 
 
@@ -517,17 +799,107 @@ def _key(seed: str, idx: int) -> str:
     return hashlib.sha256(f"{seed}:{idx}".encode()).hexdigest()[:40]
 
 
+_LOCAL_SEND_ERRORS = frozenset({
+    "invalid_target_kind", "missing_target", "invalid_idempotency_key", "invalid_body",
+    "invalid_mode", "invalid_msg_type", "invalid_card_json", "card_too_large",
+})
+
+
+def _should_fallback_to_text(item: dict, err: str) -> bool:
+    return (
+        item.get("msg_type") != "interactive"
+        and item.get("mode", "markdown") == "markdown"
+        and not retryable(err)
+        and err not in _LOCAL_SEND_ERRORS
+    )
+
+
 def _send_one(item) -> tuple:
-    target = ["--chat-id", item["target"]] if item["kind"] == "chat" else ["--user-id", item["target"]]
-    args = ["im", "+messages-send", "--as", "bot"] + target
-    if item.get("msg_type") == "interactive":
-        args += ["--msg-type", "interactive", "--content", item["body"]]
+    if not isinstance(item, dict):
+        return False, None, "invalid_body"
+    kind = item.get("kind")
+    if kind == "chat":
+        receive_id_type = "chat_id"
+    elif kind == "user":
+        receive_id_type = "open_id"
     else:
-        args += ["--" + item.get("mode", "markdown"), item["body"]]
-    args += ["--idempotency-key", item["key"]]
-    ok, payload, err = lark(args)
-    mid = (((payload or {}).get("data") or {}).get("message_id")) if ok else None
-    return ok, mid, err
+        return False, None, "invalid_target_kind"
+    target = item.get("target")
+    if not isinstance(target, str) or not _SAFE_TOKEN_RE.fullmatch(target):
+        return False, None, "missing_target"
+    key = item.get("key")
+    if not isinstance(key, str) or not _IDEMPOTENCY_KEY_RE.fullmatch(key):
+        return False, None, "invalid_idempotency_key"
+    body = item.get("body")
+    if not isinstance(body, str):
+        return False, None, "invalid_body"
+
+    raw_msg_type = item.get("msg_type")
+    if raw_msg_type == "interactive":
+        try:
+            card_obj = json.loads(body)
+        except ValueError:
+            return False, None, "invalid_card_json"
+        if not isinstance(card_obj, dict):
+            return False, None, "invalid_card_json"
+        msg_type = "interactive"
+        content_str = json.dumps(card_obj, ensure_ascii=False)
+        if len(content_str.encode("utf-8")) > MAX_CARD_CONTENT_BYTES:
+            return False, None, "card_too_large"
+    elif raw_msg_type not in (None, ""):
+        return False, None, "invalid_msg_type"
+    else:
+        mode = item.get("mode", "markdown")
+        if mode == "text":
+            msg_type = "text"
+            content_str = json.dumps({"text": body}, ensure_ascii=False)
+            if len(content_str.encode("utf-8")) > MAX_TEXT_CONTENT_BYTES:
+                return False, None, "message_too_large"
+        elif mode == "markdown":
+            msg_type = "post"
+            content_str = json.dumps({"zh_cn": {"content": [[{"tag": "md", "text": body}]]}}, ensure_ascii=False)
+            if len(content_str.encode("utf-8")) > MAX_POST_CONTENT_BYTES:
+                return False, None, "message_too_large"
+        else:
+            return False, None, "invalid_mode"
+
+    params = json.dumps({"receive_id_type": receive_id_type}, ensure_ascii=False, separators=(",", ":"))
+    args = ["api", "POST", "/open-apis/im/v1/messages", "--as", "bot", "--params", params]
+    req_data = {
+        "receive_id": target,
+        "msg_type": msg_type,
+        "content": content_str,
+        "uuid": key,
+    }
+    ok, payload, err = lark(args, data=req_data)
+    if not ok:
+        return False, None, err or "send_failed"
+    if not isinstance(payload, dict):
+        return False, None, "malformed_response"
+    has_ok = "ok" in payload
+    has_code = "code" in payload
+    if not has_ok and not has_code:
+        return False, None, "malformed_response_ambiguous_envelope"
+    if has_ok and not isinstance(payload["ok"], bool):
+        return False, None, "malformed_response"
+    if has_code and (isinstance(payload["code"], bool) or not isinstance(payload["code"], int)):
+        return False, None, "malformed_response"
+    if has_ok and has_code:
+        if (payload["ok"] is True and payload["code"] != 0) or (payload["ok"] is False and payload["code"] == 0):
+            return False, None, "malformed_response_contradictory_status"
+    if has_ok and payload["ok"] is not True:
+        return False, None, _extract_payload_error(payload) or "malformed_response"
+    if has_code and payload["code"] != 0:
+        return False, None, _extract_payload_error(payload) or f"code {payload['code']}"
+    if payload.get("error"):
+        return False, None, _extract_payload_error(payload) or "api_error"
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return False, None, "malformed_response_missing_message_id"
+    mid = data.get("message_id")
+    if not isinstance(mid, str) or not _MESSAGE_ID_RE.fullmatch(mid):
+        return False, None, "malformed_response_invalid_message_id"
+    return True, mid, ""
 
 
 _outbox_lock = threading.Lock()
@@ -551,21 +923,22 @@ def flush_outbox(sender=_send_one) -> int:
             if blocked:
                 keep.append(item)
                 continue
-            ok, _, err = sender(item)
-            if not ok and item.get("mode") == "markdown":
-                plain = dict(item, mode="text")
-                ok, _, err = sender(plain)
+            cur = dict(item)
+            ok, _, err = sender(cur)
+            if not ok and _should_fallback_to_text(cur, err):
+                cur = dict(cur, mode="text")
+                ok, _, err = sender(cur)
             if ok:
                 sent += 1
                 continue
-            item["attempts"] = item.get("attempts", 0) + 1
+            cur["attempts"] = cur.get("attempts", 0) + 1
             if retryable(err):
-                keep.append(item)
+                keep.append(cur)
                 blocked = True
-            elif item["attempts"] < 3:
-                keep.append(item)
+            elif cur["attempts"] < 3:
+                keep.append(cur)
             else:
-                log(f"outbox drop after {item['attempts']} rejects: {err}")
+                log(f"outbox drop after {cur['attempts']} rejects: {err}")
         write_json(OUTBOX, keep)
     return sent
 
@@ -597,9 +970,8 @@ def send(text: str, *, chat_id: str = None, user_id: str = None, mention: str = 
         ok, mid, err = False, None, ""
         for attempt in range(3):
             ok, mid, err = sender(item)
-            if not ok and item["mode"] == "markdown" and not retryable(err):
-                item = dict(item, mode="text", body=body.replace(f'<at user_id="{mention}"></at> ', "@ ")
-                            if mention else body)
+            if not ok and _should_fallback_to_text(item, err):
+                item = dict(item, mode="text")
                 ok, mid, err = sender(item)
             if ok or not retryable(err):
                 break
@@ -906,8 +1278,7 @@ class _PemLineTracker:
 def _append_private_log(errlog: Path, text: str) -> None:
     if not text:
         return
-    fd = os.open(str(errlog), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+    with open_private_append(Path(errlog)) as fh:
         fh.write(text)
 
 

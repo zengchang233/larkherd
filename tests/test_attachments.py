@@ -51,12 +51,16 @@ class DownloadTests(unittest.TestCase):
     def run_cli(self, args):
         self.calls.append(args)
         out = args[args.index("--output") + 1]
-        return {"ok": True, "data": {"saved_path": f"/abs/{out}.png"}}
+        p = Path(self.tmp.name) / (out + ".png")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"\x89PNGfake")
+        return {"ok": True, "data": {"saved_path": str(p)}}
 
     def test_each_picture_of_a_post_is_downloaded_as_an_image(self):
         paths = attachments.images_of("om_9", api=fake_api("post", POST), run=self.run_cli)
         self.assertEqual(len(paths), 2)
-        self.assertTrue(all(p.startswith("/abs/inbox/") and "om_9-" in p for p in paths))
+        inbox_real = attachments.INBOX.resolve()
+        self.assertTrue(all(inbox_real in Path(p).resolve().parents and "om_9-" in p and Path(p).is_file() for p in paths))
         for args, key in zip(self.calls, ("img_1", "img_2")):
             self.assertEqual(args[args.index("--file-key") + 1], key)
             self.assertEqual(args[args.index("--type") + 1], "image")

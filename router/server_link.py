@@ -23,6 +23,9 @@ import filepush
 import remote
 
 TIMEOUT = {"ask": 120, "spawn": 300, "resume": 300, "sessions": 60, "history": 60}
+# Fail-closed failover policy: only explicitly read-only requests may fail over to another entry node
+# after an ambiguous timeout or missing result; write operations (ask / spawn / resume) never auto-retry.
+IDEMPOTENT_KINDS = frozenset({"sessions", "history"})
 
 
 def owned_by_server(target: str) -> bool:
@@ -52,6 +55,7 @@ def request(req: dict, files=(), run=subprocess.run, targets=None) -> dict:
     hello = {"op": "hello", "mode": "server_request", "rid": uuid.uuid4().hex[:12], "request": req, "files": specs}
     body = remote.payload() + (json.dumps(hello, ensure_ascii=False) + "\n").encode() + b"".join(blobs)
     last = {"ok": False, "reason": "unreachable"}
+    can_failover = req.get("kind") in IDEMPOTENT_KINDS
     for target in targets:
         try:
             res = run(remote.command(target), input=body, capture_output=True,
@@ -59,6 +63,8 @@ def request(req: dict, files=(), run=subprocess.run, targets=None) -> dict:
                       start_new_session=remote.SSH_OWN_SESSION)
         except subprocess.TimeoutExpired:
             last = {"ok": False, "reason": "timeout", "via": target}
+            if not can_failover:
+                return last
             continue
         for raw in (res.stdout or b"").decode("utf-8", "replace").splitlines():
             try:
@@ -73,6 +79,8 @@ def request(req: dict, files=(), run=subprocess.run, targets=None) -> dict:
         if kind:  # approvals are the person's and per person, not per node: trying the next node changes nothing
             return {"ok": False, "reason": f"gate:{kind}", "line": common.redact(line)[:300], "via": target}
         last = {"ok": False, "reason": "no_result", "line": common.redact(line)[:200], "via": target}
+        if not can_failover:
+            return last
     return last
 
 

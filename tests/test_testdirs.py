@@ -48,15 +48,18 @@ class Base(unittest.TestCase):
 
 class ForgetProjectsTests(Base):
     def test_only_entries_of_folders_that_are_gone(self):
-        kept = os.path.join(self.home, "still-here")
+        os.makedirs(self.root, mode=0o700, exist_ok=True)
+        kept = os.path.join(self.root, "still-here")
         os.makedirs(kept)
-        gone = os.path.join(self.home, "lark-trust-test")
-        path = self.config({kept: {"hasTrustDialogAccepted": True}, gone: {"hasTrustDialogAccepted": True}})
-        removed, why = ra.forget_projects(self.home, [gone, kept, "/nowhere/else"])
+        gone = os.path.join(self.root, "lark-trust-test")
+        non_test = os.path.join(self.home, "real-project-gone")
+        path = self.config({kept: {"hasTrustDialogAccepted": True}, gone: {"hasTrustDialogAccepted": True},
+                            non_test: {"hasTrustDialogAccepted": True}})
+        removed, why = ra.forget_projects(self.home, [gone, kept, non_test, "/nowhere/else"])
         self.assertEqual((removed, why), ([gone], None))
         text = self.read()
         data = json.loads(text)
-        self.assertEqual(list(data["projects"]), [kept])
+        self.assertEqual(list(data["projects"]), [kept, non_test])  # non-test path is never touched
         self.assertEqual(text, json.dumps(data, indent=2, ensure_ascii=False))  # Claude Code's layout, keys in order
         self.assertEqual(list(data), ["numStartups", "oauthAccount", "projects", "名字"])
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
@@ -64,7 +67,8 @@ class ForgetProjectsTests(Base):
         self.assertEqual(ra.forget_projects(self.home, [gone]), ([], None))
 
     def test_waits_for_claude_codes_lock_and_never_breaks_it(self):
-        gone = os.path.join(self.home, "gone")
+        os.makedirs(self.root, mode=0o700, exist_ok=True)
+        gone = os.path.join(self.root, "gone")
         path = self.config({gone: {}})
         os.mkdir(path + ".lock")
         now = [0.0]
@@ -77,10 +81,12 @@ class ForgetProjectsTests(Base):
         self.assertIn(gone, json.loads(self.read())["projects"])
 
     def test_unreadable_config_is_left_alone(self):
+        os.makedirs(self.root, mode=0o700, exist_ok=True)
         path = os.path.join(self.home, ".claude.json")
         with open(path, "w") as f:
             f.write("{not json")
-        self.assertEqual(ra.forget_projects(self.home, ["/x"])[1], "config_unreadable:JSONDecodeError")
+        gone = os.path.join(self.root, "x")
+        self.assertEqual(ra.forget_projects(self.home, [gone])[1], "config_unreadable:JSONDecodeError")
         with open(path) as f:
             self.assertEqual(f.read(), "{not json")
         self.assertFalse(os.path.exists(path + ".lock"))

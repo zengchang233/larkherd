@@ -141,16 +141,18 @@ class ExecTests(Tmp):
         self.assertTrue(ok, why)
         argv, workdir, _, err = sfx.build_engine_argv(norm, manifest, home=home, check_executable=False)
         self.assertEqual(err, "")
-        self.assertEqual(argv[:3], [home + "/bin/claude", "-p", "hi"])
+        self.assertEqual(argv[:3], [home + "/bin/claude", "-p", "--output-format"])
+        self.assertNotIn("hi", argv)
         self.assertIn("--dangerously-skip-permissions", argv)
         self.assertEqual(os.path.realpath(workdir), os.path.realpath(home + "/fd"))
 
 
 FAKE_CLAUDE = """#!%s
 import json, sys
+prompt = sys.stdin.read()
 print(json.dumps({"type": "system", "session_id": "sess-1"}), flush=True)
 print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "想一下"}]}}), flush=True)
-print(json.dumps({"type": "result", "result": "答：" + sys.argv[2], "session_id": "sess-1"}), flush=True)
+print(json.dumps({"type": "result", "result": "答：" + prompt, "session_id": "sess-1"}), flush=True)
 """
 
 
@@ -261,9 +263,11 @@ class FrontDeskTests(Tmp):
         with patch.multiple(config, CLAUDE="/h/.local/bin/claude", FRONTDESK_MODEL="claude-opus-5-5",
                             FRONTDESK_EFFORT="xhigh", create=True):
             cmd = desk.command("hi")
-        self.assertEqual(cmd[:3], ["/h/.local/bin/claude", "-p", "hi"])
+        self.assertEqual(cmd[:3], ["/h/.local/bin/claude", "-p", "--output-format"])
+        self.assertNotIn("hi", cmd)
+        self.assertNotIn("--append-system-prompt", cmd)
         self.assertIn("--dangerously-skip-permissions", cmd)
-        system = cmd[cmd.index("--append-system-prompt") + 1]
+        system = desk.engine("claude").system
         self.assertIn("SERVER_ROUTER.md", system)
         self.assertIn("服务器上", system)
         self.assertNotIn("--resume", cmd)

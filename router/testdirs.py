@@ -25,7 +25,6 @@ the live herdr use launchctl bootout/bootstrap (see autostart.py).
 """
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -35,6 +34,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import common  # noqa: E402
+import envpolicy  # noqa: E402
 import remote  # noqa: E402
 import remote_agent as ra  # noqa: E402
 
@@ -178,8 +178,7 @@ def run_herdr(name: str, args, run=None, environ=None, cfg_path=None, err=None) 
     if why:
         print(why, file=err)
         return 2
-    env = {k: v for k, v in (os.environ if environ is None else environ).items() if not k.startswith("HERDR_")}
-    env["HERDR_SESSION"] = name
+    env = envpolicy.clean_env(environ, extra={"HERDR_SESSION": name})
     try:
         return run([exe] + list(args), env=env).returncode
     except OSError as exc:

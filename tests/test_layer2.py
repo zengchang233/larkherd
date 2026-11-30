@@ -105,6 +105,10 @@ class FakeLaunchd:
 
 
 class AutostartTests(unittest.TestCase):
+    def setUp(self):
+        self._here_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._here_tmp.cleanup)
+
     def test_plists_use_login_path_herdr_always_kept_alive_bridge_only_after_crashes(self):
         import autostart
         with patch.object(autostart, "herdr_cfg", return_value={"executable": "/x/herdr", "session": "lark"}):
@@ -121,16 +125,17 @@ class AutostartTests(unittest.TestCase):
             self.assertIn("/opt/homebrew/bin", spec["EnvironmentVariables"]["PATH"])
             self.assertFalse(any(k.startswith(("CLAUDE", "HERDR_PANE")) for k in spec["EnvironmentVariables"]))
 
-    def install(self, agents, fake):
+    def install(self, agents, fake, force_restart_herdr=False):
         import autostart
 
         def no_subprocess(*a, **k):
             raise AssertionError("install reached a real subprocess")
-        with patch.object(autostart, "AGENTS", agents), patch.object(autostart, "launchctl", fake), \
+        with patch.object(autostart, "AGENTS", agents), patch.object(autostart, "HERE", Path(self._here_tmp.name)), \
+                patch.object(autostart, "launchctl", fake), \
                 patch.object(autostart.subprocess, "run", no_subprocess), \
                 patch.object(autostart, "herdr_cfg", return_value={"executable": "/x/herdr", "session": "lark"}), \
                 patch.dict(os.environ, {"BRIDGE_PYTHON": "/x/python"}):
-            return autostart.install()
+            return autostart.install(force_restart_herdr=force_restart_herdr)
 
     def test_install_skips_an_agent_whose_plist_is_unchanged_and_loaded(self):
         import autostart
@@ -159,14 +164,30 @@ class AutostartTests(unittest.TestCase):
             herdr_plist = agents / f"{autostart.HERDR_LABEL}.plist"
             old = plistlib.loads(herdr_plist.read_bytes())
             old["KeepAlive"] = {"SuccessfulExit": False}  # the plist an older install wrote
-            herdr_plist.write_bytes(plistlib.dumps(old))
+            old_bytes = plistlib.dumps(old)
+            herdr_plist.write_bytes(old_bytes)
             fake = FakeLaunchd(loaded=(autostart.HERDR_LABEL, autostart.BRIDGE_LABEL))
+            # Default: non-destructive skip when herdr plist changed while loaded (does not kill running sessions)
             out = self.install(agents, fake)
-            self.assertEqual(fake.verbs(autostart.HERDR_LABEL), ["bootout", "bootstrap"])
+            self.assertEqual(fake.verbs(autostart.HERDR_LABEL), [])
             self.assertEqual(fake.verbs(autostart.BRIDGE_LABEL), [])
-            self.assertEqual((out[autostart.HERDR_LABEL]["skipped"], out[autostart.HERDR_LABEL]["changed"]),
-                             (False, True))
+            self.assertEqual(
+                out[autostart.HERDR_LABEL],
+                {
+                    "plist": str(herdr_plist), "skipped": True, "changed": True, "written": False,
+                    "was_loaded": True, "restart_required": True, "reason": "herdr_restart_required",
+                    "bootstrap": None, "error": "",
+                },
+            )
             self.assertTrue(out[autostart.BRIDGE_LABEL]["skipped"])
+            self.assertEqual(herdr_plist.read_bytes(), old_bytes)
+            # Explicit force: bootout -> atomic write -> bootstrap
+            forced_fake = FakeLaunchd(loaded=(autostart.HERDR_LABEL, autostart.BRIDGE_LABEL))
+            forced = self.install(agents, forced_fake, force_restart_herdr=True)
+            self.assertEqual(forced_fake.verbs(autostart.HERDR_LABEL), ["bootout", "bootstrap"])
+            self.assertEqual(forced_fake.verbs(autostart.BRIDGE_LABEL), [])
+            self.assertEqual((forced[autostart.HERDR_LABEL]["skipped"], forced[autostart.HERDR_LABEL]["changed"],
+                              forced[autostart.HERDR_LABEL]["written"]), (False, True, True))
             self.assertIs(plistlib.loads(herdr_plist.read_bytes())["KeepAlive"], True)
 
     def test_install_loads_an_unchanged_agent_that_is_not_loaded(self):
@@ -517,6 +538,9 @@ class FakeAdapter:
         self.typed.append(text)
 
     def read(self, b, lines=45):
+        return self.screen_text
+
+    def read_for_trust(self, b, lines=45):
         return self.screen_text
 
 
@@ -957,28 +981,30 @@ class WorkdocTests(unittest.TestCase):
         calls = []
 
         def fake_lark(args, data=None, timeout=90):
-            calls.append(args)
+            calls.append((args, data))
             if "+fetch" in args:
                 return True, {"data": {"document": {"content": self.XML}}}, ""
             if "+update" in args:
                 return True, {"data": {"result": "success"}}, ""
-            if "+messages-send" in args:
-                return True, {"data": {"message_id": "om_card"}}, ""
+            if "/open-apis/im/v1/messages" in args:
+                return True, {"ok": True, "data": {"message_id": "om_card"}}, ""
             return True, {"data": {}}, ""
         with tempfile.TemporaryDirectory() as d, patch.object(workdoc, "STATE_DIR", Path(d)), \
                 patch.object(workdoc, "GROUPS", Path(d) / "groups.json"), patch.object(common, "lark", fake_lark):
             workdoc.save_state("alpha", {"doc_id": "doc1", "doc_url": "https://x/docx/doc1", "chat_id": "oc_1",
                                          "title": "写报告"})
             notes = workdoc.cmd_task("alpha", "done", "2")
-            upd = [c for c in calls if "+update" in c][0]
+            upd = [c for c, _ in calls if "+update" in c][0]
             self.assertEqual(upd[upd.index("--block-id") + 1], "k2")
             self.assertIn('done="true"', upd[upd.index("--content") + 1])
-            send = [c for c in calls if "+messages-send" in c][0]
-            card = json.loads(send[send.index("--content") + 1])
+            send_args, send_data = [(c, dt) for c, dt in calls if "/open-apis/im/v1/messages" in c][0]
+            self.assertNotIn("写报告", " ".join(send_args))
+            self.assertEqual(send_data["msg_type"], "interactive")
+            card = json.loads(send_data["content"])
             self.assertTrue(card["config"]["update_multi"])
             self.assertEqual(card["header"]["template"], "blue")
             self.assertIn("1/2", json.dumps(card, ensure_ascii=False))
-            pin = [c for c in calls if "put_top_notice" in " ".join(c)]
+            pin = [c for c, _ in calls if "put_top_notice" in " ".join(c)]
             self.assertEqual(pin[0][1], "POST")
             self.assertEqual(notes, [])
             with self.assertRaises(workdoc.WorkdocError):

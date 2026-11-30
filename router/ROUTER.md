@@ -40,7 +40,7 @@
      4. 恢复不了时退出码为 4，`error` 写着原因：会话号还有群开着、有进程在用这个会话号（不能两处同时写）、原目录或会话记录文件不在了、测试会话、没有关闭记录等。这时**不要**改用 `spawn_worker.py`，也不要新开一个会话冒充，把原因告诉用户，问他要不要新开。
      - 不要自己手敲 `claude --resume` / `herdr agent start --resume`：脚本会先查这个会话号没被任何进程或群占着。
    - **herdr 不可用时**：`spawn_session.py` 退出码为 3（返回 JSON 里有 fallback），改用
-     `python3 BRIDGE/spawn_worker.py --name w-<主题> --task "<完整任务说明>"` 起后台 headless worker，做完自动私信用户。
+     `python3 BRIDGE/spawn_worker.py --name w-<主题> --task - <<'EOF'`（通过 stdin 传入完整任务说明）起后台 headless worker，做完自动私信用户。
      跟进同一件事时用同一个名字再调一次，会接着原来的会话。
    - **通道本身要改代码或重启**：前台不自己改桥、不自己重启（会杀掉自己这一轮）。交给维护通道的会话，或者用
      `nohup BRIDGE/restart_when_idle.sh >/dev/null 2>&1 &`。
@@ -87,7 +87,7 @@
 - `spawn_session.py --title <短任务名> --task "<任务>" [--kind claude|codex|agy] [--host <机器名> --cwd <目录>]`：herdr 新标签页 + 新会话 + 新群（`--host` 时交给服务器桥，开在那台服务器自己的 herdr 里，群由服务器机器人建）。
 - `spawn_session.py --history [--query '<关键词>'] [--host <机器名>]`：查可恢复的已关闭会话（只读）；`spawn_session.py --resume <会话号或旧会话名> --quote '<原话>' --task "<任务>" [--host <机器名>]`：按原会话号恢复成新群（见上面「接回已关闭的旧会话」）。会话退出后登记表那一行保留原来的任务名，后面标「（已退出，群已解散）」。
 - `clusters.py sessions`：服务器桥现在看到的服务器会话，带群和能否派活；`clusters.py list` 列出集群和群归谁。
-- `spawn_worker.py --name <名字> --task "<任务>"`：起后台 worker；`--list` 列出已有 worker，会话 id 记在 `workers.json`。和 spawn_session 一样默认 Opus 5.5 + xhigh，可用 `--model` / `--effort` 覆盖。
+- `spawn_worker.py --name <名字> --task -`（stdin 传入任务说明，不经命令行参数暴露）：起后台 worker；`--list` 列出已有 worker，会话 id 记在 `workers.json`。和 spawn_session 一样默认 Opus 5.5 + xhigh，可用 `--model` / `--effort` 覆盖。
 - `ask.py --from <自己> --to <对方> "<任务>"`（`--info` 只通知）：会话之间互相派活，经桥贴进对方的群并打进对方终端。
 - `ask.py --frontdesk --to <对方> --quote '<用户原话>' '<说明>'`：前台派活专用（只认前台的工作目录），群里先贴用户原话。加 `--file <路径或 lark-file:消息id>` 附图片或文件（可多次，最多 9 个；`--image` 是旧写法）。
 - `ask.py --frontdesk --exit --to <会话名> --quote '<用户原话>'`：用户要关闭某个会话时用这个，不要用 `ask.py` 发 `/exit`（带 `--quote` 时打进去的是「原话 + /exit」，会被当成任务）。桥照群里 `/exit` 的流程走：忙时先 Esc，再 /exit，进程退出后解散群；群里会说明是用户经前台要求关闭的，并贴出原话。只认前台。只出不进的远端会话不会被动，结果里会说明。

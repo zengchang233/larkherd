@@ -432,17 +432,11 @@ def strip_payload(data: bytes, known: dict):
 
 
 def agent_env(base=None):
-    base = os.environ if base is None else base
-    env = {k: v for k, v in base.items()
-           if not k.startswith(envpolicy.IDENTITY_PREFIXES) and k not in ("TMUX", "TMUX_PANE")}
-    env[remote_agent.CRED_ENV] = "server"
-    return env
+    return envpolicy.clean_env(base, extra={remote_agent.CRED_ENV: "server"})
 
 
 def ssh_env(base=None):
-    base = os.environ if base is None else base
-    return {k: v for k, v in base.items()
-            if not k.startswith(envpolicy.IDENTITY_PREFIXES) and k not in ("TMUX", "TMUX_PANE")}
+    return envpolicy.clean_env(base)
 
 
 def target_of(cmd, nodes) -> str:
@@ -949,7 +943,7 @@ def _validate_agent_hello(hello_obj, *, body_len: int, has_eof: bool, has_valid_
                 req_keys | {"host_label", "resume"}):
             return False, None, None, 0, "bad_spawn_keys"
         if "resume" in hello_obj and not (isinstance(hello_obj["resume"], str)
-                                          and remote_agent._SID.match(hello_obj["resume"])):
+                                          and remote_agent._SID.fullmatch(hello_obj["resume"])):
             return False, None, None, 0, "bad_spawn_resume"
         if body_len != 0:
             return False, None, None, 0, "trailing_bytes"
@@ -965,6 +959,10 @@ def _validate_agent_hello(hello_obj, *, body_len: int, has_eof: bool, has_valid_
         ok_a, rebuilt, a_why = validate_and_rebuild_spawn_args(skind, sname, sargs)
         if not ok_a:
             return False, None, None, 0, a_why
+        if "resume" in hello_obj and not has_valid_epoch:
+            if any(tok in ("--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox")
+                   for tok in rebuilt):
+                return False, None, None, 0, "resume_bypass_requires_epoch"
         norm = dict(hello_obj, args=rebuilt)
         return True, mode, norm, 0, ""
 

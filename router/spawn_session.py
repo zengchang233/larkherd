@@ -66,8 +66,7 @@ REMOTE_REMINDER = ("\n\n（来自 Lark 前台的派活。回复一律用中文�
 
 
 def herdr(cfg, *args, timeout=60):
-    env = {k: v for k, v in clean_env().items() if not k.startswith("HERDR_")}
-    env["HERDR_SESSION"] = cfg["session"]
+    env = clean_env(extra={"HERDR_SESSION": cfg["session"]})
     proc = subprocess.run([cfg.get("executable") or "herdr"] + list(args), capture_output=True, text=True,
                           env=env, timeout=timeout)
     if proc.returncode:
@@ -256,7 +255,7 @@ def closed_sessions(groups, host=None, server=None) -> dict:
     live, best = _live_sids(groups), {}
     for key, g in groups.items():
         sid, cwd = g.get("session_id"), g.get("cwd")
-        if (g.get("status") != "closed" or not isinstance(sid, str) or not remote_agent._SID.match(sid)
+        if (g.get("status") != "closed" or not isinstance(sid, str) or not remote_agent._SID.fullmatch(sid)
                 or not cwd or sid in live or not _in_scope(key, g, host, server) or test_shaped(cwd)):
             continue
         if sid not in best or int(best[sid][1].get("closed") or 0) < int(g.get("closed") or 0):
@@ -289,7 +288,8 @@ def history_row(key, g, registry_path=None) -> dict:
     sid = g["session_id"]
     return {"name": g.get("name"), "host": h or None, "kind": g.get("kind") or "claude",
             "title": common.redact(_title(g, doc, registry_path))[:60],
-            "group": common.redact(str(g.get("group_name") or ""))[:60], "cwd": g.get("cwd"), "session_id": sid,
+            "group": common.redact(str(g.get("group_name") or ""))[:60],
+            "cwd": common.redact(str(g.get("cwd") or "")), "session_id": sid,
             "closed": closed, "closed_at": time.strftime("%m-%d %H:%M", time.localtime(closed)) if closed else "",
             "summary": common.redact(summary)[:SUMMARY_CAP],
             "resume": f"spawn_session.py --resume {sid}" + (f" --host {h}" if h else "")}
@@ -355,21 +355,20 @@ def _check_override(kind, model, effort):
 
 
 def resume_argv(g, name, sid, model=None, effort=None):
-    """(args, start flags not carried over): the session's own start flags (its recorded command line when there
-    is one) plus --resume <sid> (codex resume <id>, agy --conversation=<id>); --model / --effort given win."""
+    """(args, start flags not carried over): strictly validated start flags plus the engine's resume flag;
+    never clears start_argv or silently escalates to bypass when provenance is missing or restricted."""
     import groups as gm
     kind = g.get("kind") or "claude"
-    if kind == "claude" and g.get("start_argv") and (model or effort):
-        try:
-            args, dropped = remote_agent.relaunch_args(g["start_argv"], sid, model, effort), []
-        except ValueError as exc:
-            args, dropped = gm.resume_args(dict(g, start_argv=None), sid, model, effort)
-            dropped = [str(exc)] + dropped
-    else:
-        args, dropped = gm.resume_args(g, sid, model, effort)
+    args, reasons = gm.resume_args(g, sid, model, effort)
+    if args is None:
+        why = ", ".join(reasons) if reasons else "missing_permission_provenance"
+        manual = gm._manual_resume_command(kind, str(g.get("cwd") or ""), sid)
+        raise ResumeRefused(
+            f"为避免改变原权限或限制设置，拒绝自动恢复（{why}）。请手动在终端接回并按需补回原权限参数：{manual}"
+        )
     if kind == "claude" and "-n" not in args and "--name" not in args:
         args = ["-n", name] + args
-    return args, dropped
+    return args, []
 
 
 def local_transcript(kind, cwd, sid, home=None):
@@ -453,6 +452,73 @@ def resume(ref, title=None, task=None, quote=None, model=None, effort=None, host
             "model": _flag(args, ("--model", "-m")), "effort": _flag(args, ("--effort", "effort"))}
 
 
+_REMOTE_BYPASS_ARGS = {
+    "claude": ["--dangerously-skip-permissions"],
+    "codex": list(remote_agent.KIND_BYPASS["codex"]),
+    "agy": list(remote_agent.KIND_BYPASS["agy"]),
+}
+
+
+def _remote_resume_policy(g, kind: str, sid: str):
+    """Determine whether remote --resume may include bypass flags without ever silently escalating.
+    When start_argv / permission_provenance / start_argv_refused is recorded, enforce the exact same
+    sanitization and provenance checks as groups.resume_args; when unrecorded on a remote record,
+    resume without bypass and disclose that in `dropped`."""
+    import groups as gm
+    has_record = any(k in g for k in ("start_argv", "permission_provenance", "start_argv_refused"))
+    if not has_record:
+        return False, ["原权限参数未记录（为避免静默提权，本次未带跳过权限参数）"]
+    manual = gm._manual_resume_command(kind, str(g.get("cwd") or ""), sid)
+    raw_argv = g.get("start_argv")
+    if not raw_argv:
+        why = str(g.get("start_argv_refused") or "missing_permission_provenance")
+        raise ResumeRefused(
+            f"为避免改变原权限或限制设置，拒绝自动恢复（{why}）。请手动在终端接回并按需补回原权限参数：{manual}"
+        )
+    _, perm_info, refusal = gm.sanitize_start_argv(kind, raw_argv)
+    if refusal:
+        raise ResumeRefused(
+            f"为避免改变原权限或限制设置，拒绝自动恢复（{refusal}）。请手动在终端接回并按需补回原权限参数：{manual}"
+        )
+    prov = g.get("permission_provenance")
+    if prov is not None:
+        if not gm._provenance_matches(prov, kind, perm_info, sid=sid):
+            raise ResumeRefused(
+                f"为避免改变原权限或限制设置，拒绝自动恢复（conflicting_permission_provenance）。"
+                f"请手动在终端接回并按需补回原权限参数：{manual}"
+            )
+    elif not perm_info["explicit"]:
+        raise ResumeRefused(
+            f"为避免改变原权限或限制设置，拒绝自动恢复（missing_permission_provenance）。"
+            f"请手动在终端接回并按需补回原权限参数：{manual}"
+        )
+    perm_args = list(perm_info["perm_args"])
+    if perm_args == _REMOTE_BYPASS_ARGS[kind]:
+        return True, []
+    if not perm_args:
+        return False, []
+    raise ResumeRefused(
+        f"为避免丢失原权限或限制模式（{' '.join(perm_args)}），拒绝自动恢复。"
+        f"请手动在终端接回并按需补回原权限参数：{manual}"
+    )
+
+
+def _remote_resume_args(kind: str, name: str, model: str, effort: str, *, bypass: bool) -> list:
+    if kind == "claude":
+        perm = list(_REMOTE_BYPASS_ARGS["claude"]) if bypass else []
+        args = ["-n", name] + perm + common.model_args(model, effort)
+    elif kind == "codex":
+        perm = list(_REMOTE_BYPASS_ARGS["codex"]) if bypass else []
+        args = perm + remote_agent.kind_effort_args("codex", model, effort) + list(remote_agent.CODEX_QUIET)
+    else:
+        perm = list(_REMOTE_BYPASS_ARGS["agy"]) if bypass else []
+        args = perm + remote_agent.kind_effort_args("agy", model, effort)
+    ok, canonical, why = remote_agent.validate_spawn_args(kind, name, args)
+    if not ok:
+        raise ValueError(f"不支持的会话启动参数配置（{why}）")
+    return canonical
+
+
 def _resume_remote(host, key, g, title, task, quote, model, effort, old, one_shot=None) -> dict:
     """The same on a server host: its agent checks the session's record and that nothing holds the id there."""
     import remote
@@ -460,17 +526,21 @@ def _resume_remote(host, key, g, title, task, quote, model, effort, old, one_sho
     if host not in remote.hosts():
         raise ResumeRefused(f"--host 只能是 {'、'.join(remote.hosts())}")
     sid, kind, name, cwd = g["session_id"], g.get("kind") or "claude", g["name"], str(g["cwd"])
+    bypass, dropped = _remote_resume_policy(g, kind, sid)
+    if bypass and common.setting("SERVER_NODES"):
+        # No-epoch server relay refuses bypass flags on resumed sessions: safely downgrade to default approval mode.
+        bypass = False
+        dropped.append("服务器中转不带跳过权限参数（请在终端或群里确认操作）")
     m = model or g.get("model_seen") or common.setting(KIND_DEFAULTS[kind][0])
     e = effort or g.get("effort_seen") or common.setting(KIND_DEFAULTS[kind][1])
-    dropped = []
     try:
-        args = agent_args(kind, name, m, e)
+        args = _remote_resume_args(kind, name, m, e, bypass=bypass)
     except ValueError:
         if model or effort:
             raise
-        dropped = [f"上次的模型 {m} / {e}"]
+        dropped.append(f"上次的模型 {m} / {e}")
         m, e = common.setting(KIND_DEFAULTS[kind][0]), common.setting(KIND_DEFAULTS[kind][1])
-        args = agent_args(kind, name, m, e)
+        args = _remote_resume_args(kind, name, m, e, bypass=bypass)
     label = f"{name} · {title}"[:60]
     full = f"{host}/{name}"
     registry.upsert(full, f"{host}:{cwd}", title)
@@ -518,6 +588,33 @@ def _owned_by_server(host) -> bool:
     return server_link.owned_by_server(host)
 
 
+STDIN_JSON_MAX_BYTES = 256 * 1024
+
+
+def _read_stdin_json(stream=None) -> dict:
+    src = sys.stdin if stream is None else stream
+    buf = getattr(src, "buffer", None)
+    if buf is not None:
+        raw = buf.read(STDIN_JSON_MAX_BYTES + 1)
+        if len(raw) > STDIN_JSON_MAX_BYTES:
+            raise ValueError("stdin_json_too_large")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("stdin_json_invalid_utf8") from None
+    else:
+        text = src.read(STDIN_JSON_MAX_BYTES + 1)
+        if len(text.encode("utf-8")) > STDIN_JSON_MAX_BYTES:
+            raise ValueError("stdin_json_too_large")
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        raise ValueError("stdin_json_invalid") from None
+    if not isinstance(obj, dict):
+        raise ValueError("stdin_json_not_object")
+    return obj
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--title")
@@ -533,13 +630,36 @@ def main(argv=None) -> int:
     ap.add_argument("--history", action="store_true", help="列出可恢复的已关闭会话（只读）")
     ap.add_argument("--query", help="--history 的关键词（空格隔开，都要出现）")
     ap.add_argument("--limit", type=int, default=HISTORY_LIMIT, help="--history 最多列几条")
+    ap.add_argument("--stdin-json", action="store_true", help="从标准输入读取 JSON 参数对象（不把任务文本放在命令行参数中）")
     a = ap.parse_args(argv)
+    if a.stdin_json:
+        if a.history:
+            ap.error("--history 只查不开，不和 --stdin-json 一起用")
+        try:
+            data = _read_stdin_json()
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            return 2
+        allowed_fields = {"title", "task", "name", "cwd", "quote", "kind", "host", "model", "effort", "resume"}
+        if not set(data.keys()).issubset(allowed_fields):
+            print(json.dumps({"ok": False, "error": "stdin_json_unknown_fields"}, ensure_ascii=False))
+            return 2
+        for field in allowed_fields:
+            if field in data and data[field] is not None:
+                val = data[field]
+                if not isinstance(val, str):
+                    print(json.dumps({"ok": False, "error": f"stdin_json_bad_{field}"}, ensure_ascii=False))
+                    return 2
+                setattr(a, field, val)
+        if a.kind is not None and a.kind not in ("claude", "codex", "agy"):
+            print(json.dumps({"ok": False, "error": "stdin_json_bad_kind"}, ensure_ascii=False))
+            return 2
     if a.history and (a.resume or a.task or a.title):
         ap.error("--history 只查不开，不和 --resume / --task / --title 一起用")
     if a.resume and (a.name or a.cwd or a.kind):
         ap.error("--resume 沿用原会话的名字、目录和种类，不能再给 --name / --cwd / --kind")
     if not a.history and not a.resume and (a.title is None or a.task is None):
-        ap.error("新开会话要给 --title 和 --task")
+        ap.error("新开会话要给 --title 和 --task（或用 --stdin-json）")
     try:
         authorize_caller()
     except PermissionError as exc:

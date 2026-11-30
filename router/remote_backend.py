@@ -367,8 +367,7 @@ class RemoteBackend:
         import remote_agent
         transit = Path.home() / ".cache" / "lark-bridge" / "server" / "transit" / uuid.uuid4().hex[:12]
         try:
-            remote_agent._private_dir(str(transit.parent.parent))
-            remote_agent._private_dir(str(transit.parent))
+            remote_agent._ensure_managed_hierarchy(str(Path.home() / ".cache"), ("lark-bridge", "server", "transit"))
             got, why = remote_agent.fetch_attachments(str(Path.home()), refs, which="server", inbox=str(transit))
             if why:
                 raise AdapterError("remote_not_sent:" + why)
@@ -510,7 +509,7 @@ class RemoteBackend:
             return {"stage": "not_sent", "reason": f"gate:{kind}", "line": common.redact(line)}
         return {"stage": "unknown", "reason": f"no_result:{common.redact(line)[:80]}"}
 
-    def screen(self, label, sid, lines=None, wait=SCREEN_WAIT) -> Optional[str]:
+    def screen_event(self, label, sid, lines=None, wait=SCREEN_WAIT) -> Optional[dict]:
         req = str(next(self.req_ids))
         done = threading.Event()
         with self.lock:
@@ -520,9 +519,15 @@ class RemoteBackend:
         with self.lock:
             self.screen_events.pop(req, None)
             ev = self.screens.pop(req, None)
-        if not ev or ev.get("error"):
+        if not isinstance(ev, dict) or ev.get("error"):
             return None
-        return ev.get("text")
+        if ev.get("sid") is not None and ev.get("sid") != sid:
+            return None
+        return ev
+
+    def screen(self, label, sid, lines=None, wait=SCREEN_WAIT) -> Optional[str]:
+        ev = self.screen_event(label, sid, lines=lines, wait=wait)
+        return ev.get("text") if isinstance(ev, dict) else None
 
 
 class RemoteAdapter:
@@ -617,6 +622,39 @@ class RemoteAdapter:
         if text is None:
             raise AdapterError("remote_unavailable")
         return "\n".join(common.redact(text).rstrip("\n").splitlines()[-lines:])  # /status asks for the last 12, /screen for 45
+
+    def read_for_trust(self, binding: Binding, lines: int = 45) -> Optional[str]:
+        """Return a source-validated remote screen eligible for automatic folder-trust approval,
+        or None when offline, binding changed, trust_screen_safe is absent/False, or local redaction
+        alters the text. Never crops, calls broad splitlines(), or re-strips ANSI."""
+        if type(lines) is not int or not 1 <= lines <= 500:
+            return None
+        label, sid = binding.workspace_id, binding.native_session_value
+        if self.backend.link_state(label).get("status") != "connected":
+            return None
+        try:
+            self._check(binding)
+        except AdapterError:
+            return None
+        ev = self.backend.states.get(sid)
+        if (isinstance(ev, dict) and ev.get("status") == "blocked"
+                and isinstance(ev.get("screen"), str) and ev.get("screen")):
+            if ev.get("trust_screen_safe") is not True:
+                return None
+            text = ev["screen"]
+        else:
+            screen_ev_fn = getattr(self.backend, "screen_event", None)
+            if not callable(screen_ev_fn):
+                return None
+            res = screen_ev_fn(label, sid, lines)
+            if not isinstance(res, dict) or res.get("trust_screen_safe") is not True:
+                return None
+            text = res.get("text")
+            if not isinstance(text, str) or not text:
+                return None
+        if common.redact(text) != text:
+            return None
+        return text
 
     def open_tail(self, g: dict, offset=None, fgen=None):
         label, path = parse_remote_transcript(g["transcript"])
@@ -781,6 +819,11 @@ class CompositeAdapter:
 
     def read(self, binding, lines=45):
         return self._pick(binding.pane_id).read(binding, lines)
+
+    def read_for_trust(self, binding, lines=45):
+        target = self._pick(binding.pane_id)
+        reader = getattr(target, "read_for_trust", None)
+        return reader(binding, lines) if callable(reader) else None
 
     def prompt(self, binding, text, **kw):
         return self._pick(binding.pane_id).prompt(binding, text, **kw)

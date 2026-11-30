@@ -213,7 +213,8 @@ class TransportRuleTests(Base):
         self.assertEqual(refused.returncode, 125)
         self.assertEqual(calls, [])
         probe = (json.dumps({"op": "hello", "mode": "probe", "label": "node8"}) + "\n").encode("utf-8")
-        with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "TMUX": "/tmp/x", "CLAUDECODE": "1", "KEEP_ME": "1"}):
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "TMUX": "/tmp/x", "CLAUDECODE": "1",
+                                     "KEEP_ME": "1", "LC_EVIL": "1", "TZ": "UTC"}):
             res = self.transport(me="node8", local_run=local_run).run(remote.command("node8"), input=probe, timeout=5)
         self.assertEqual(res.stdout, b"ok")
         argv, kw = calls[0]
@@ -221,8 +222,8 @@ class TransportRuleTests(Base):
         self.assertEqual(json.loads(kw["input"].decode("utf-8")), {"op": "hello", "mode": "probe", "label": "node8"})
         env = kw["env"]
         self.assertEqual(env[ra.CRED_ENV], "server")
-        self.assertEqual(env.get("KEEP_ME"), "1")
-        for gone in ("HERDR_PANE_ID", "TMUX", "CLAUDECODE"):
+        self.assertEqual(env.get("TZ"), "UTC")
+        for gone in ("HERDR_PANE_ID", "TMUX", "CLAUDECODE", "KEEP_ME", "LC_EVIL"):
             self.assertNotIn(gone, env)
 
 

@@ -48,9 +48,9 @@ class TranscriptStateTests(unittest.TestCase):
         self.assertEqual(groups.resume_args(g, "S"), (["-n", "alpha", "--dangerously-skip-permissions", "--resume", "S",
                                                        "--model", "claude-sonnet-5-5"], []))
         g["start_argv"] = ["claude", "--add-dir", "/x"]
-        args, dropped = groups.resume_args(g, "S", "claude-opus-5-5", "xhigh")
-        self.assertEqual(dropped, ["--add-dir"])
-        self.assertEqual(args[-6:], ["--resume", "S", "--model", "claude-opus-5-5", "--effort", "xhigh"])
+        args, reasons = groups.resume_args(g, "S", "claude-opus-5-5", "xhigh")
+        self.assertIsNone(args)
+        self.assertEqual(reasons, ["unsupported_flag:--add-dir"])
 
 
 class ResumeBase(unittest.TestCase):
@@ -237,10 +237,12 @@ class HerdrRestartTests(ResumeBase):
 
     def test_two_groups_never_take_the_same_old_pane(self):
         self.prep()
-        other = dict(self.g, name="beta", chat_id="oc_2")
-        items = [("w1/alpha", self.g, ["--resume", "sid-1"], [], "idle"),
-                 ("w1/beta", other, ["--resume", "sid-2"], [], "idle")]
-        other["session_id"] = "sid-2"
+        other = dict(self.g, name="beta", chat_id="oc_2", session_id="sid-2")
+        if isinstance(self.g.get("permission_provenance"), dict):
+            other["permission_provenance"] = dict(self.g["permission_provenance"], session_id="sid-2")
+        self.gm.groups["w1/beta"] = other
+        items = [("w1/alpha", self.g, "sid-1", "claude", self.g["cwd"], None, None, "idle"),
+                 ("w1/beta", other, "sid-2", "claude", other["cwd"], None, None, "idle")]
         self.gm._resume_all(items, self.now[0], "herdr")
         self.assertEqual(self.preferred, ["w1:p1", None])
         self.assertEqual((self.g["pane_id"], other["pane_id"]), ("w1:p1", "w1:p9"))

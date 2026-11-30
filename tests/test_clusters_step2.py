@@ -567,7 +567,8 @@ class MacDeskTests(Tmp):
                      {"key": "node8/t", "sid": "s2", "group": "active", "input": True},
                      {"key": "ext1/closed", "sid": "s3", "group": "active", "input": False}]
         common.write_json(self.sessions, {"at": time.time(), "sessions": self.rows})
-        self.p = [patch.object(md, "SESSIONS", self.sessions), patch.object(md, "GROUPS", self.groups),
+        self.p = [patch.object(Path, "home", return_value=self.home),
+                  patch.object(md, "SESSIONS", self.sessions), patch.object(md, "GROUPS", self.groups),
                   patch.object(md, "_owned", side_effect=lambda h: h in ("ext1", "node8")),
                   patch.object(ask, "ASKS", self.home / "asks")]
         for p in self.p:
@@ -578,18 +579,27 @@ class MacDeskTests(Tmp):
             p.stop()
         super().tearDown()
 
-    def incoming(self):
-        f = self.home / "incoming" / "a.png"
-        f.parent.mkdir(exist_ok=True)
+    def incoming(self, rid="0123456789ab"):
+        d = self.home / ".cache" / "lark-bridge" / "server" / "incoming" / rid
+        d.mkdir(parents=True, exist_ok=True)
+        for p in (self.home / ".cache" / "lark-bridge",
+                  self.home / ".cache" / "lark-bridge" / "server",
+                  self.home / ".cache" / "lark-bridge" / "server" / "incoming",
+                  d):
+            os.chmod(p, 0o700)
+        f = d / "a.png"
         f.write_bytes(PNG)
+        os.chmod(f, 0o600)
         return [{"path": str(f), "kind": "image", "name": None, "size": len(PNG)}]
 
     def test_checks_before_anything(self):
-        self.assertEqual(md.ask({"to": "ext2/t"}, [], "r")["reason"], "not_owned_by_server")
-        self.assertEqual(md.ask({"to": "ext1/none"}, [], "r")["reason"], "no_such_session")
-        self.assertEqual(md.ask({"to": "ext1/t", "sid": "other"}, [], "r")["reason"], "session_changed")
+        rid = "0123456789ab"
+        self.assertEqual(md.ask({"to": "ext2/t"}, [], "bad")["reason"], "bad_rid")
+        self.assertEqual(md.ask({"to": "ext2/t"}, [], rid)["reason"], "not_owned_by_server")
+        self.assertEqual(md.ask({"to": "ext1/none"}, [], rid)["reason"], "no_such_session")
+        self.assertEqual(md.ask({"to": "ext1/t", "sid": "other"}, [], rid)["reason"], "session_changed")
         common.write_json(self.sessions, {"at": time.time() - 999, "sessions": self.rows})
-        self.assertEqual(md.ask({"to": "ext1/t"}, [], "r")["reason"], "session_list_stale")
+        self.assertEqual(md.ask({"to": "ext1/t"}, [], rid)["reason"], "session_list_stale")
 
     def test_dispatch_with_a_picture_to_an_outside_host_goes_over_the_gateway_and_is_posted(self):
         pushed, sent = {}, []

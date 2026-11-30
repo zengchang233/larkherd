@@ -16,11 +16,15 @@ install reloads an agent only when its plist changed or it is not loaded; an unc
 because reloading herdr stops every session running in it.
 The environment is launchd's plain one plus your login PATH, so nothing inherits a Claude session's identity.
 """
+import argparse
+import errno
 import json
 import os
 import plistlib
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -105,12 +109,61 @@ def loaded(label: str) -> dict:
     return info
 
 
-def install() -> dict:
+def _write_plist_atomic(path: Path, content: bytes) -> None:
+    if path.is_symlink():
+        raise PermissionError(f"unsafe symlink plist: {path}")
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _prepare_private_log(path: Path) -> None:
+    """Create or tighten a LaunchAgent log file to 0600 without following symlinks, hardlinks, or blocking on FIFOs."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise PermissionError("nofollow_unsupported")
+    target = Path(path)
+    if target.is_symlink():
+        raise PermissionError(f"unsafe log symlink: {target}")
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+             | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    fd = -1
+    try:
+        fd = os.open(str(target), flags, 0o600)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise PermissionError(f"unsafe log file: {target}")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.ENOTDIR):
+            raise PermissionError(f"unsafe log file: {target}") from exc
+        raise
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def install(force_restart_herdr: bool = False) -> dict:
     """Write and (re)load both agents. A label whose plist on disk is byte-for-byte the new one and whose job is
-    loaded is skipped: booting herdr out stops every session in it, so running install again must not do that."""
+    loaded is skipped. When herdr's plist changed while herdr is already loaded, default behavior is non-destructive
+    (no write, no bootout, no bootstrap) so active sessions are not terminated; pass force_restart_herdr=True
+    (--force-restart-herdr) to explicitly bootout, update, and bootstrap herdr."""
     AGENTS.mkdir(parents=True, exist_ok=True)
     out = {}
     for label, spec in plists().items():  # herdr first: the bridge's group sync needs its socket
+        for lp in dict.fromkeys(p for p in (spec.get("StandardOutPath"), spec.get("StandardErrorPath")) if p):
+            _prepare_private_log(Path(lp))
         path = AGENTS / f"{label}.plist"
         content = plistlib.dumps(spec)
         try:
@@ -121,13 +174,47 @@ def install() -> dict:
         if unchanged and is_loaded:
             out[label] = {"plist": str(path), "skipped": True, "reason": "unchanged_and_loaded"}
             continue
+        if label == HERDR_LABEL and is_loaded and not force_restart_herdr:
+            out[label] = {
+                "plist": str(path),
+                "skipped": True,
+                "changed": True,
+                "written": False,
+                "was_loaded": True,
+                "restart_required": True,
+                "reason": "herdr_restart_required",
+                "bootstrap": None,
+                "error": "",
+            }
+            continue
         if is_loaded:
-            launchctl("bootout", f"{domain()}/{label}")
-        path.write_bytes(content)
+            r_out = launchctl("bootout", f"{domain()}/{label}")
+            if label == HERDR_LABEL and r_out.returncode != 0:
+                out[label] = {
+                    "plist": str(path),
+                    "skipped": False,
+                    "changed": not unchanged,
+                    "written": False,
+                    "was_loaded": True,
+                    "restart_required": True,
+                    "reason": "bootout_failed",
+                    "bootout": False,
+                    "bootstrap": False,
+                    "error": (r_out.stderr or r_out.stdout or "").strip()[:200],
+                }
+                continue
+        _write_plist_atomic(path, content)
         r = launchctl("bootstrap", domain(), str(path))
-        out[label] = {"plist": str(path), "skipped": False, "changed": not unchanged, "was_loaded": is_loaded,
-                      "bootstrap": r.returncode == 0,
-                      "error": (r.stderr or r.stdout).strip()[:200] if r.returncode else ""}
+        out[label] = {
+            "plist": str(path),
+            "skipped": False,
+            "changed": not unchanged,
+            "written": True,
+            "was_loaded": is_loaded,
+            "restart_required": False,
+            "bootstrap": r.returncode == 0,
+            "error": (r.stderr or r.stdout or "").strip()[:200] if r.returncode else "",
+        }
     return out
 
 
@@ -148,13 +235,28 @@ def status() -> dict:
             for label in (HERDR_LABEL, BRIDGE_LABEL)}
 
 
-def main() -> int:
-    action = sys.argv[1] if len(sys.argv) > 1 else "status"
-    if action not in ("install", "uninstall", "status"):
-        print(__doc__)
-        return 2
-    print(json.dumps({"install": install, "uninstall": uninstall, "status": status}[action](), ensure_ascii=False,
-                     indent=1))
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="action")
+    p_ins = sub.add_parser("install")
+    p_ins.add_argument("--force-restart-herdr", action="store_true",
+                       help="明确强制 bootout 并重启已加载的 herdr（会中断其内所有会话）")
+    sub.add_parser("uninstall")
+    sub.add_parser("status")
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if not raw:
+        raw = ["status"]
+    try:
+        a = ap.parse_args(raw)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+    if a.action == "install":
+        res = install(force_restart_herdr=bool(a.force_restart_herdr))
+    elif a.action == "uninstall":
+        res = uninstall()
+    else:
+        res = status()
+    print(json.dumps(res, ensure_ascii=False, indent=1))
     return 0
 
 

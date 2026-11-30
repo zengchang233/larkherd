@@ -16,14 +16,14 @@ Walk the process tree upward from the caller, stopping at the nearest agent or r
 An unbound agent ancestor or spoofed agent environment variable yields an explicit "unverified" identity so callers
 never fall through to the interactive-terminal troubleshooting path.
 """
-import calendar
+import datetime
 import json
 import math
 import os
+import re
 import socket
 import stat
 import subprocess
-import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -261,14 +261,35 @@ def _match_proc_start(declared, live_start: str) -> bool:
     return live_sec is not None and declared_sec is not None and int(live_sec) == declared_sec
 
 
+_CTIME_UTC_RE = re.compile(
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"( [1-9]|[0-3][0-9]) ([0-2][0-9]):([0-5][0-9]):([0-5][0-9]) ([0-9]{4})$"
+)
+_CTIME_WDAYS = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4, "Sat": 5, "Sun": 6}
+_CTIME_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+
+
 def _parse_ctime_utc(text: str) -> Optional[int]:
-    """Seconds since the epoch for a UTC ctime string ("%a %b %d %H:%M:%S %Y"); None for anything else."""
-    if len(text) > 40:
+    """Seconds since the epoch for a locale-independent UTC ctime string ("%a %b %d %H:%M:%S %Y"); None otherwise."""
+    if not isinstance(text, str) or len(text) > 40:
         return None
+    m = _CTIME_UTC_RE.match(text)
+    if not m:
+        return None
+    wday_s, mon_s, day_s, hh_s, mm_s, ss_s, year_s = m.groups()
     try:
-        return calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
-    except (ValueError, OverflowError):
+        dt = datetime.datetime(
+            int(year_s), _CTIME_MONTHS[mon_s], int(day_s),
+            int(hh_s), int(mm_s), int(ss_s), tzinfo=datetime.timezone.utc,
+        )
+    except ValueError:
         return None
+    if dt.weekday() != _CTIME_WDAYS[wday_s]:
+        return None
+    return int(dt.timestamp())
 
 
 def native_session_metadata_conflicts(info: dict, pid: int, snap: dict, host: str) -> bool:

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+import envpolicy  # noqa: E402
 import platforms  # noqa: E402
 import remote_agent
 
@@ -45,11 +46,12 @@ process_argv = platforms.process_argv  # exact command line of a local process (
 def parent_shell(pid: int) -> bool:
     """Whether this process was started straight from an interactive shell (so the shell is still there to start
     it again after it exits)."""
+    cenv = envpolicy.clean_env()
     try:
         ppid = subprocess.run(["ps", "-o", "ppid=", "-p", str(int(pid))], capture_output=True, text=True,
-                              timeout=10).stdout.strip()
+                              timeout=10, env=cenv).stdout.strip()
         comm = subprocess.run(["ps", "-o", "comm=", "-p", ppid], capture_output=True, text=True,
-                              timeout=10).stdout.strip()
+                              timeout=10, env=cenv).stdout.strip()
     except (OSError, subprocess.SubprocessError, ValueError):
         return False
     return os.path.basename(comm.lstrip("-")) in remote_agent.SHELLS
@@ -135,15 +137,15 @@ class HerdrAdapter:
         return remote_agent.safe_herdr_name(value, fallback)
 
     def _env(self) -> Dict[str, str]:
-        # Inherited socket/pane context must never override the chosen server.
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
-        env["HERDR_SESSION"] = self.session
-        return env
+        # Allowlisted environment only; inherited socket/pane context never overrides the chosen server.
+        return envpolicy.clean_env(extra={"HERDR_SESSION": self.session})
 
     def _call(self, args: List[str], raw: bool = False):
+        kw = {"capture_output": True, "env": self._env(), "timeout": 15}
+        if not raw:
+            kw["text"] = True
         try:
-            result = self.run([self.executable] + args, capture_output=True,
-                              text=True, env=self._env(), timeout=15)
+            result = self.run([self.executable] + args, **kw)
         except subprocess.TimeoutExpired:
             raise AdapterError("timeout_delivery_may_be_unknown") from None
         except OSError:
@@ -151,7 +153,10 @@ class HerdrAdapter:
         if result.returncode:
             code = "herdr_command_failed"
             try:
-                value = json.loads(result.stderr)
+                err_raw = result.stderr
+                if isinstance(err_raw, (bytes, bytearray)):
+                    err_raw = bytes(err_raw).decode("utf-8", "replace")
+                value = json.loads(err_raw)
                 candidate = value.get("error", {}).get("code", "")
                 if re.fullmatch(r"[a-z][a-z0-9_]{0,79}", candidate):
                     code = candidate
@@ -159,7 +164,15 @@ class HerdrAdapter:
                 pass
             raise AdapterError(code)
         if raw:
-            return result.stdout
+            out = result.stdout
+            if isinstance(out, (bytes, bytearray)):
+                try:
+                    return bytes(out).decode("utf-8", "strict")
+                except UnicodeDecodeError:
+                    raise AdapterError("invalid_herdr_response") from None
+            if not isinstance(out, str):
+                raise AdapterError("invalid_herdr_response")
+            return out
         try:
             value = json.loads(result.stdout)
             if not isinstance(value, dict) or "error" in value:
@@ -279,6 +292,14 @@ class HerdrAdapter:
         self._check(binding)
         return self._call(["agent", "read", binding.pane_id, "--source", "visible",
                            "--lines", str(lines)], raw=True)
+
+    def read_for_trust(self, binding: Binding, lines: int = 45) -> Optional[str]:
+        """Read preserved raw screen output without universal-newline conversion for folder-trust verification."""
+        try:
+            raw = self.read(binding, lines)
+        except AdapterError:
+            return None
+        return raw if isinstance(raw, str) else None
 
     def read_ansi(self, binding: Binding) -> str:
         """The visible screen with colours (a dim placeholder in the input box is not a draft)."""

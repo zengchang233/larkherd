@@ -739,7 +739,7 @@ def probe(labels):
 def trial(labels, hours, log_path, stats_path, notify=None):
     """Dry run: keep the connections, log session changes and refusals, write counters. Posts nothing to groups."""
     table = hosts()
-    log_file = open(log_path, "a", encoding="utf-8")
+    log_file = common.open_private_append(log_path)
     lock = threading.Lock()
 
     def log(msg):
@@ -838,8 +838,9 @@ class patch_caps:
 
 
 def _notify(text):
-    subprocess.run([sys.executable, str(HERE / "notify.py"), "--from", "lark-bridge", text],
-                   capture_output=True, timeout=60)
+    from envpolicy import clean_env
+    subprocess.run([sys.executable, str(HERE / "notify.py"), "--from", "lark-bridge"],
+                   input=str(text or ""), text=True, capture_output=True, timeout=60, env=clean_env())
 
 
 def main(argv=None):

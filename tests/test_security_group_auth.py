@@ -1050,11 +1050,11 @@ class AttachmentAdmissionAndByteCapTests(unittest.TestCase):
         real_replace = os.replace
         calls = [0]
 
-        def fail_second_replace(src, dst):
+        def fail_second_replace(src, dst, **kw):
             calls[0] += 1
             if calls[0] == 2:
                 raise OSError("simulated replace failure")
-            return real_replace(src, dst)
+            return real_replace(src, dst, **kw)
         with patch.object(attachments.os, "replace", side_effect=fail_second_replace):
             with self.assertRaises(OSError):
                 attachments.download("om_i3", ["img_k1", "img_k2"], run=ok_img_run)

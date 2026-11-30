@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import selectors
 import shutil
 import signal
 import stat
@@ -43,6 +44,64 @@ READ_LIMIT = 1 << 20    # bytes read per transcript per scan
 TEXT_CAP = 20000        # characters kept per text field
 PROMPT_CAP = 4000
 EMPTY_EVERY = 60        # seconds between cursor-only batches (no items) per session
+
+# Standalone allowlist environment policy (exact literal parity with envpolicy.MANIFEST_ENV_CEILING).
+_ALLOWED_ENV_CEILING = frozenset({
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TMPDIR", "TERM", "TZ", "EDITOR", "VISUAL",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+    "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_EFFORT_LEVEL", "MAX_THINKING_TOKENS",
+    "CLAUDE_CONFIG_DIR", "BRIDGE_PYTHON",
+    "LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY",
+    "LC_MESSAGES", "LC_PAPER", "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
+})
+_IDENTITY_ENV_PREFIXES = (
+    "CLAUDECODE", "CLAUDE_CODE_SESSION", "CLAUDE_CODE_MESSAGING", "CLAUDE_CODE_HOST",
+    "CLAUDE_CODE_CHILD", "CLAUDE_CODE_SDK", "CLAUDE_AGENT_SDK", "CLAUDE_PID", "HERDR_",
+)
+
+
+def _clean_env(base=None, extra=None):
+    src = os.environ if base is None else base
+    env = {
+        k: v for k, v in src.items()
+        if k in _ALLOWED_ENV_CEILING and not k.startswith(_IDENTITY_ENV_PREFIXES)
+    }
+    env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    if extra:
+        env.update(extra)
+    return env
+
+
+# Nestable critical-section signal deferral so SIGTERM/SIGHUP/SIGPIPE never abort mid-lock or mid-staging.
+_critical_depth = 0
+_pending_termination = False
+
+
+def _termination_pending():
+    return _pending_termination
+
+
+def _handle_termination_signal(signum, frame):
+    global _pending_termination
+    if _critical_depth > 0:
+        _pending_termination = True
+        return
+    os._exit(0)
+
+
+@contextlib.contextmanager
+def _defer_termination():
+    global _critical_depth, _pending_termination
+    _critical_depth += 1
+    try:
+        yield
+    finally:
+        _critical_depth = max(0, _critical_depth - 1)
+        if _critical_depth == 0 and _pending_termination:
+            _pending_termination = False
+            raise SystemExit(0)
 
 # ------------------------------------------------------------------ redaction (before anything reaches stdout)
 _PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
@@ -775,15 +834,11 @@ def host_domain(proc="/proc", machine_id_path="/etc/machine-id"):
 def tmux_panes(run=subprocess.run):
     """Default tmux server only: {pane_id: {...}}; {} when no server is running."""
     fmt = "#{pane_id}\t#{pane_pid}\t#{session_name}\t#{window_id}\t#{pane_tty}\t#{pane_in_mode}"
-    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
-    try:
-        res = run(["tmux", "list-panes", "-a", "-F", fmt], capture_output=True, text=True, timeout=10, env=env)
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
+    out = _tmux(["list-panes", "-a", "-F", fmt], run, output="text")
     panes = {}
-    if res.returncode != 0:
+    if out is None:
         return panes
-    for line in res.stdout.splitlines():
+    for line in out.splitlines():
         cells = line.split("\t")
         if len(cells) != 6:
             continue
@@ -831,21 +886,34 @@ def herdr_bin():
     return None
 
 
+def _decode_exact_utf8(data):
+    """Decode raw subprocess bytes as strict UTF-8 without universal-newline translation.
+    Passes str values through (for unit-test mocks) and returns None on decode error or non-text."""
+    if isinstance(data, (bytes, bytearray)):
+        try:
+            return bytes(data).decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            return None
+    return data if isinstance(data, str) else None
+
+
 def _herdr(args, run=subprocess.run, timeout=15, raw=False):
-    """One herdr CLI call against this host's default herdr session: its result dict (or stdout with raw), or None."""
+    """One herdr CLI call against this host's default herdr session: its result dict (or exact-UTF8 raw stdout), or None."""
     exe = herdr_bin()
     if not exe or not HERDR_SESSION_NAME:
         return None
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
-    env["HERDR_SESSION"] = HERDR_SESSION_NAME
+    env = _clean_env(extra={"HERDR_SESSION": HERDR_SESSION_NAME})
+    kw = {"capture_output": True, "timeout": timeout, "env": env}
+    if not raw:
+        kw["text"] = True
     try:
-        res = run([exe] + list(args), capture_output=True, text=True, timeout=timeout, env=env)
+        res = run([exe] + list(args), **kw)
     except (OSError, subprocess.SubprocessError):
         return None
     if res.returncode != 0:
         return None
     if raw:
-        return res.stdout
+        return _decode_exact_utf8(res.stdout)
     try:
         value = json.loads(res.stdout)
     except (ValueError, TypeError):
@@ -1267,15 +1335,10 @@ def capture(pane, lines=None, run=subprocess.run):
     if is_herdr(pane):
         args = ["agent", "read", pane[len(HERDR_PREFIX):], "--source", "visible"]
         return _herdr(args + (["--lines", str(int(lines))] if lines else []), run, raw=True)
-    args = ["tmux", "capture-pane", "-p", "-t", pane]
+    args = ["capture-pane", "-p", "-t", pane]
     if lines:
         args += ["-S", "-%d" % int(lines)]
-    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
-    try:
-        res = run(args, capture_output=True, text=True, timeout=10, env=env)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return res.stdout if res.returncode == 0 else None
+    return _tmux(args, run, output="text")
 
 
 # ------------------------------------------------------------------ writes (step 3): one short ssh command each
@@ -1327,24 +1390,31 @@ def real_draft(escaped_screen):
     return None  # no input box on screen
 
 
-def _tmux(args, run, data=None):
-    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+def _tmux(args, run, data=None, *, output=None):
+    """Unified tmux runner: clean environment (no TMUX/TMUX_PANE), bounded timeout, binary capture without
+    universal-newline translation so exact CR/LF boundaries are preserved for screen validation."""
+    env = _clean_env()
+    kw = {"capture_output": True, "timeout": 10, "env": env}
+    if data is not None:
+        kw["input"] = data
     try:
-        res = run(["tmux"] + args, input=data, capture_output=True, timeout=10, env=env)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return res.returncode == 0
+        res = run(["tmux"] + list(args), **kw)
+    except (OSError, subprocess.SubprocessError):
+        return None if output is not None else False
+    if res.returncode != 0:
+        return None if output is not None else False
+    if output is None:
+        return True
+    out = res.stdout
+    if output == "bytes":
+        return out.decode("utf-8", "replace") if isinstance(out, (bytes, bytearray)) else str(out or "")
+    return _decode_exact_utf8(out)
 
 
 def _capture_escaped(pane, run):
     if is_herdr(pane):  # with colours, so real_draft can tell Claude Code's dim suggestion from a real draft
         return _herdr(["pane", "read", pane[len(HERDR_PREFIX):], "--source", "visible", "--ansi"], run, raw=True)
-    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
-    try:
-        res = run(["tmux", "capture-pane", "-e", "-p", "-t", pane], capture_output=True, timeout=10, env=env)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return res.stdout.decode("utf-8", "replace") if res.returncode == 0 else None
+    return _tmux(["capture-pane", "-e", "-p", "-t", pane], run, output="bytes")
 
 
 def _norm(text):
@@ -1543,10 +1613,60 @@ def _private_dir(path, tighten=True):
         raise OSError(errno.ELOOP, "link")
     os.makedirs(path, mode=0o700, exist_ok=True)
     st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, "not_dir")
     if st.st_uid != os.getuid():
         raise OSError(errno.EPERM, "owner")
     if tighten:
-        os.chmod(path, 0o700)
+        dir_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, dir_flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != os.getuid():
+                raise OSError(errno.EPERM, "owner")
+            if stat.S_IMODE(fst.st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+
+
+def _ensure_managed_hierarchy(host_base, segments):
+    """Ensure host_base exists without modifying its permissions, then create/tighten each managed
+    child component in segments with O_DIRECTORY|O_NOFOLLOW and fchmod(0o700). Returns final path."""
+    if not os.path.exists(host_base):
+        os.makedirs(host_base, exist_ok=True)
+    base_real = os.path.realpath(host_base)
+    dir_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    cur_fd = os.open(base_real, dir_flags)
+    cur_path = base_real
+    try:
+        st0 = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st0.st_mode):
+            raise OSError(errno.ENOTDIR, "not_dir")
+        for seg in segments:
+            if not seg or "/" in seg or seg in (".", ".."):
+                raise OSError(errno.EINVAL, "bad_segment")
+            try:
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(seg, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                raise OSError(errno.EPERM, "owner")
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                os.fchmod(cur_fd, 0o700)
+            cur_path = os.path.join(cur_path, seg)
+        return cur_path
+    finally:
+        os.close(cur_fd)
 
 
 def load_credentials(home, which=None):
@@ -1604,12 +1724,19 @@ MODEL_ALIASES = {"opus": "claude-opus-5-5", "fable": "claude-fable-5-2", "sonnet
                  "haiku": "claude-haiku-5-5"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _MODEL_ID = re.compile(r"^claude-[a-z]+(?:-\d+){1,3}(?:\[1m\])?$")
-_SID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_SID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 SHELLS = frozenset("bash zsh sh dash ksh tcsh csh".split()) | {"fi" "sh"}  # the friendly interactive shell too
+POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 # Start flags carried over to the relaunched session; anything else makes the relaunch refuse (it would be lost).
 RELAUNCH_KEEP = {"--dangerously-skip-permissions": 0, "--allow-dangerously-skip-permissions": 0,
                  "--permission-mode": 1, "-n": 1, "--name": 1}
 RELAUNCH_DROP = {"--model": 1, "--effort": 1, "--session-id": 1, "--fork-session": 0, "--continue": 0, "-c": 0}
+
+
+def _check_no_ctrl_argv(argv):
+    for tok in (argv or ()):
+        if not isinstance(tok, str) or _has_any_ctrl(tok):
+            raise ValueError("control_char_in_argv")
 
 
 def resolve_model(text):
@@ -1655,6 +1782,10 @@ def relaunch_args(argv, sid, model=None, effort=None):
     flags) with this model and effort; a model or effort not given keeps the one it was started with. The first
     prompt and the old --resume are dropped. ValueError(flag) for a start flag that cannot be carried over safely."""
     argv = list(argv or [])
+    _check_no_ctrl_argv(argv)
+    if (isinstance(sid, str) and _has_any_ctrl(sid)) or (isinstance(model, str) and _has_any_ctrl(model)) \
+            or (isinstance(effort, str) and _has_any_ctrl(effort)):
+        raise ValueError("control_char_in_argv")
     model = model or _flag_value(argv[1:], ("--model",))
     effort = effort or _flag_value(argv[1:], ("--effort",))
     keep, i = [], 1
@@ -1706,14 +1837,20 @@ def relaunch(agent, rec, req, escaped, status, still_ours, panes, sleep=time.sle
     herdr = is_herdr(pane)
     shell_pid = (proc_stat(pid, agent.proc) or {}).get("ppid") if herdr else (panes.get(pane) or {}).get("pane_pid")
     st, sh = proc_stat(pid, agent.proc), proc_stat(shell_pid, agent.proc) if shell_pid else None
-    if not st or not sh or st["ppid"] != shell_pid or sh["comm"].lstrip("-") not in SHELLS:
+    sh_comm = sh["comm"].lstrip("-") if sh else ""
+    if not st or not sh or st["ppid"] != shell_pid or sh_comm not in SHELLS:
         return {"stage": "not_sent", "reason": "no_shell_in_pane"}
+    if not herdr and sh_comm not in POSIX_SHELLS:
+        return {"stage": "not_sent", "reason": "non_posix_shell"}
     argv = _cmdline(pid, agent.proc)
     if not argv:
         return {"stage": "not_sent", "reason": "cmdline_unreadable"}
     try:
         args = relaunch_args(argv, sid, model, effort)
+        _check_no_ctrl_argv([argv[0]] + args)
     except ValueError as exc:
+        if str(exc) == "control_char_in_argv":
+            return {"stage": "not_sent", "reason": "control_char_in_argv"}
         return {"stage": "not_sent", "reason": "unknown_start_flag:" + re.sub(r"[^A-Za-z0-9_\-]", "", str(exc))[:40]}
     import shlex
     line = " ".join(shlex.quote(x) for x in [argv[0]] + args)
@@ -1735,14 +1872,11 @@ def relaunch(agent, rec, req, escaped, status, still_ours, panes, sleep=time.sle
             return {"stage": "unknown", "reason": "exit_timeout"}
         sleep(0.5)
     sleep(0.5)
-    try:
-        cur = run(["tmux", "display-message", "-p", "-t", pane, "#{pane_current_command}"], capture_output=True,
-                  text=True, timeout=10)
-        shell = (cur.stdout or "").strip() if cur.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        shell = ""
-    if shell not in SHELLS:
-        return {"stage": "unknown", "reason": "no_shell_after_exit", "command": redact(line)}
+    shell_raw = _tmux(["display-message", "-p", "-t", pane, "#{pane_current_command}"], run, output="text")
+    shell = shell_raw.strip().lstrip("-") if isinstance(shell_raw, str) else ""
+    if shell not in POSIX_SHELLS:
+        reason = "non_posix_shell" if shell in SHELLS else "no_shell_after_exit"
+        return {"stage": "unknown", "reason": reason, "command": redact(line)}
     if not _tmux(["send-keys", "-t", pane, "-l", line], run) or not _tmux(["send-keys", "-t", pane, "Enter"], run):
         return {"stage": "unknown", "reason": "relaunch_typing_failed", "command": redact(line)}
     deadline = clock() + 40
@@ -1777,7 +1911,10 @@ def relaunch_kind(agent, rec, req, escaped, status, still_ours, sleep=time.sleep
         return {"stage": "not_sent", "reason": "cmdline_unreadable"}
     try:
         args = kind_relaunch_args(kind, argv, sid, model, effort)
+        _check_no_ctrl_argv([kind] + args)
     except ValueError as exc:
+        if str(exc) == "control_char_in_argv":
+            return {"stage": "not_sent", "reason": "control_char_in_argv"}
         return {"stage": "not_sent", "reason": "unknown_start_flag:" + re.sub(r"[^A-Za-z0-9_\-]", "", str(exc))[:40]}
     import shlex
     line = " ".join(shlex.quote(x) for x in [kind] + args)
@@ -1916,7 +2053,7 @@ def open_paths(pids, proc="/proc", run=subprocess.run):
         return out
     try:
         res = run(["lsof", "-n", "-P", "-Fn", "-p", ",".join(str(p) for p in pids)], capture_output=True, text=True,
-                  timeout=10)
+                  timeout=10, env=_clean_env())
     except (OSError, subprocess.SubprocessError):
         return out
     return [line[1:] for line in (res.stdout or "").splitlines() if line.startswith("n/")]
@@ -1935,7 +2072,7 @@ def _children_map(proc="/proc", run=subprocess.run):
                 kids.setdefault(st["ppid"], []).append(int(n))
         return kids
     try:
-        res = run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10)
+        res = run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10, env=_clean_env())
     except (OSError, subprocess.SubprocessError):
         return kids
     for line in (res.stdout or "").splitlines():
@@ -1963,7 +2100,8 @@ def process_started(pid, proc="/proc", run=subprocess.run):
         tick = float(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100.0
         return bt + st["starttime"] / tick if bt is not None else None
     try:
-        res = run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=10)
+        res = run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=10,
+                  env=_clean_env())
         return time.mktime(time.strptime(" ".join((res.stdout or "").split()), "%a %b %d %H:%M:%S %Y"))
     except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
         return None
@@ -1995,7 +2133,7 @@ def lock_holders(path, proc="/proc", run=subprocess.run, uid=None):
                     continue
         return found
     try:
-        res = run(["lsof", "-t", "-n", "-P", real], capture_output=True, text=True, timeout=10)
+        res = run(["lsof", "-t", "-n", "-P", real], capture_output=True, text=True, timeout=10, env=_clean_env())
     except (OSError, subprocess.SubprocessError):
         return []
     return [int(x) for x in (res.stdout or "").split() if x.isdigit()]
@@ -2097,7 +2235,8 @@ def process_argv_any(pid, proc="/proc", run=subprocess.run):
     if argv or os.path.isdir(proc):
         return argv
     try:
-        res = run(["ps", "-o", "args=", "-p", str(int(pid))], capture_output=True, text=True, timeout=10)
+        res = run(["ps", "-o", "args=", "-p", str(int(pid))], capture_output=True, text=True, timeout=10,
+                  env=_clean_env())
         return (res.stdout or "").split()
     except (OSError, subprocess.SubprocessError, ValueError):
         return []
@@ -2272,9 +2411,13 @@ def kind_relaunch_args(kind, argv, sid, model=None, effort=None):
     """Arguments for `codex` / `agy` (argv[0] left out) that resume this very session with the same flags and this
     model and effort; what is not given keeps what it was started with. ValueError(flag) for a flag that cannot be
     carried over safely."""
+    argv = list(argv or [])
+    _check_no_ctrl_argv(argv)
+    if (isinstance(sid, str) and _has_any_ctrl(sid)) or (isinstance(model, str) and _has_any_ctrl(model)) \
+            or (isinstance(effort, str) and _has_any_ctrl(effort)):
+        raise ValueError("control_char_in_argv")
     if kind == "claude":
         return relaunch_args(argv, sid, model, effort)
-    argv = list(argv or [])
     keep_map, drop_map = (CODEX_KEEP, CODEX_DROP) if kind == "codex" else (AGY_KEEP, AGY_DROP)
     if kind == "codex":
         model = model or _flag_value(argv[1:], ("-m", "--model"))
@@ -2359,8 +2502,7 @@ def _herdr_err(args, run=subprocess.run, timeout=15):
     exe = herdr_bin()
     if not exe or not HERDR_SESSION_NAME:
         return None, "no_herdr"
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
-    env["HERDR_SESSION"] = HERDR_SESSION_NAME
+    env = _clean_env(extra={"HERDR_SESSION": HERDR_SESSION_NAME})
     try:
         res = run([exe] + list(args), capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
@@ -2380,25 +2522,527 @@ def _herdr_err(args, run=subprocess.run, timeout=15):
     return (value.get("result") if isinstance(value, dict) else None), None
 
 
-def trust_answer(screen, folder):
-    """Keys that say Yes to a folder-trust question about exactly this folder (Claude Code, codex, agy), or None
-    when the screen is anything else or the cursor is not on a Yes option."""
-    flat = re.sub(r"\s+", "", _ANSI.sub("", screen or ""))
-    if "trust" not in flat.lower() or re.sub(r"\s+", "", folder) not in flat:
+_TRUST_SGR_RE = re.compile(r"\x1b\[[0-9:;]*m")
+
+
+def _has_trust_unsafe_char(text, *, allow_lf=False):
+    """Return True if text contains any C0 control (except optional LF), DEL, C1 control
+    (including U+0085 NEL), or Unicode line/paragraph separator (U+2028, U+2029)."""
+    for ch in text:
+        o = ord(ch)
+        if o < 0x20:
+            if allow_lf and ch == "\n":
+                continue
+            return True
+        if o == 0x7F or 0x80 <= o <= 0x9F or ch in ("\u2028", "\u2029"):
+            return True
+    return False
+
+
+def _split_trust_physical_lines(screen):
+    """Strip only well-formed ANSI SGR color/style sequences, require uniform LF or uniform CRLF
+    transport line endings (rejecting mixed LF/CRLF where a path's trailing CR could fuse with LF),
+    fail closed on any remaining control or non-LF line-separator character (bare CR, VT, FF,
+    FS/GS/RS, stray ESC, C1/NEL U+0085, U+2028, U+2029), and split strictly on LF."""
+    cleaned = _TRUST_SGR_RE.sub("", screen)
+    if "\r" in cleaned:
+        lf_count = cleaned.count("\n")
+        crlf_count = cleaned.count("\r\n")
+        if lf_count == 0 or crlf_count != lf_count or cleaned.count("\r") != crlf_count:
+            return None
+        cleaned = cleaned.replace("\r\n", "\n")
+    if _has_trust_unsafe_char(cleaned, allow_lf=True):
         return None
-    lines = [l for l in _ANSI.sub("", screen or "").splitlines() if l.strip()]
-    cursor = [i for i, l in enumerate(lines) if re.match(r"^\s*[❯›>]\s+\S", l)]
-    if not cursor:
+    return cleaned.split("\n")
+
+
+def _prepare_remote_screen(text):
+    """Validate preserved raw screen characters BEFORE display redaction and never transmit unredacted secrets.
+    Returns (wire_text, trust_screen_safe_bool). When source validation passes (only uniform LF/CRLF
+    normalization and well-formed SGR stripping), sets trust_screen_safe=True ONLY if redact() leaves
+    the LF-joined physical lines unchanged; otherwise returns ordinary redact(text) with False."""
+    if not isinstance(text, str) or not text:
+        return (redact(text) if text is not None else None), False
+    phys = _split_trust_physical_lines(text)
+    if phys is not None:
+        norm = "\n".join(phys)
+        red = redact(norm)
+        return red, (red == norm)
+    return redact(text), False
+
+
+def _trust_canonical_folder(folder):
+    """Return canonical non-root absolute folder path or None."""
+    if not isinstance(folder, str) or not folder or _has_trust_unsafe_char(folder, allow_lf=False):
         return None
-    label = re.sub(r"^\s*[❯›>]\s*(?:\d+[.)]\s*)?", "", lines[cursor[-1]]).strip().lower()
-    if label.startswith("yes"):
+    if folder in ("~", "~/", "/", ".", ".."):
+        return None
+    if not folder.startswith("/") or os.path.normpath(folder) != folder:
+        return None
+    return folder
+
+
+def _trust_folder_forms(folder, home=None):
+    """Allowed exact path displays for folder (preserving internal spaces; never bare '~')."""
+    canon = _trust_canonical_folder(folder)
+    if not canon:
+        return []
+    forms = [canon]
+    if isinstance(home, str) and home and not _has_trust_unsafe_char(home, allow_lf=False):
+        h = os.path.normpath(home)
+        if h.startswith("/") and h != "/" and canon.startswith(h + "/"):
+            sub = canon[len(h):]
+            if len(sub) > 1:
+                forms.append("~" + sub)
+    return forms
+
+
+_TRUST_CLAUDE_QUICK_SHORT = "quick safety check: is this a project you created or one you trust?"
+_TRUST_CLAUDE_QUICK_FULL = (
+    "quick safety check: is this a project you created or one you trust? "
+    "(like your own code, a well-known open source project, or work from your team). "
+    "if not, take a moment to review what's in this folder first."
+)
+_TRUST_A_PROMPTS_EXACT = frozenset({
+    "do you trust the contents of this project?",
+    "is this a project you created or one you trust?",
+    _TRUST_CLAUDE_QUICK_SHORT,
+    _TRUST_CLAUDE_QUICK_FULL,
+})
+_TRUST_A_BODY_EXACT = frozenset({
+    "security guide",
+    "claude code'll be able to read, edit, and execute files here.",
+    "claude code will be able to read, edit, and execute files here.",
+})
+_TRUST_CODEX_QUESTION = "do you trust the contents of this directory?"
+_TRUST_CODEX_SUBTITLE = "working with untrusted contents comes with higher risk of prompt injection."
+_TRUST_CODEX_PROMPTS_EXACT = frozenset({
+    _TRUST_CODEX_QUESTION,
+    _TRUST_CODEX_QUESTION + " " + _TRUST_CODEX_SUBTITLE,
+})
+_TRUST_CONFLICT_PHRASES = (
+    "trust the contents of this directory",
+    "do you trust the contents of this project",
+    "is this a project you created or one you trust",
+    "quick safety check:",
+)
+_TRUST_CONFLICT_COMPACT = tuple(p.replace(" ", "") for p in _TRUST_CONFLICT_PHRASES)
+_TRUST_ALLOWED_NO = frozenset({"no", "no, exit", "no, quit"})
+_TRUST_CURSOR_RE = re.compile(r"^[ ]*[❯›>][ ]+(?:\d+[.)][ ]*)?(\S.*)$")
+_TRUST_OPT_RE = re.compile(r"^[ ]{2,}(?:\d+[.)][ ]*)?(\S.*)$")
+_TRUST_BORDER_RE = re.compile(r"^[ ]*[─━═│┃╭╮╰╯┌┐└┘├┤┬┴┼][ ─━═│┃╭╮╰╯┌┐└┘├┤┬┴┼]*$")
+_TRUST_FOOTER_SEP_RE = re.compile(r"[ ]+[·•|][ ]+")
+_TRUST_FOOTER_TOKENS = frozenset({
+    "enter to confirm",
+    "enter to select",
+    "enter to continue",
+    "enter confirm",
+    "press enter to continue",
+    "press enter to confirm",
+    "esc to cancel",
+    "esc to exit",
+    "esc cancel",
+    "↑/↓ navigate",
+    "↑/↓ to navigate",
+    "use ↑/↓ to navigate",
+    "↑/↓ to select",
+})
+
+
+def _extract_verbatim_wrapped_path(raw_segment_lines):
+    """Extract a verbatim path from contiguous non-empty ANSI-stripped physical lines without stripping trailing
+    spaces or collapsing whitespace across wrapped fragments. Rejects whitespace-only lines, trailing whitespace
+    on non-final lines, and mismatched indentation. Returns (path_str, ok_bool)."""
+    if not raw_segment_lines:
+        return None, False
+    for raw_ln in raw_segment_lines:
+        if not raw_ln or raw_ln.strip() == "":
+            return None, False
+    base_indent = len(raw_segment_lines[0]) - len(raw_segment_lines[0].lstrip(" "))
+    parts = []
+    for idx, raw_ln in enumerate(raw_segment_lines):
+        cur_indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+        if cur_indent != base_indent:
+            return None, False
+        part = raw_ln[base_indent:]
+        if not part:
+            return None, False
+        if idx == 0:
+            if not part.startswith(("/", "~/")):
+                return None, False
+        elif part.startswith(("/", "~/")):
+            return None, False
+        if idx < len(raw_segment_lines) - 1 and part[-1].isspace():
+            return None, False
+        parts.append(part)
+    return "".join(parts), True
+
+
+def _prose_lines_match_target(parts, target):
+    """Deterministic O(N) check that non-empty space-stripped lowercase lines `parts` match exact
+    static prose `target` across word-wraps (space at newline) or hard-wraps (mid-word)."""
+    if not parts:
+        return False
+    pos = 0
+    tlen = len(target)
+    for idx, part in enumerate(parts):
+        if not part:
+            return False
+        if idx > 0 and pos < tlen and target[pos] == " ":
+            pos += 1
+        end = pos + len(part)
+        if end > tlen or target[pos:end] != part:
+            return False
+        pos = end
+    return pos == tlen
+
+
+def _match_wrapped_prose(phys_lines, start_idx, allowed_exact, stop_options, max_lines=12):
+    """Consume one contiguous non-empty, non-option paragraph starting at `start_idx` and verify
+    that its wrapped lines match an exact static entry in `allowed_exact`.
+    Rejects whitespace-only lines and paragraphs exceeding `max_lines`.
+    Returns (end_idx, matched_target) or None."""
+    n = len(phys_lines)
+    parts = []
+    cur = start_idx
+    while cur < n and phys_lines[cur] != "" and not _is_trust_option_line(phys_lines[cur], stop_options):
+        if phys_lines[cur].strip() == "":
+            return None
+        if len(parts) >= max_lines:
+            return None
+        parts.append(phys_lines[cur].strip(" ").lower())
+        cur += 1
+    if not parts:
+        return None
+    for target in allowed_exact:
+        if _prose_lines_match_target(parts, target):
+            return cur, target
+    return None
+
+
+def _has_other_trust_wording(phys_lines, excluded_indices):
+    """Return True if any non-excluded line or contiguous non-excluded paragraph anywhere on
+    screen contains conflicting/embedded trust-question wording (single-line or wrapped)."""
+    def _run_conflicts(parts):
+        if not parts:
+            return False
+        joined = " ".join(parts)
+        if any(ph in joined for ph in _TRUST_CONFLICT_PHRASES):
+            return True
+        compact = "".join(p.replace(" ", "") for p in parts)
+        return any(ph in compact for ph in _TRUST_CONFLICT_COMPACT)
+
+    run_parts = []
+    for i, raw_ln in enumerate(phys_lines):
+        if i in excluded_indices or raw_ln == "":
+            if _run_conflicts(run_parts):
+                return True
+            run_parts = []
+            continue
+        low = raw_ln.strip(" ").lower()
+        if any(ph in low for ph in _TRUST_CONFLICT_PHRASES):
+            return True
+        run_parts.append(low)
+    return _run_conflicts(run_parts)
+
+
+def _extract_trust_option_label(raw_ln):
+    m = _TRUST_CURSOR_RE.match(raw_ln)
+    if m:
+        return True, m.group(1).strip(" ").lower()
+    m = _TRUST_OPT_RE.match(raw_ln)
+    if m:
+        return False, m.group(1).strip(" ").lower()
+    return False, None
+
+
+def _is_trust_option_line(raw_ln, allowed_labels):
+    _, label = _extract_trust_option_label(raw_ln)
+    return label is not None and label in allowed_labels
+
+
+def _is_trust_footer_or_border(raw_ln):
+    """Closed complete-line grammar for trust-dialog footers and box borders.
+    Accepts only truly-empty lines, pure box-drawing borders, or complete static hint lines formed
+    strictly from recognized tokens separated by known UI delimiters (no arbitrary suffixes)."""
+    if raw_ln == "":
+        return True
+    if _TRUST_BORDER_RE.fullmatch(raw_ln):
+        return True
+    if "\t" in raw_ln or _has_any_ctrl(raw_ln):
+        return False
+    stripped = raw_ln.strip(" ")
+    if not stripped:
+        return False
+    parts = _TRUST_FOOTER_SEP_RE.split(stripped.lower())
+    if not 1 <= len(parts) <= 4 or len(parts) != len(set(parts)):
+        return False
+    return all(part in _TRUST_FOOTER_TOKENS for part in parts)
+
+
+def _parse_option_block(phys_lines, start_idx, allowed_yes):
+    """Parse the contiguous trust-option block starting at `start_idx` (skipping leading truly-empty '' lines).
+    Every option line must match an exact allowed trust option (yes or no), and every line after the option block
+    must be empty, a box border, or a recognized footer hint (no trailing unrelated prompts/questions).
+    Returns (opt_start, opt_end) slice bounds into phys_lines, or None."""
+    allowed_all = allowed_yes | _TRUST_ALLOWED_NO
+    n = len(phys_lines)
+    i = start_idx
+    while i < n and phys_lines[i] == "":
+        i += 1
+    opt_start = i
+    yes_count = 0
+    while i < n and phys_lines[i] != "":
+        _, label = _extract_trust_option_label(phys_lines[i])
+        if label is None or label not in allowed_all:
+            break
+        if label in allowed_yes:
+            yes_count += 1
+        i += 1
+    opt_end = i
+    if yes_count != 1 or opt_end - opt_start > 4:
+        return None
+    for k in range(opt_end, n):
+        if not _is_trust_footer_or_border(phys_lines[k]):
+            return None
+    return opt_start, opt_end
+
+
+def _match_trust_dialog(phys_lines, forms):
+    """Parse one complete, unambiguous folder-trust dialog block (Claude Code/agy or Codex) over original
+    ANSI-stripped physical lines (preserving blank and whitespace-only lines). Recognizes complete static
+    question/prose paragraphs across narrow-terminal line wraps while preserving exact verbatim path checks,
+    full-screen conflict scanning, and closed option-block/footer grammars.
+    Returns (allowed_yes_labels_frozenset, opt_start, opt_end) or None."""
+    n = len(phys_lines)
+    def _has_screen_conflict(path_line_indices, q_start, q_end):
+        for k, raw_ln in enumerate(phys_lines):
+            if k in path_line_indices or raw_ln == "":
+                continue
+            if raw_ln.lstrip(" ").startswith(("/", "~/")):
+                return True
+        return _has_other_trust_wording(phys_lines, path_line_indices | set(range(q_start, q_end)))
+
+    # 1) Full-screen scan for all recognized workspace/directory headers
+    a_headers = []
+    you_are_in = []
+    for i, raw_ln in enumerate(phys_lines):
+        if raw_ln == "":
+            continue
+        low_ln = raw_ln.lower()
+        m_a = re.match(r"^[ ]*Accessing workspace:(.*)$", raw_ln)
+        if m_a:
+            a_headers.append((i, m_a.group(1)))
+        elif "accessing workspace:" in low_ln:
+            return None  # embedded/competing workspace header
+        if re.match(r"^[ ]*You are in[ ]*$", raw_ln):
+            return None  # incomplete competing header
+        m_y = re.match(r"^[ ]*You are in (.+)$", raw_ln)
+        if m_y:
+            you_are_in.append((i, m_y.group(1)))
+        elif re.match(r"^[ ]*You are in\s+(.+)$", raw_ln) or "you are in " in low_ln:
+            return None  # non-standard or embedded competing directory header
+
+    if a_headers:
+        if len(a_headers) != 1 or you_are_in:
+            return None
+        hdr_idx, rest = a_headers[0]
+        allowed_yes = frozenset({"yes, i trust this folder"})
+        allowed_all = allowed_yes | _TRUST_ALLOWED_NO
+
+        # Locate the unique exact Claude/agy prompt paragraph (supporting narrow-terminal wraps)
+        prompt_matches = []
+        cand = hdr_idx + 1
+        limit = min(n, hdr_idx + 11)
+        while cand < limit:
+            m_p = _match_wrapped_prose(phys_lines, cand, _TRUST_A_PROMPTS_EXACT, allowed_all)
+            if m_p is not None:
+                prompt_matches.append((cand, m_p[0]))
+                cand = m_p[0]
+            else:
+                cand += 1
+        if len(prompt_matches) != 1:
+            return None
+        prompt_start, prompt_end = prompt_matches[0]
+
+        # Extract the exact delimited path block between hdr_idx and prompt_start without dropping whitespace-only lines
+        path_raw_lines = []
+        path_line_indices = set()
+        if rest != "":
+            if rest.startswith(" "):
+                inline = rest[1:]
+                if inline == "":
+                    pass
+                elif inline.strip() == "":
+                    return None
+                else:
+                    path_raw_lines.append(inline)
+                    path_line_indices.add(hdr_idx)
+            elif rest.strip() == "":
+                return None
+            else:
+                path_raw_lines.append(rest)
+                path_line_indices.add(hdr_idx)
+
+        # Between hdr_idx+1 and prompt_start: allow leading truly-empty '' lines, then one contiguous physical path block,
+        # then trailing truly-empty '' lines before prompt_start. Any whitespace-only line or gap inside fails!
+        mid_start = hdr_idx + 1
+        mid_end = prompt_start
+        while mid_start < mid_end and phys_lines[mid_start] == "":
+            mid_start += 1
+        while mid_end > mid_start and phys_lines[mid_end - 1] == "":
+            mid_end -= 1
+        if mid_start < mid_end:
+            if path_raw_lines and mid_start > hdr_idx + 1:
+                return None  # blank gap between inline path and continuation
+            for k in range(mid_start, mid_end):
+                if phys_lines[k] == "" or phys_lines[k].strip() == "":
+                    return None  # blank or whitespace-only fragment inside path block
+                path_raw_lines.append(phys_lines[k])
+                path_line_indices.add(k)
+        if not path_raw_lines:
+            return None
+        extracted, ok = _extract_verbatim_wrapped_path(path_raw_lines)
+        if not ok or extracted not in forms:
+            return None
+
+        # Full-screen checks: no other standalone directory path and no other trust-question wording anywhere on screen
+        if _has_screen_conflict(path_line_indices, prompt_start, prompt_end):
+            return None
+
+        # Validate lines between prompt_end and the option block: ONLY truly-empty lines and recognized static
+        # Claude capability/security-guide paragraphs (which may also wrap in narrow terminals).
+        cur = prompt_end
+        seen_body = set()
+        while cur < n:
+            ln = phys_lines[cur]
+            if ln == "":
+                cur += 1
+                continue
+            if _is_trust_option_line(ln, allowed_all):
+                break
+            m_b = _match_wrapped_prose(phys_lines, cur, _TRUST_A_BODY_EXACT, allowed_all)
+            if m_b is None or m_b[1] in seen_body:
+                return None  # unrecognized intervening text, duplicate body, or unrelated question
+            seen_body.add(m_b[1])
+            cur = m_b[0]
+
+        opt_bounds = _parse_option_block(phys_lines, cur, allowed_yes)
+        if opt_bounds is None:
+            return None
+        return allowed_yes, opt_bounds[0], opt_bounds[1]
+
+    # Template B (Codex): find the unique exact Codex directory-trust prompt paragraph
+    if len(you_are_in) > 1:
+        return None
+    allowed_yes = frozenset({"yes, continue", "yes, i trust this folder"})
+    allowed_all = allowed_yes | _TRUST_ALLOWED_NO
+    codex_matches = []
+    cand = 0
+    while cand < n:
+        m_c = _match_wrapped_prose(phys_lines, cand, _TRUST_CODEX_PROMPTS_EXACT, allowed_all)
+        if m_c is not None:
+            codex_matches.append((cand, m_c[0], m_c[1]))
+            cand = m_c[0]
+        else:
+            cand += 1
+    if len(codex_matches) != 1:
+        return None
+    q_start, q_end, q_target = codex_matches[0]
+    # Any "You are in ..." anywhere at or after q_start is conflicting
+    if any(idx >= q_start for idx, _ in you_are_in):
+        return None
+
+    path_line_indices = set()
+    if len(you_are_in) == 1:
+        hdr_idx, path_val = you_are_in[0]
+        if q_start - hdr_idx > 6:
+            return None
+        # Every physical line strictly between "You are in <path>" and q_start MUST be truly empty ''!
+        # Any non-empty line (such as a wrapped path continuation "ect-other") is refused.
+        for k in range(hdr_idx + 1, q_start):
+            if phys_lines[k] != "":
+                return None
+        if path_val not in forms:
+            return None
+        path_line_indices.add(hdr_idx)
+    else:
+        # Standalone path block directly preceding q_start (separated only by truly-empty '' lines)
+        p_end = q_start
+        while p_end > 0 and phys_lines[p_end - 1] == "":
+            p_end -= 1
+        if p_end == 0:
+            return None
+        p_start = p_end
+        while p_start > 0 and phys_lines[p_start - 1] != "":
+            p_start -= 1
+        if p_end - p_start > 6:
+            return None
+        extracted, ok = _extract_verbatim_wrapped_path(phys_lines[p_start:p_end])
+        if not ok or extracted not in forms:
+            return None
+        path_line_indices.update(range(p_start, p_end))
+
+    # Full-screen checks: no competing standalone directory path and no other trust-question wording anywhere on screen
+    if _has_screen_conflict(path_line_indices, q_start, q_end):
+        return None
+
+    # Validate lines between q_end and the Codex option block: ONLY truly-empty lines or (at most one,
+    # if not already part of the prompt paragraph) the known Codex subtitle paragraph!
+    cur = q_end
+    seen_sub = (q_target != _TRUST_CODEX_QUESTION)
+    while cur < n:
+        ln = phys_lines[cur]
+        if ln == "":
+            cur += 1
+            continue
+        if _is_trust_option_line(ln, allowed_all):
+            break
+        if not seen_sub:
+            m_sub = _match_wrapped_prose(phys_lines, cur, frozenset({_TRUST_CODEX_SUBTITLE}), allowed_all)
+            if m_sub is not None:
+                seen_sub = True
+                cur = m_sub[0]
+                continue
+        return None  # unrecognized intervening text or unrelated question (e.g. "Trust accepted", "Run hook?")
+
+    opt_bounds = _parse_option_block(phys_lines, cur, allowed_yes)
+    if opt_bounds is None:
+        return None
+    return allowed_yes, opt_bounds[0], opt_bounds[1]
+
+
+def trust_answer(screen, folder, home=None):
+    """Keys that say Yes to an explicit folder-trust dialog for exactly this folder (Claude Code, codex, agy),
+    or None when the screen is anything else, ambiguous, incomplete, or targets another path."""
+    if not isinstance(screen, str) or not screen:
+        return None
+    forms = _trust_folder_forms(folder, home=home)
+    if not forms:
+        return None
+    phys_lines = _split_trust_physical_lines(screen)
+    if phys_lines is None:
+        return None
+    matched = _match_trust_dialog(phys_lines, forms)
+    if not matched:
+        return None
+    allowed_yes, opt_start, opt_end = matched
+    cursors = [i for i, l in enumerate(phys_lines) if _TRUST_CURSOR_RE.match(l)]
+    if len(cursors) != 1:
+        return None
+    cidx = cursors[0]
+    if not (opt_start <= cidx < opt_end):
+        return None
+    is_cur, label = _extract_trust_option_label(phys_lines[cidx])
+    if not is_cur:
+        return None
+    if label in allowed_yes:
         return ["enter"]
-    # Claude Code 2.x: "Accessing workspace: <folder> … Quick safety check" with the cursor on
-    # "No, exit" and "Yes, I trust this folder" right below it: one step down, then Enter. Nothing else is answered.
-    after = lines[cursor[-1] + 1] if cursor[-1] + 1 < len(lines) else ""
-    nxt = re.sub(r"^\s*(?:\d+[.)]\s*)?", "", after).strip().lower()
-    if label.startswith("no") and nxt.startswith("yes, i trust this folder"):
-        return ["down", "enter"]
+    # Adjacent negative -> exact affirmative layout strictly inside the same parsed option block
+    if label in _TRUST_ALLOWED_NO and cidx + 1 < opt_end:
+        nxt_cur, nxt_label = _extract_trust_option_label(phys_lines[cidx + 1])
+        if not nxt_cur and nxt_label in allowed_yes:
+            return ["down", "enter"]
     return None
 
 
@@ -2572,6 +3216,22 @@ def resume_transcript(kind, home, cwd, sid):
     return path if path and os.path.isfile(path) and os.path.getsize(path) > 0 else None
 
 
+def _own_proc_pids(proc="/proc"):
+    """This process and its same-UID Linux /proc ancestors (bounded to 64 hops) so a local caller
+    passing --resume <sid> does not collide with itself when invoking remote_agent."""
+    pids, pid, uid = set(), os.getpid(), os.getuid()
+    while pid and pid > 1 and pid not in pids and len(pids) < 64:
+        pids.add(pid)
+        st = proc_stat(pid, proc)
+        if not isinstance(st, dict) or st.get("uid") != uid:
+            break
+        nxt = st.get("ppid")
+        if not isinstance(nxt, int) or nxt <= 1:
+            break
+        pid = nxt
+    return pids
+
+
 def resume_held(kind, sid, home, proc="/proc", run=subprocess.run, agent=None):
     """Some process of this user already runs this session, or names its id on its command line (never two
     writers). True when it cannot be told."""
@@ -2583,12 +3243,12 @@ def resume_held(kind, sid, home, proc="/proc", run=subprocess.run, agent=None):
                              rdev=getattr(agent, "rdev", None))[0]
             if any(r.get("sid") == sid for r in found):
                 return True
-        uid, me, names = os.getuid(), os.getpid(), os.listdir(proc)
+        uid, own_pids, names = os.getuid(), _own_proc_pids(proc), os.listdir(proc)
     except Exception:
         return True
     needle = sid.encode()
     for p in names:
-        if not p.isdigit() or int(p) == me:
+        if not p.isdigit() or int(p) in own_pids:
             continue
         try:
             if os.stat(os.path.join(proc, p)).st_uid != uid:
@@ -2620,7 +3280,7 @@ def spawn_herdr(home, req, run=subprocess.run, sleep=time.sleep, agent=None):
             or not label.strip() or len(label) > 60 or not 1 <= _utf8_len(label) <= 240 or _has_any_ctrl(label)):
         return {"ok": False, "reason": "bad_request"}
     sid = req.get("resume")
-    if sid is not None and (not isinstance(sid, str) or not _SID.match(sid)):
+    if sid is not None and (not isinstance(sid, str) or not _SID.fullmatch(sid)):
         return {"ok": False, "reason": "bad_request"}
     cwd_raw = req.get("cwd")
     if cwd_raw is None:
@@ -2676,7 +3336,7 @@ def spawn_herdr(home, req, run=subprocess.run, sleep=time.sleep, agent=None):
         screen = _herdr(["agent", "read", pane, "--source", "visible", "--lines", "40"], run, raw=True) or ""
         out["looked"] += 1
         out["saw_trust"] = out["saw_trust"] or "trust" in screen.lower()
-        keys = trust_answer(screen, cwd) or trust_answer(screen, cwd.replace(home, "~", 1))
+        keys = trust_answer(screen, cwd, home=home)
         if keys:
             _herdr(["agent", "send-keys", pane] + keys, run)
             out["trusted"] = True
@@ -2817,7 +3477,7 @@ def move_to_herdr(agent, req, sleep=time.sleep, clock=time.monotonic):
         return {"stage": "unknown", "reason": "agent_start:" + err, "command": redact(line), "pane": pane}
     for _ in range(6):  # its folder was trusted when it first ran there; answer only that question if it comes
         keys = trust_answer(_herdr(["agent", "read", pane, "--source", "visible", "--lines", "40"], run, raw=True)
-                            or "", cwd)
+                            or "", cwd, home=agent.home)
         if keys:
             _herdr(["agent", "send-keys", pane] + keys, run)
             break
@@ -2894,69 +3554,103 @@ def make_test_dir(name):
 
 
 def forget_projects(home, paths, wait=10.0, clock=time.monotonic, sleep=time.sleep):
-    """Drop the ~/.claude.json "projects" entries (folder trust and history) of folders that no longer exist.
-    Claude Code rewrites that file all the time; it takes the lock <file>.lock (a directory, proper-lockfile style)
-    and re-reads the file under it before every save, so the same lock and a read-change-replace under it is safe.
-    Entries of folders that still exist are never touched. -> (removed keys, None) or ([], reason)."""
+    """Drop the ~/.claude.json "projects" entries (folder trust and history) of verified test folders that no longer
+    exist. Non-test paths are never modified even when supplied directly. External locks are never forcibly removed.
+    Termination signals are deferred from lock acquisition through lock release. -> (removed keys, None) or ([], reason)."""
+    canon_paths = []
+    for p in (paths or ()):
+        if not isinstance(p, str) or not is_test_dir(p):
+            continue
+        try:
+            real = os.path.realpath(p)
+        except (OSError, ValueError):
+            continue
+        if os.path.dirname(real) == test_root() and real not in canon_paths:
+            canon_paths.append(real)
+    if not canon_paths:
+        return [], None
     cfg = os.path.join(home, CLAUDE_CONFIG)
     lock = cfg + ".lock"
-    if os.path.islink(cfg) or not os.path.isfile(cfg):
-        return [], "no_config"
-    deadline = clock() + wait
-    while True:
-        try:
-            os.mkdir(lock, 0o700)
-            break
-        except FileExistsError:
-            if clock() >= deadline:
-                return [], "config_locked"
-            sleep(0.2)
-        except OSError as exc:
-            return [], "lock_failed:" + errno.errorcode.get(exc.errno or 0, "OSError")
-    tmp = None
     try:
-        with open(cfg, encoding="utf-8") as f:
-            data = json.load(f)
-        projects = data.get("projects") if isinstance(data, dict) else None
-        if not isinstance(projects, dict):
-            return [], None
-        gone = [k for k in dict.fromkeys(paths) if isinstance(k, str) and k in projects and not os.path.exists(k)]
-        if not gone:
-            return [], None
-        for k in gone:
-            del projects[k]
-        mode = os.stat(cfg).st_mode & 0o777
-        tmp = "%s.lark-%d.tmp" % (cfg, os.getpid())
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode or 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(data, indent=2, ensure_ascii=False))  # Claude Code's own layout
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, cfg)
-        tmp = None
-        return gone, None
-    except (OSError, ValueError) as exc:
-        return [], "config_unreadable:" + type(exc).__name__
-    finally:
-        if tmp:
+        st_cfg = os.lstat(cfg)
+    except OSError:
+        return [], "no_config"
+    if not stat.S_ISREG(st_cfg.st_mode) or st_cfg.st_uid != os.getuid():
+        return [], "no_config"
+    with _defer_termination():
+        lock_id = None
+        deadline = clock() + wait
+        while True:
+            if _termination_pending():
+                return [], "interrupted"
             try:
-                os.unlink(tmp)
+                os.mkdir(lock, 0o700)
+                lst = os.lstat(lock)
+                if stat.S_ISDIR(lst.st_mode) and not stat.S_ISLNK(lst.st_mode) and lst.st_uid == os.getuid():
+                    lock_id = (lst.st_dev, lst.st_ino)
+                break
+            except FileExistsError:
+                if clock() >= deadline:
+                    return [], "config_locked"
+                sleep(0.2)
+            except OSError as exc:
+                return [], "lock_failed:" + errno.errorcode.get(exc.errno or 0, "OSError")
+        tmp = None
+        try:
+            st_cur = os.lstat(cfg)
+            if not stat.S_ISREG(st_cur.st_mode) or st_cur.st_uid != os.getuid():
+                return [], "no_config"
+            with open(cfg, encoding="utf-8") as f:
+                data = json.load(f)
+            projects = data.get("projects") if isinstance(data, dict) else None
+            if not isinstance(projects, dict):
+                return [], None
+            gone = [k for k in canon_paths if k in projects and not os.path.exists(k)]
+            if not gone:
+                return [], None
+            for k in gone:
+                del projects[k]
+            mode = stat.S_IMODE(st_cur.st_mode) or 0o600
+            tmp = "%s.lark-%d-%s.tmp" % (cfg, os.getpid(), os.urandom(6).hex())
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), mode)
+            try:
+                os.fchmod(fd, mode)
             except OSError:
                 pass
-        try:
-            os.rmdir(lock)
-        except OSError:
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, indent=2, ensure_ascii=False))  # Claude Code's own layout
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, cfg)
+            tmp = None
+            return gone, None
+        except (OSError, ValueError) as exc:
+            return [], "config_unreadable:" + type(exc).__name__
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            if lock_id is not None:
+                try:
+                    lst_now = os.lstat(lock)
+                    if (stat.S_ISDIR(lst_now.st_mode) and not stat.S_ISLNK(lst_now.st_mode)
+                            and (lst_now.st_dev, lst_now.st_ino) == lock_id):
+                        os.rmdir(lock)
+                except OSError:
+                    pass
 
 
 def cleanup_test_dir(home, path, forget=forget_projects):
-    """Remove a test folder, its Claude Code transcripts and its ~/.claude.json entry. Only non-symlink folders
-    directly inside this user's test root and owned by this user."""
+    """Remove a test folder, its Claude Code transcripts and its ~/.claude.json entry. Uses only the single
+    canonical realpath verified as an immediate child of this user's test root."""
     path = str(path or "")
     if not path or not is_test_dir(path):
         return {"ok": False, "reason": "not_a_test_dir"}
     real = os.path.realpath(path)
-    if os.path.dirname(real) != test_root():
+    if os.path.dirname(real) != test_root() or not _strict_test_dir_path(real):
         return {"ok": False, "reason": "not_a_test_dir"}
     removed = []
     try:
@@ -2970,20 +3664,27 @@ def cleanup_test_dir(home, path, forget=forget_projects):
                 return {"ok": False, "reason": "not_ours"}
             shutil.rmtree(real)
             removed.append(real)
-        forms = list(dict.fromkeys((path, real)))
-        for form in forms:
-            if not _strict_test_dir_path(form):
-                continue
-            logs = os.path.join(home, ".claude", "projects", re.sub(r"[^A-Za-z0-9]", "-", form))
-            if os.path.isdir(logs) and not os.path.islink(logs):
-                shutil.rmtree(logs)
-                removed.append(logs)
+        claude_dir = os.path.join(home, ".claude")
+        projects_dir = os.path.join(claude_dir, "projects")
+        if (os.path.lexists(claude_dir) and not os.path.islink(claude_dir)
+                and os.path.lexists(projects_dir) and not os.path.islink(projects_dir)):
+            st_c = os.lstat(claude_dir)
+            st_p = os.lstat(projects_dir)
+            if (stat.S_ISDIR(st_c.st_mode) and st_c.st_uid == os.getuid()
+                    and stat.S_ISDIR(st_p.st_mode) and st_p.st_uid == os.getuid()):
+                logs = os.path.join(projects_dir, re.sub(r"[^A-Za-z0-9]", "-", real))
+                if os.path.lexists(logs) and not os.path.islink(logs):
+                    st_l = os.lstat(logs)
+                    if stat.S_ISDIR(st_l.st_mode) and st_l.st_uid == os.getuid():
+                        shutil.rmtree(logs)
+                        removed.append(logs)
     except OSError as exc:
         return {"ok": False, "reason": "remove_failed:" + errno.errorcode.get(exc.errno or 0, "OSError"),
                 "removed": removed}
-    gone, why = forget(home, forms)
+    canon = [real]
+    gone, why = forget(home, canon)
     out = {"ok": why is None, "removed": removed, "forgot": gone, "reason": why}
-    closed = close_herdr_panes(forms)
+    closed = close_herdr_panes(canon)
     if closed:
         out["closed_panes"] = closed
     return out
@@ -2993,11 +3694,15 @@ def close_herdr_panes(paths, run=subprocess.run, proc="/proc"):
     """After a test folder is gone: close the herdr panes still sitting in it, as the bridge does with the local herdr
     tab of a finished test session. Only a pane whose folder is that test folder and whose foreground is a plain shell
     (Claude has exited); anything else is left alone."""
+    canon_targets = {os.path.realpath(p) for p in (paths or ()) if isinstance(p, str) and is_test_dir(p)}
+    if not canon_targets:
+        return []
     listing = _herdr(["pane", "list"], run) or {}
     closed = []
     for pane in listing.get("panes") or []:
         cwd = re.sub(r" \(deleted\)$", "", str(pane.get("cwd") or ""))
-        if not isinstance(pane.get("pane_id"), str) or cwd not in paths or not is_test_dir(cwd):
+        if (not isinstance(pane.get("pane_id"), str) or not is_test_dir(cwd)
+                or os.path.realpath(cwd) not in canon_targets):
             continue
         info = (_herdr(["pane", "process-info", "--pane", pane["pane_id"]], run) or {}).get("process_info") or {}
         fg = [x.get("pid") for x in info.get("foreground_processes") or [] if isinstance(x, dict)]
@@ -3036,9 +3741,10 @@ def fetch_attachments(home, files, urlopen=None, now=None, which=None, inbox=Non
         kind, mid, key, idx, day = f.get("kind") or "image", f.get("message_id"), f.get("file_key"), f.get("index"), \
             f.get("day")
         name = f.get("name") if kind == "file" else None
-        if (not isinstance(mid, str) or not _MID.match(mid) or not isinstance(key, str)
-                or not (_KEY if kind == "image" else _FILE_KEY).match(key) or kind not in ("image", "file")
-                or not isinstance(idx, int) or not 1 <= idx <= 99 or not isinstance(day, str) or not _DAY.match(day)
+        if (not isinstance(mid, str) or not _MID.fullmatch(mid) or not isinstance(key, str)
+                or not (_KEY if kind == "image" else _FILE_KEY).fullmatch(key) or kind not in ("image", "file")
+                or isinstance(idx, bool) or not isinstance(idx, int) or not 1 <= idx <= 99
+                or not isinstance(day, str) or not _DAY.fullmatch(day)
                 or (kind == "file" and (not isinstance(name, str) or not name.strip() or len(name) > 1000))):
             return None, "bad_file_ref"
         if kind == "file" and file_verdict(name):
@@ -3125,7 +3831,96 @@ def fetch_attachments(home, files, urlopen=None, now=None, which=None, inbox=Non
 _STORED_NAME = re.compile(r"^[\w][\w.+\-]{0,200}$", re.UNICODE)
 
 
-def store_files(home, req, stream, now=None, folder=None):
+STORE_STDIN_TIMEOUT_S = 60.0
+
+
+def _read_exact_cancellable(stream, size, *, deadline, clock=time.monotonic):
+    """Read up to `size` bytes from `stream` without hanging on a stalled pipe when termination is pending
+    or `deadline` expires. Preserves any bytes already buffered by an upstream BufferedReader (e.g. hello line)."""
+    if size <= 0:
+        return b""
+    chunks = []
+    remaining = size
+    fd = None
+    is_reg = False
+    try:
+        cand = stream.fileno()
+        if isinstance(cand, int) and cand >= 0:
+            st = os.fstat(cand)
+            is_reg = stat.S_ISREG(st.st_mode)
+            fd = cand
+    except (AttributeError, OSError, ValueError):
+        fd = None
+
+    if fd is None or is_reg:
+        while remaining > 0:
+            if _termination_pending():
+                raise _Refused("interrupted")
+            if clock() >= deadline:
+                raise _Refused("stdin_timeout")
+            chunk = stream.read(min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    prev_blocking = True
+    try:
+        prev_blocking = os.get_blocking(fd)
+        os.set_blocking(fd, False)
+    except OSError:
+        raise _Refused("stdin_io_error")
+
+    sel = selectors.DefaultSelector()
+    use_buf = hasattr(stream, "read1")
+    try:
+        sel.register(fd, selectors.EVENT_READ)
+        while remaining > 0:
+            if _termination_pending():
+                raise _Refused("interrupted")
+            now = clock()
+            if now >= deadline:
+                raise _Refused("stdin_timeout")
+            if use_buf:
+                try:
+                    chunk = stream.read1(min(65536, remaining))
+                except BlockingIOError:
+                    chunk = b""
+                if chunk:
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                    continue
+                use_buf = False
+            step = min(0.05, max(0.0, deadline - now))
+            events = sel.select(timeout=step)
+            if _termination_pending():
+                raise _Refused("interrupted")
+            if not events:
+                continue
+            try:
+                chunk = os.read(fd, min(65536, remaining))
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        try:
+            sel.close()
+        except Exception:
+            pass
+        try:
+            os.set_blocking(fd, prev_blocking)
+        except OSError:
+            pass
+
+
+def store_files(home, req, stream, now=None, folder=None, *, timeout=STORE_STDIN_TIMEOUT_S, clock=time.monotonic):
     """store_files: pictures and files the other side already has (the server bot fetched them from Lark, or the
     Mac front desk forwarded the user's DM attachments), handed over on stdin right after the hello line, exactly
     req["files"][i]["size"] bytes each, checked against their sha256. Same rules as fetch_attachments: one folder per
@@ -3154,6 +3949,7 @@ def store_files(home, req, stream, now=None, folder=None):
             return {"ok": False, "reason": "file_too_large"}
         specs.append((name, size, digest, kind, shown))
     written, entries = [], []
+    deadline = clock() + max(0.05, float(timeout))
     try:
         if folder is None:
             root = os.path.join(home, INBOX_DIR)
@@ -3161,19 +3957,24 @@ def store_files(home, req, stream, now=None, folder=None):
             folder = os.path.join(root, day)
         _private_dir(folder)
         for name, size, digest, kind, shown in specs:
-            data = stream.read(size)
+            data = _read_exact_cancellable(stream, size, deadline=deadline, clock=clock)
             if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
                 raise _Refused("bad_bytes")
             if executable_bytes(data[:8]):
                 raise _Refused("file_refused:executable")
             path = os.path.join(folder, name)
             try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
             except FileExistsError:  # the same message handed over again: fine when it is the very same bytes
                 if not _same_file(path, size, digest):
                     raise
             else:
                 written.append(path)
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
                 with os.fdopen(fd, "wb") as fh:
                     fh.write(data)
             entries.append({"path": path, "kind": kind, "name": shown_name(shown) if shown else None, "size": size})
@@ -3196,10 +3997,281 @@ def store_files(home, req, stream, now=None, folder=None):
 SERVER_CODE = os.path.join(".local", "share", "lark-bridge-server", "router")  # the server bridge's deployed copy
 
 
-def server_request(home, hello, stream, run=subprocess.run):
-    """server_request (on a server node, from the Mac's server_link.py): store the forwarded attachments in a 0700
-    folder of this request, then let the deployed server bridge do the work (server_bridge.py mac-request). Only that
-    fixed program runs; the request itself is checked there."""
+def _pgroup_alive(pgid):
+    if not isinstance(pgid, int) or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _reap_server_pgroup(proc, pgid, *, grace_s=2.0, kill_wait_s=2.0):
+    """Terminate and reap both the direct server child and every surviving descendant in its owned process group.
+    Returns True ONLY when proc is reaped AND the entire process group is confirmed gone."""
+    own_pgid = os.getpgrp()
+    can_killpg = isinstance(pgid, int) and pgid > 0 and pgid != own_pgid
+
+    def _gone():
+        rc = proc.poll()
+        if rc is None:
+            return False
+        if can_killpg and _pgroup_alive(pgid):
+            return False
+        return True
+
+    if _gone():
+        return True
+
+    if can_killpg:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            proc.poll()
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+    elif proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    grace_by = time.monotonic() + max(0.0, float(grace_s))
+    while not _gone() and time.monotonic() < grace_by:
+        rem = max(0.0, grace_by - time.monotonic())
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=min(0.05, rem))
+            except subprocess.TimeoutExpired:
+                pass
+            except OSError:
+                break
+        else:
+            time.sleep(min(0.05, rem))
+
+    if not _gone():
+        if can_killpg:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                proc.poll()
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+        elif proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        kill_by = time.monotonic() + max(0.0, float(kill_wait_s))
+        while not _gone() and time.monotonic() < kill_by:
+            rem = max(0.0, kill_by - time.monotonic())
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=min(0.05, rem))
+                except subprocess.TimeoutExpired:
+                    pass
+                except OSError:
+                    break
+            else:
+                time.sleep(min(0.05, rem))
+
+    return _gone()
+
+
+def _run_cancellable_server_child(argv, payload_bytes, cwd, timeout=290, *, grace_s=2.0):
+    """Run server_bridge.py mac-request in its own process group, polling termination deferral and deadline,
+    supervising and reaping the entire owned process group and all pipe threads before returning.
+    Returns (CompletedProcess_or_None, error_code_or_None, cleanup_confirmed_bool)."""
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=_clean_env(),
+            start_new_session=True,
+        )
+    except OSError as exc:
+        code_name = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+        return None, "server_start_failed:" + code_name, True
+    except ValueError as exc:
+        return None, "server_start_failed:" + type(exc).__name__, True
+    pgid = proc.pid
+    out_chunks, err_chunks = [], []
+    stop_ev = threading.Event()
+    started_threads = []
+    timed_out = False
+    interrupted = False
+    setup_err = None
+    reaped_ok = False
+    threads_ok = False
+
+    def _read_pipe(pipe, dest):
+        sel = None
+        try:
+            fd = pipe.fileno()
+            sel = selectors.DefaultSelector()
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                stopping = stop_ev.is_set()
+                events = sel.select(timeout=0.02 if stopping else 0.05)
+                if events:
+                    hit_eof = False
+                    while True:
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            hit_eof = True
+                            break
+                        if not chunk:
+                            hit_eof = True
+                            break
+                        dest.append(chunk)
+                    if hit_eof or stopping:
+                        break
+                elif stopping:
+                    while True:
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except (BlockingIOError, OSError):
+                            break
+                        if not chunk:
+                            break
+                        dest.append(chunk)
+                    break
+        except Exception:
+            pass
+        finally:
+            if sel is not None:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    def _write_stdin(pipe, data):
+        sel = None
+        try:
+            if data:
+                fd = pipe.fileno()
+                view = memoryview(data)
+                off = 0
+                sel = selectors.DefaultSelector()
+                sel.register(fd, selectors.EVENT_WRITE)
+                while off < len(view) and not stop_ev.is_set():
+                    events = sel.select(timeout=0.05)
+                    if not events:
+                        continue
+                    try:
+                        n = os.write(fd, view[off:off + 65536])
+                    except BlockingIOError:
+                        continue
+                    except (BrokenPipeError, OSError):
+                        break
+                    if n <= 0:
+                        break
+                    off += n
+        except Exception:
+            pass
+        finally:
+            if sel is not None:
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    try:
+        try:
+            for p in (proc.stdin, proc.stdout, proc.stderr):
+                os.set_blocking(p.fileno(), False)
+            t_in = threading.Thread(target=_write_stdin, args=(proc.stdin, payload_bytes), daemon=True)
+            t_out = threading.Thread(target=_read_pipe, args=(proc.stdout, out_chunks), daemon=True)
+            t_err = threading.Thread(target=_read_pipe, args=(proc.stderr, err_chunks), daemon=True)
+            for t in (t_in, t_out, t_err):
+                t.start()
+                started_threads.append(t)
+        except Exception:
+            setup_err = "child_io_setup_failed"
+
+        if setup_err is None:
+            deadline = time.monotonic() + max(0.05, float(timeout))
+            while proc.poll() is None:
+                if _termination_pending():
+                    interrupted = True
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                time.sleep(0.05)
+            if not interrupted and not timed_out:
+                drain_by = time.monotonic() + 0.25
+                while time.monotonic() < drain_by and (t_out.is_alive() or t_err.is_alive()):
+                    time.sleep(0.02)
+    finally:
+        needs_reap = (interrupted or timed_out or setup_err is not None
+                      or proc.poll() is None or _pgroup_alive(pgid))
+        if needs_reap:
+            stop_ev.set()
+            reaped_ok = _reap_server_pgroup(proc, pgid, grace_s=grace_s)
+        else:
+            stop_ev.set()
+            reaped_ok = (proc.poll() is not None and not _pgroup_alive(pgid))
+        join_by = time.monotonic() + 2.0
+        for t in started_threads:
+            rem = max(0.0, join_by - time.monotonic())
+            t.join(timeout=rem)
+        threads_ok = all(not t.is_alive() for t in started_threads)
+        for p in (proc.stdin, proc.stdout, proc.stderr):
+            if p is not None and not p.closed:
+                try:
+                    p.close()
+                except OSError:
+                    pass
+        if not reaped_ok:
+            reaped_ok = _reap_server_pgroup(proc, pgid, grace_s=0.0, kill_wait_s=0.5)
+        else:
+            reaped_ok = (proc.poll() is not None and not _pgroup_alive(pgid))
+
+    cleanup_ok = bool(reaped_ok and threads_ok)
+    if not cleanup_ok:
+        return None, "cleanup_failed", False
+    if interrupted:
+        return None, "interrupted", True
+    if timed_out:
+        return None, "timeout", True
+    if setup_err is not None:
+        return None, setup_err, True
+    return subprocess.CompletedProcess(argv, proc.returncode, b"".join(out_chunks), b"".join(err_chunks)), None, True
+
+
+def server_request(home, hello, stream, run=subprocess.run, *, store_timeout=STORE_STDIN_TIMEOUT_S,
+                   child_timeout=290):
+    """server_request (on a server node, from the Mac's server_link.py): store the forwarded attachments in an
+    exclusively created 0700 folder of this request, then let the deployed server bridge do the work
+    (server_bridge.py mac-request). Termination signals are deferred across staging, child supervision, and cleanup."""
     rid, req = hello.get("rid"), hello.get("request")
     if not isinstance(rid, str) or not re.fullmatch(r"[0-9a-f]{12}", rid) or not isinstance(req, dict):
         return {"ok": False, "reason": "bad_request"}
@@ -3207,30 +4279,59 @@ def server_request(home, hello, stream, run=subprocess.run):
     script = os.path.join(code, "server_bridge.py")
     if not os.path.isfile(script) or os.path.islink(script):
         return {"ok": False, "reason": "server_bridge_not_deployed"}
-    entries, folder = [], None
-    if hello.get("files"):
-        folder = os.path.join(home, ".cache", "lark-bridge", "server", "incoming", rid)
-        res = store_files(home, {"files": hello["files"]}, stream, folder=folder)
-        if not res.get("ok"):
-            return res
-        entries = res["entries"]
-    try:
-        proc = run([sys.executable or "python3", script, "mac-request"], capture_output=True, timeout=290, cwd=code,
-                   input=json.dumps({"request": req, "files": entries, "rid": rid}).encode())
-        for raw in reversed(proc.stdout.decode("utf-8", "replace").splitlines()):
-            try:
-                out = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(out, dict) and "ok" in out:
-                return out
-        return {"ok": False, "reason": "server_no_answer", "rc": proc.returncode,
-                "err": redact(proc.stderr.decode("utf-8", "replace").strip())[-200:]}
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "reason": "server_timeout"}
-    finally:
-        if folder:
-            shutil.rmtree(folder, ignore_errors=True)
+    with _defer_termination():
+        entries, folder, created_folder = [], None, False
+        cleanup_ok = True
+        try:
+            if hello.get("files"):
+                try:
+                    incoming_root = _ensure_managed_hierarchy(
+                        os.path.join(home, ".cache"), ("lark-bridge", "server", "incoming")
+                    )
+                except OSError as exc:
+                    return {"ok": False, "reason": "incoming_dir_failed:" + errno.errorcode.get(exc.errno or 0, "OSError")}
+                folder = os.path.join(incoming_root, rid)
+                try:
+                    os.mkdir(folder, 0o700)
+                except FileExistsError:
+                    return {"ok": False, "reason": "request_dir_exists"}
+                except OSError as exc:
+                    return {"ok": False, "reason": "incoming_dir_failed:" + errno.errorcode.get(exc.errno or 0, "OSError")}
+                created_folder = True
+                res = store_files(home, {"files": hello["files"]}, stream, folder=folder, timeout=store_timeout)
+                if not res.get("ok"):
+                    return res
+                entries = res["entries"]
+            if _termination_pending():
+                return {"ok": False, "reason": "interrupted"}
+            argv = [sys.executable or "python3", script, "mac-request"]
+            payload_bytes = json.dumps({"request": req, "files": entries, "rid": rid}).encode()
+            if run is subprocess.run:
+                cleanup_ok = False
+                proc, status_err, c_ok = _run_cancellable_server_child(argv, payload_bytes, code, timeout=child_timeout)
+                cleanup_ok = bool(c_ok)
+                if not cleanup_ok:
+                    return {"ok": False, "reason": status_err or "cleanup_failed"}
+                if status_err == "timeout":
+                    return {"ok": False, "reason": "server_timeout"}
+                if status_err is not None:
+                    return {"ok": False, "reason": status_err}
+            else:
+                proc = run(argv, capture_output=True, timeout=child_timeout, cwd=code, input=payload_bytes, env=_clean_env())
+            for raw in reversed(proc.stdout.decode("utf-8", "replace").splitlines()):
+                try:
+                    out = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(out, dict) and "ok" in out:
+                    return out
+            return {"ok": False, "reason": "server_no_answer", "rc": proc.returncode,
+                    "err": redact(proc.stderr.decode("utf-8", "replace").strip())[-200:]}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "reason": "server_timeout"}
+        finally:
+            if created_folder and folder and cleanup_ok:
+                shutil.rmtree(folder, ignore_errors=True)
 
 
 def _same_file(path, size, digest) -> bool:
@@ -3246,32 +4347,77 @@ def _same_file(path, size, digest) -> bool:
 
 def stored_attachments(home, stored):
     """send() with files store_files already put on this host -> (entries, None) or (None, reason). Each path must be
-    a regular file of ours, directly in a day folder of ~/.lark-inbox, of the size stated."""
+    a private regular file of ours, directly inside a real non-symlink 8-digit day folder directly beneath ~/.lark-inbox,
+    of the exact size stated."""
     if not isinstance(stored, list) or not stored or len(stored) > MAX_FILES:
         return None, "too_many_files"
-    root = os.path.realpath(os.path.join(home, INBOX_DIR))
-    out, total_bytes = [], 0
-    for e in stored:
-        e = e if isinstance(e, dict) else {}
-        path, kind, size = e.get("path"), e.get("kind") or "image", e.get("size")
-        if not isinstance(path, str) or kind not in ("image", "file") or not isinstance(size, int) or isinstance(size, bool):
+    inbox_path = os.path.join(home, INBOX_DIR)
+    dir_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    leaf_flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                  | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        root_fd = os.open(inbox_path, dir_flags)
+    except OSError:
+        return None, "bad_stored_file"
+    try:
+        st_root = os.fstat(root_fd)
+        if not stat.S_ISDIR(st_root.st_mode) or st_root.st_uid != os.getuid() or (st_root.st_mode & 0o077):
             return None, "bad_stored_file"
-        parent = os.path.dirname(path)
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return None, "stored_file_missing"
-        if (os.path.realpath(os.path.dirname(parent)) != root or not _DAY.match(os.path.basename(parent))
-                or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size != size
-                or size <= 0 or size > (FILE_CAP if kind == "image" else DOC_CAP)):
-            return None, "bad_stored_file"
-        total_bytes += size
-        if total_bytes > TOTAL_ATTACH_CAP:
-            return None, "file_too_large"
-        name = e.get("name")
-        out.append({"path": path, "kind": kind, "name": shown_name(name) if isinstance(name, str) else None,
-                    "size": size})
-    return out, None
+        root_real = os.path.realpath(inbox_path)
+        out, total_bytes = [], 0
+        for e in stored:
+            e = e if isinstance(e, dict) else {}
+            path, kind, size = e.get("path"), e.get("kind") or "image", e.get("size")
+            if (not isinstance(path, str) or not path.startswith("/") or _has_any_ctrl(path)
+                    or ".." in path.split("/") or kind not in ("image", "file")
+                    or not isinstance(size, int) or isinstance(size, bool)):
+                return None, "bad_stored_file"
+            cap = FILE_CAP if kind == "image" else DOC_CAP
+            if size <= 0 or size > cap:
+                return None, "bad_stored_file"
+            parent = os.path.dirname(path)
+            day = os.path.basename(parent)
+            leaf = os.path.basename(path)
+            inbox_part = os.path.dirname(parent)
+            if (not _DAY.fullmatch(day) or not leaf or leaf in (".", "..")
+                    or os.path.islink(inbox_part) or os.path.islink(parent)
+                    or os.path.realpath(inbox_part) != root_real
+                    or os.path.realpath(parent) != os.path.join(root_real, day)):
+                return None, "bad_stored_file"
+            try:
+                day_fd = os.open(day, dir_flags, dir_fd=root_fd)
+            except OSError:
+                return None, "bad_stored_file"
+            try:
+                st_day = os.fstat(day_fd)
+                if not stat.S_ISDIR(st_day.st_mode) or st_day.st_uid != os.getuid() or (st_day.st_mode & 0o077):
+                    return None, "bad_stored_file"
+                try:
+                    leaf_fd = os.open(leaf, leaf_flags, dir_fd=day_fd)
+                except FileNotFoundError:
+                    return None, "stored_file_missing"
+                except OSError:
+                    return None, "bad_stored_file"
+                try:
+                    st = os.fstat(leaf_fd)
+                    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                            or st.st_nlink != 1 or (st.st_mode & 0o077)
+                            or st.st_size != size):
+                        return None, "bad_stored_file"
+                finally:
+                    os.close(leaf_fd)
+            finally:
+                os.close(day_fd)
+            total_bytes += size
+            if total_bytes > TOTAL_ATTACH_CAP:
+                return None, "file_too_large"
+            name = e.get("name")
+            out.append({"path": path, "kind": kind, "name": shown_name(name) if isinstance(name, str) else None,
+                        "size": size})
+        return out, None
+    finally:
+        os.close(root_fd)
 
 
 def fetch_files(home, files, urlopen=None, now=None):
@@ -4290,15 +5436,19 @@ class Agent:
             if is_herdr(pane):  # herdr knows the state; the coloured screen tells a real draft from a suggestion
                 status = herdr_status(getattr(self, "herdr_status", {}).get(pane), status)
                 draft = real_draft(_capture_escaped(pane, self.run) or "") if draft else draft
-        shown = redact(text) if status == "blocked" and text else None
+        if status == "blocked" and text:
+            shown, trust_safe = _prepare_remote_screen(text)
+        else:
+            shown, trust_safe = None, False
         digest = hashlib.sha1((shown or "").encode()).hexdigest()[:12]
-        key = (status, bool(draft), bool(copy_mode), digest)
+        key = (status, bool(draft), bool(copy_mode), digest, bool(trust_safe))
         if self.states.get(sid) == key:
             return
         self.states[sid] = key
         ev = {"ev": "state", "sid": sid, "status": status, "draft": bool(draft), "copy_mode": bool(copy_mode)}
         if shown is not None:
             ev["screen"] = shown
+            ev["trust_screen_safe"] = bool(trust_safe)
         self.emit(ev)
 
     def answer_screen(self, r):
@@ -4306,12 +5456,16 @@ class Agent:
         if not pane or r["sid"] not in self.tails:
             self.emit({"ev": "screen", "sid": r["sid"], "req": r.get("req"), "error": "not_tailed"})
             return
-        lines = r.get("lines") if isinstance(r.get("lines"), int) and 1 <= r["lines"] <= 200 else None
+        lines = r.get("lines") if type(r.get("lines")) is int and 1 <= r["lines"] <= 200 else None
         text = capture(pane, lines, run=self.run)
         if text is None:
             self.emit({"ev": "screen", "sid": r["sid"], "req": r.get("req"), "error": "capture_failed"})
             return
-        self.emit({"ev": "screen", "sid": r["sid"], "req": r.get("req"), "text": redact(text)})
+        shown, trust_safe = _prepare_remote_screen(text)
+        self.emit({
+            "ev": "screen", "sid": r["sid"], "req": r.get("req"),
+            "text": shown, "trust_screen_safe": bool(trust_safe),
+        })
 
     def watch(self, stream):
         threading.Thread(target=self.read_stdin, args=(stream,), daemon=True).start()
@@ -4356,10 +5510,13 @@ class Agent:
 
 
 def main(stream=None):
+    global _critical_depth, _pending_termination
+    _critical_depth = 0
+    _pending_termination = False
     stream = stream or sys.stdin.buffer
     for sig in (signal.SIGHUP, signal.SIGPIPE, signal.SIGTERM):
         try:
-            signal.signal(sig, lambda *a: os._exit(0))
+            signal.signal(sig, _handle_termination_signal)
         except (OSError, ValueError):
             pass
     hello = {}

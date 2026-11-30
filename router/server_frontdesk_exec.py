@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import selectors
+import shutil
 import signal
 import socket
 import stat
@@ -37,21 +38,28 @@ MANIFEST_VERSION = 1
 REQUEST_VERSION = 1
 MANIFEST_NAME = "frontdesk-exec.json"
 MANIFEST_LOCK_NAME = "frontdesk-exec.lock"
+GEMINI_LOCK_NAME = "gemini-rules.lock"
 RECORD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontdesk.process.json")
 
 SECURITY_FILE_MAX_BYTES = 16384
 JSON_MAX_DEPTH = 8
 REQUEST_LINE_MAX_BYTES = 1024 * 1024
+AGY_STDIN_MAX_BYTES = 1024 * 1024
 EVENT_LINE_MAX_BYTES = 1024 * 1024
 PROMPT_MAX_BYTES = 256 * 1024
 SYSTEM_MAX_BYTES = 64 * 1024
 RULES_MAX_BYTES = 22000
+GEMINI_EXISTING_MAX_BYTES = 64 * 1024
 PATH_MAX_BYTES = 4096
 INPUT_DEADLINE_S = 10.0
+STDIN_DELIVERY_DEADLINE_S = 10.0
 CHILD_CANCEL_GRACE_S = 3.0
 POST_EXIT_DRAIN_S = 0.25
 POST_EXIT_DRAIN_MAX_BYTES = EVENT_LINE_MAX_BYTES + 262144
 DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+GEMINI_BRIDGE_MARKER = "<!-- lark-bridge-managed:frontdesk-rules -->"
+GEMINI_LEGACY_PREFIX = "# Lark 前台说明（agy）\n\n这个文件由桥（router/frontdesk_engine.py）在每轮开始前重新生成，不要手改；"
 
 ALLOWED_ENV_CEILING = frozenset({
     "HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TMPDIR", "TERM", "TZ", "EDITOR", "VISUAL",
@@ -658,11 +666,32 @@ def canonical_manifest_bytes(manifest: dict) -> bytes:
     return (json.dumps(norm, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def _forbidden_host_dirs(home: str) -> set:
+    """Public or host-owned ancestor directories that must never be used or chmodded as a bridge WORKDIR."""
+    abs_home = os.path.abspath(str(home))
+    real_home = os.path.realpath(abs_home)
+    out = {
+        "/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp",
+        os.path.realpath("/tmp"), abs_home, real_home,
+    }
+    for base in (abs_home, real_home):
+        for rel in (".config", ".cache", ".local", os.path.join(".local", "share"),
+                    "Library", os.path.join("Library", "LaunchAgents")):
+            p = os.path.normpath(os.path.join(base, rel))
+            out.add(p)
+            try:
+                out.add(os.path.realpath(p))
+            except OSError:
+                pass
+    return out
+
+
 def _validate_resolved_workdir(workdir_expr: str, home: str):
-    target_home = os.path.realpath(str(home))
     resolved = resolve_manifest_path(workdir_expr, home)
-    real_wd = os.path.realpath(resolved)
-    if resolved == "/" or real_wd == "/" or os.path.abspath(resolved) == os.path.abspath(str(home)) or real_wd == target_home:
+    abs_wd = os.path.abspath(resolved)
+    real_wd = os.path.realpath(abs_wd)
+    forbidden = _forbidden_host_dirs(home)
+    if abs_wd in forbidden or real_wd in forbidden:
         return None
     return resolved
 
@@ -881,8 +910,27 @@ def validate_request(obj):
     }, ""
 
 
-def build_engine_argv(req: dict, manifest: dict, home: str, *, check_executable: bool = True):
+def encode_engine_stdin(req: dict) -> bytes:
+    """Encode the validated prompt for engine stdin delivery (raw UTF-8 for claude, NDJSON user event for agy)."""
+    kind = req["kind"]
+    prompt = req["prompt"]
+    if kind == "claude":
+        return prompt.encode("utf-8", errors="strict")
+    if kind == "agy":
+        encoded = (
+            json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False, separators=(",", ":"))
+            + "\n"
+        ).encode("utf-8", errors="strict")
+        if len(encoded) > AGY_STDIN_MAX_BYTES:
+            raise ValueError("request_too_large")
+        return encoded
+    raise ValueError("bad_request")
+
+
+def build_engine_argv(req: dict, manifest: dict, home: str, *, check_executable: bool = True,
+                      system_prompt_file: str = None):
     """Derive engine argv, resolved workdir, and environment strictly from validated request + manifest.
+    Prompts travel over stdin and Claude system instructions travel via a private 0600 file; neither appears in argv.
     Returns (argv, workdir, env, error_code)."""
     kind = req["kind"]
     opts = req["options"]
@@ -901,7 +949,7 @@ def build_engine_argv(req: dict, manifest: dict, home: str, *, check_executable:
             return None, None, None, "tool_unavailable"
     env = build_child_env(manifest, home)
     if kind == "claude":
-        argv = [tool_path, "-p", req["prompt"], "--output-format", "stream-json", "--verbose"]
+        argv = [tool_path, "-p", "--output-format", "stream-json", "--verbose"]
         if opts["permission_mode"] == "bypass":
             argv.append("--dangerously-skip-permissions")
         if opts["model"]:
@@ -909,13 +957,15 @@ def build_engine_argv(req: dict, manifest: dict, home: str, *, check_executable:
         if opts["effort"]:
             argv += ["--effort", opts["effort"]]
         if opts["system"]:
-            argv += ["--append-system-prompt", opts["system"]]
+            if not isinstance(system_prompt_file, str) or not system_prompt_file:
+                return None, None, None, "system_prompt_file_failed"
+            argv += ["--append-system-prompt-file", system_prompt_file]
         if opts["resume"]:
             argv += ["--resume", opts["resume"]]
         elif not opts["fresh_next"] and opts.get("parent_session"):
             argv += ["--resume", opts["parent_session"], "--fork-session"]
     else:
-        argv = [tool_path, "-p", req["prompt"], "--output-format", "stream-json"]
+        argv = [tool_path, "--input-format", "stream-json", "--output-format", "stream-json"]
         if opts["model"]:
             argv += ["--model", opts["model"]]
         if opts["effort"]:
@@ -1301,20 +1351,249 @@ def _terminate_child(proc, grace_s: float = CHILD_CANCEL_GRACE_S) -> None:
             pass
 
 
-def _ensure_workdir(workdir: str) -> None:
-    """Create (0700) or verify workdir is a real directory owned by current UID (never a symlink)."""
+class RulesFileError(PermissionError):
+    """Structured fail-closed error when validating or writing GEMINI.md."""
+
+    def __init__(self, code: str):
+        self.code = str(code or "rules_file_unsafe")
+        super().__init__(self.code)
+
+
+def is_bridge_managed_rules(text: str) -> bool:
+    """True only when an existing GEMINI.md is empty/whitespace or carries the exact bridge provenance header."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.lstrip("\ufeff")
+    if not stripped.strip():
+        return True
+    return stripped.startswith(GEMINI_BRIDGE_MARKER) or stripped.startswith(GEMINI_LEGACY_PREFIX)
+
+
+def _workdir_anchor_and_segments(abs_wd: str, home: str) -> tuple:
+    """Resolve ONLY trusted OS/home anchor aliases once, returning (anchor_dir, rel_segments) so every
+    subsequent component is walked strictly with O_DIRECTORY|O_NOFOLLOW (rejecting user-controlled symlinks)."""
+    abs_home = os.path.abspath(str(home))
+    real_home = os.path.realpath(abs_home)
+    if abs_wd.startswith(abs_home + "/"):
+        rel = abs_wd[len(abs_home) + 1:]
+        anchor = real_home
+    elif abs_wd.startswith(real_home + "/"):
+        rel = abs_wd[len(real_home) + 1:]
+        anchor = real_home
+    elif abs_wd.startswith("/tmp/") and os.path.islink("/tmp"):
+        rel = abs_wd[len("/tmp/"):]
+        anchor = os.path.realpath("/tmp")
+    elif abs_wd.startswith("/var/") and os.path.islink("/var"):
+        rel = abs_wd[len("/var/"):]
+        anchor = os.path.realpath("/var")
+    elif abs_wd.startswith("/"):
+        rel = abs_wd[1:]
+        anchor = "/"
+    else:
+        raise RulesFileError("unsafe_workdir")
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise RulesFileError("unsafe_workdir")
+    return anchor, parts
+
+
+def _ensure_workdir(workdir: str, home: str = None) -> tuple:
+    """Create or tighten a bridge-managed WORKDIR to 0700 by walking every component below the trusted anchor
+    with O_DIRECTORY|O_NOFOLLOW descriptors (rejecting any parent or leaf symlink, HOME, '/', '/tmp', or host
+    ancestor directories). Returns (dir_fd, created_bool); never modifies host ancestor permissions."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise RulesFileError("unsafe_workdir")
+    target_home = os.path.expanduser("~") if home is None else str(home)
+    abs_wd = os.path.abspath(str(workdir))
+    forbidden = _forbidden_host_dirs(target_home)
+    if abs_wd in forbidden:
+        raise RulesFileError("unsafe_workdir")
+    anchor, segments = _workdir_anchor_and_segments(abs_wd, target_home)
+    walked_canonical = os.path.normpath(os.path.join(anchor, *segments))
+    if walked_canonical in forbidden:
+        raise RulesFileError("unsafe_workdir")
+
+    uid = os.getuid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
-        st = os.lstat(workdir)
-    except FileNotFoundError:
-        os.makedirs(workdir, mode=0o700, exist_ok=True)
-        st = os.lstat(workdir)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        raise PermissionError("unsafe_workdir")
+        cur_fd = os.open(anchor, dir_flags)
+    except OSError:
+        raise RulesFileError("unsafe_workdir")
+    created = False
+    try:
+        st0 = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st0.st_mode):
+            raise RulesFileError("unsafe_workdir")
+        for idx, seg in enumerate(segments):
+            is_leaf = (idx == len(segments) - 1)
+            try:
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(seg, 0o700, dir_fd=cur_fd)
+                    if is_leaf:
+                        created = True
+                except FileExistsError:
+                    pass
+                except OSError:
+                    raise RulesFileError("unsafe_workdir")
+                try:
+                    nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                except OSError:
+                    raise RulesFileError("unsafe_workdir")
+            except OSError:
+                raise RulesFileError("unsafe_workdir")
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise RulesFileError("unsafe_workdir")
+            if is_leaf:
+                if st.st_uid != uid or (stat.S_IMODE(st.st_mode) & 0o022):
+                    raise RulesFileError("unsafe_workdir")
+                if stat.S_IMODE(st.st_mode) != 0o700:
+                    os.fchmod(cur_fd, 0o700)
+        wfd = cur_fd
+        cur_fd = -1
+        return wfd, created
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
+def write_gemini_rules(workdir: str, rules_text: str, home: str = None, *, lock_dir: str = None) -> str:
+    """Safely write <workdir>/GEMINI.md (0600) after verifying WORKDIR != HOME, no symlinks/hardlinks, and that any
+    pre-existing non-empty GEMINI.md is owned by the bridge (never overwriting a user's own GEMINI.md)."""
+    if not isinstance(rules_text, str) or "\x00" in rules_text:
+        raise RulesFileError("rules_file_unsafe")
+    marked_text = (
+        rules_text if rules_text.startswith(GEMINI_BRIDGE_MARKER + "\n") or rules_text == GEMINI_BRIDGE_MARKER
+        else GEMINI_BRIDGE_MARKER + "\n" + rules_text
+    )
+    rules_bytes = marked_text.encode("utf-8", errors="strict")
+    target_home = os.path.expanduser("~") if home is None else str(home)
+    wfd, _ = _ensure_workdir(workdir, home=target_home)
+    lroot = os.path.abspath(str(lock_dir)) if lock_dir is not None else os.path.dirname(os.path.abspath(__file__))
+    lock_path = os.path.join(lroot, GEMINI_LOCK_NAME)
+    try:
+        with secure_file_lock(lock_path, shared=False, check_parent_private=False):
+            uid = os.getuid()
+
+            def _inspect_existing():
+                try:
+                    est = os.lstat("GEMINI.md", dir_fd=wfd)
+                except FileNotFoundError:
+                    return None
+                except OSError:
+                    raise RulesFileError("rules_file_unsafe")
+                if not stat.S_ISREG(est.st_mode) or est.st_uid != uid or est.st_nlink != 1:
+                    raise RulesFileError("rules_file_unsafe")
+                if est.st_size > GEMINI_EXISTING_MAX_BYTES:
+                    raise RulesFileError("rules_file_conflict")
+                rst, raw, reason = secure_read_bytes(
+                    "GEMINI.md", max_bytes=GEMINI_EXISTING_MAX_BYTES, allow_empty=True,
+                    dir_fd=wfd, require_mode=None,
+                )
+                if rst == "missing":
+                    return None
+                if rst != "ok" or raw is None:
+                    raise RulesFileError("rules_file_conflict" if reason == "oversized" else "rules_file_unsafe")
+                try:
+                    txt = raw.decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    raise RulesFileError("rules_file_conflict")
+                if not is_bridge_managed_rules(txt):
+                    raise RulesFileError("rules_file_conflict")
+                return (est.st_dev, est.st_ino, est.st_size, est.st_mtime_ns)
+
+            orig_ident = _inspect_existing()
+
+            def _recheck_before_replace():
+                if _inspect_existing() != orig_ident:
+                    raise RulesFileError("rules_file_conflict")
+
+            secure_write_atomic(
+                "GEMINI.md", rules_bytes, mode=0o600, dir_fd=wfd,
+                check_parent_private=False, reject_unsafe_existing=True,
+                before_replace=_recheck_before_replace,
+            )
+    finally:
+        try:
+            os.close(wfd)
+        except OSError:
+            pass
+    return os.path.join(os.path.abspath(str(workdir)), "GEMINI.md")
+
+
+def _create_private_system_file(text: str, fixed_dir: str) -> tuple:
+    """Create a per-invocation 0700 subdir under <fixed_dir>/.tmp-prompts containing a 0600 system.txt file.
+    Returns (inv_dir, file_path)."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise PermissionError("nofollow_unsupported")
+    data = text.encode("utf-8", errors="strict")
+    root = os.path.join(os.path.abspath(str(fixed_dir)), ".tmp-prompts")
+    ensure_private_dir(root, create_parents=False)
+    inv_dir = None
+    for _ in range(16):
+        cand = os.path.join(root, f"p-{os.getpid()}-{secrets.token_hex(8)}")
+        try:
+            os.mkdir(cand, 0o700)
+            inv_dir = cand
+            break
+        except FileExistsError:
+            continue
+    if inv_dir is None:
+        raise OSError(errno.EEXIST, "prompt_dir_create_failed")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    dfd = -1
+    fd = -1
+    try:
+        dfd = os.open(inv_dir, dir_flags)
+        dst = os.fstat(dfd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != os.getuid():
+            raise PermissionError("unsafe_prompt_dir")
+        if stat.S_IMODE(dst.st_mode) != 0o700:
+            os.fchmod(dfd, 0o700)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open("system.txt", flags, 0o600, dir_fd=dfd)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.getuid() or fst.st_nlink != 1:
+            raise PermissionError("unsafe_prompt_file")
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            n = os.write(fd, view[sent:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short_write")
+            sent += n
+        os.close(fd)
+        fd = -1
+        os.close(dfd)
+        dfd = -1
+        return inv_dir, os.path.join(inv_dir, "system.txt")
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dfd >= 0:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+        shutil.rmtree(inv_dir, ignore_errors=True)
+        raise
 
 
 def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = INPUT_DEADLINE_S,
          record_path=None, snapshot_fn=None, out_stream=None,
-         wrapper_grace_s: float = 10.0, post_exit_drain_s: float = POST_EXIT_DRAIN_S) -> int:
+         wrapper_grace_s: float = 10.0, post_exit_drain_s: float = POST_EXIT_DRAIN_S,
+         stdin_delivery_deadline_s: float = STDIN_DELIVERY_DEADLINE_S) -> int:
     stream = stream if stream is not None else sys.stdin.buffer
     out = out_stream if out_stream is not None else sys.stdout.buffer
     fixed_dir = os.path.dirname(os.path.abspath(__file__)) if script_dir is None else os.path.abspath(str(script_dir))
@@ -1333,6 +1612,7 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
             except (OSError, ValueError):
                 pass
 
+    sys_prompt_dir = None
     try:
         st, line_bytes, err_code = _read_request_line_and_eof(stream, deadline_s=input_deadline_s)
         if st != "ok":
@@ -1348,6 +1628,12 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
             _emit_error(req_err, out)
             return 2
 
+        try:
+            stdin_payload = encode_engine_stdin(req)
+        except ValueError as exc:
+            _emit_error(str(exc) or "bad_request", out)
+            return 2
+
         lock_path = os.path.join(fixed_dir, MANIFEST_LOCK_NAME)
         proc = None
         workdir = None
@@ -1361,16 +1647,29 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
                 if mst != "ok":
                     _emit_error(m_err, out)
                     return 2
-                argv, workdir, env, b_err = build_engine_argv(req, manifest, target_home, check_executable=True)
+                sys_prompt_file = None
+                if kind == "claude" and opts["system"]:
+                    try:
+                        sys_prompt_dir, sys_prompt_file = _create_private_system_file(opts["system"], fixed_dir)
+                    except (OSError, PermissionError, ValueError):
+                        _emit_error("system_prompt_file_failed", out)
+                        return 2
+                argv, workdir, env, b_err = build_engine_argv(
+                    req, manifest, target_home, check_executable=True,
+                    system_prompt_file=sys_prompt_file,
+                )
                 if b_err:
                     _emit_error(b_err, out)
                     return 2
                 try:
-                    _ensure_workdir(workdir)
                     if kind == "agy":
-                        rules_path = os.path.join(workdir, "GEMINI.md")
-                        secure_write_atomic(rules_path, opts["rules_text"].encode("utf-8"), mode=0o600,
-                                            check_parent_private=False, reject_unsafe_existing=True)
+                        write_gemini_rules(workdir, opts["rules_text"], home=target_home, lock_dir=fixed_dir)
+                    else:
+                        wfd, _ = _ensure_workdir(workdir, home=target_home)
+                        os.close(wfd)
+                except RulesFileError as exc:
+                    _emit_error(exc.code, out)
+                    return 2
                 except PermissionError:
                     _emit_error("manifest_unsafe", out)
                     return 2
@@ -1380,14 +1679,11 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
                 if cancel_ev.is_set():
                     return 143
                 try:
-                    proc = subprocess.Popen(argv, cwd=workdir, stdin=subprocess.DEVNULL,
+                    proc = subprocess.Popen(argv, cwd=workdir, stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, env=env, shell=False)
                 except OSError:
                     _emit_error("start_failed", out)
                     return 127
-        except PermissionError:
-            _emit_error("manifest_unsafe", out)
-            return 2
         except OSError:
             _emit_error("manifest_unsafe", out)
             return 2
@@ -1401,6 +1697,11 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
         except OSError:
             token = None
         if token is None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
             _terminate_child(proc)
             _emit_error("record_failed", out)
             return 2
@@ -1410,19 +1711,46 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
             if kind == "agy" else None
         )
         post_exit_grace = max(0.0, float(post_exit_drain_s))
-        fd = proc.stdout.fileno()
-        try:
-            os.set_blocking(fd, False)
-        except OSError:
-            pass
+        stdin_deadline = time.monotonic() + max(0.1, float(stdin_delivery_deadline_s))
+
         sel = selectors.DefaultSelector()
         buf = bytearray()
         protocol_error = None
+        stdin_error = None
         timed_out = False
         code = 0
         exit_drain_deadline = None
         post_exit_bytes = 0
         post_exit_capped = False
+        stdin_view = memoryview(stdin_payload)
+        stdin_offset = 0
+        stdin_done = (len(stdin_payload) == 0)
+        stdin_registered = False
+        stdout_registered = False
+        stdout_eof = False
+
+        def _close_child_stdin() -> None:
+            nonlocal stdin_registered
+            if stdin_registered:
+                try:
+                    sel.unregister(stdin_fd)
+                except (KeyError, ValueError, OSError):
+                    pass
+                stdin_registered = False
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        def _unregister_stdout() -> None:
+            nonlocal stdout_registered
+            if stdout_registered:
+                try:
+                    sel.unregister(stdout_fd)
+                except (KeyError, ValueError, OSError):
+                    pass
+                stdout_registered = False
 
         def _consume_chunk(data: bytes) -> None:
             nonlocal last_session, protocol_error
@@ -1465,75 +1793,145 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
             _emit_error(err, out)
 
         try:
-            sel.register(fd, selectors.EVENT_READ)
-            while True:
+            stdout_fd = proc.stdout.fileno()
+            stdin_fd = proc.stdin.fileno()
+            try:
+                os.set_blocking(stdout_fd, False)
+                os.set_blocking(stdin_fd, False)
+            except OSError:
+                _close_child_stdin()
+                _terminate_child(proc)
+                _emit_error("stdin_delivery_failed", out)
+                return 2
+
+            sel.register(stdout_fd, selectors.EVENT_READ)
+            stdout_registered = True
+            if stdin_done:
+                _close_child_stdin()
+            else:
+                sel.register(stdin_fd, selectors.EVENT_WRITE)
+                stdin_registered = True
+
+            while not stdout_eof or not stdin_done:
                 if cancel_ev.is_set():
                     break
                 now = time.monotonic()
+                if not stdin_done and now >= stdin_deadline:
+                    stdin_error = "stdin_delivery_timeout"
+                    break
                 if exit_drain_deadline is None:
                     if proc.poll() is not None:
-                        exit_drain_deadline = now + post_exit_grace
+                        if stdin_done:
+                            exit_drain_deadline = now + post_exit_grace
+                        else:
+                            # Attempt one immediate non-blocking write before failing in case kernel pipe was ready
+                            try:
+                                while stdin_offset < len(stdin_view):
+                                    n = os.write(stdin_fd, stdin_view[stdin_offset:stdin_offset + 65536])
+                                    if n <= 0:
+                                        stdin_error = "stdin_delivery_failed"
+                                        break
+                                    stdin_offset += n
+                                if stdin_error is None:
+                                    stdin_done = True
+                                    _close_child_stdin()
+                                    exit_drain_deadline = now + post_exit_grace
+                            except (BlockingIOError, BrokenPipeError, OSError):
+                                stdin_error = "stdin_delivery_failed"
+                            if stdin_error is not None:
+                                _close_child_stdin()
+                                break
                     elif wrapper_deadline is not None and now >= wrapper_deadline:
                         timed_out = True
                         break
-                elif now >= exit_drain_deadline or post_exit_bytes >= POST_EXIT_DRAIN_MAX_BYTES:
+                elif not stdout_eof and (now >= exit_drain_deadline or post_exit_bytes >= POST_EXIT_DRAIN_MAX_BYTES):
                     post_exit_capped = True
                     break
 
                 sel_timeout = 0.05
-                if exit_drain_deadline is not None:
+                if not stdin_done:
+                    sel_timeout = min(sel_timeout, max(0.0, stdin_deadline - now))
+                if exit_drain_deadline is not None and not stdout_eof:
                     sel_timeout = min(sel_timeout, max(0.0, exit_drain_deadline - now))
                 elif wrapper_deadline is not None:
                     sel_timeout = min(sel_timeout, max(0.0, wrapper_deadline - now))
 
                 events = sel.select(timeout=sel_timeout)
                 if not events:
-                    if exit_drain_deadline is None and proc.poll() is not None:
-                        exit_drain_deadline = time.monotonic() + post_exit_grace
-                    if exit_drain_deadline is not None:
-                        try:
-                            chunk = os.read(fd, 65536)
-                        except BlockingIOError:
-                            break
-                        except OSError:
-                            break
-                        if not chunk:
-                            break
-                        post_exit_bytes += len(chunk)
-                        _consume_chunk(chunk)
-                        if protocol_error or cancel_ev.is_set():
-                            break
-                        if (time.monotonic() >= exit_drain_deadline
-                                or post_exit_bytes >= POST_EXIT_DRAIN_MAX_BYTES):
-                            post_exit_capped = True
-                            break
+                    if stdin_done and not stdout_eof:
+                        if exit_drain_deadline is None and proc.poll() is not None:
+                            exit_drain_deadline = time.monotonic() + post_exit_grace
+                        if exit_drain_deadline is not None:
+                            try:
+                                chunk = os.read(stdout_fd, 65536)
+                            except OSError:
+                                stdout_eof = True
+                                _unregister_stdout()
+                                break
+                            if not chunk:
+                                stdout_eof = True
+                                _unregister_stdout()
+                                break
+                            post_exit_bytes += len(chunk)
+                            _consume_chunk(chunk)
+                            if protocol_error or cancel_ev.is_set():
+                                break
+                            if (time.monotonic() >= exit_drain_deadline
+                                    or post_exit_bytes >= POST_EXIT_DRAIN_MAX_BYTES):
+                                post_exit_capped = True
+                                break
                     continue
 
-                try:
-                    chunk = os.read(fd, 65536)
-                except BlockingIOError:
-                    if exit_drain_deadline is not None:
-                        break
-                    continue
-                except OSError:
+                for key, _mask in events:
+                    if key.fileobj == stdin_fd and not stdin_done:
+                        try:
+                            n = os.write(stdin_fd, stdin_view[stdin_offset:stdin_offset + 65536])
+                        except BlockingIOError:
+                            pass
+                        except (BrokenPipeError, OSError):
+                            stdin_error = "stdin_delivery_failed"
+                            _close_child_stdin()
+                        else:
+                            if n <= 0:
+                                stdin_error = "stdin_delivery_failed"
+                                _close_child_stdin()
+                            else:
+                                stdin_offset += n
+                                if stdin_offset >= len(stdin_view):
+                                    stdin_done = True
+                                    _close_child_stdin()
+                    elif key.fileobj == stdout_fd and not stdout_eof:
+                        try:
+                            chunk = os.read(stdout_fd, 65536)
+                        except BlockingIOError:
+                            if exit_drain_deadline is not None:
+                                stdout_eof = True
+                                _unregister_stdout()
+                        except OSError:
+                            stdout_eof = True
+                            _unregister_stdout()
+                        else:
+                            if not chunk:
+                                stdout_eof = True
+                                _unregister_stdout()
+                            else:
+                                if exit_drain_deadline is None and stdin_done and proc.poll() is not None:
+                                    exit_drain_deadline = time.monotonic() + post_exit_grace
+                                if exit_drain_deadline is not None:
+                                    post_exit_bytes += len(chunk)
+                                _consume_chunk(chunk)
+
+                if protocol_error or stdin_error or cancel_ev.is_set():
                     break
-                if not chunk:
-                    break
-                if exit_drain_deadline is None and proc.poll() is not None:
-                    exit_drain_deadline = time.monotonic() + post_exit_grace
-                if exit_drain_deadline is not None:
-                    post_exit_bytes += len(chunk)
-                _consume_chunk(chunk)
-                if protocol_error or cancel_ev.is_set():
-                    break
-                if exit_drain_deadline is not None:
+                if exit_drain_deadline is not None and not stdout_eof:
                     if (time.monotonic() >= exit_drain_deadline
                             or post_exit_bytes >= POST_EXIT_DRAIN_MAX_BYTES):
                         post_exit_capped = True
                         break
 
+            _close_child_stdin()
             had_partial_tail = False
-            if (not protocol_error and not cancel_ev.is_set() and not timed_out
+            if (not protocol_error and not stdin_error and not cancel_ev.is_set() and not timed_out
                     and not post_exit_capped and buf):
                 if len(buf) > EVENT_LINE_MAX_BYTES:
                     protocol_error = "event_too_large"
@@ -1553,6 +1951,10 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
             if protocol_error:
                 _terminate_child(proc)
                 _emit_post_tail_error(protocol_error, had_partial_tail)
+                code = 2
+            elif stdin_error:
+                _terminate_child(proc)
+                _emit_post_tail_error(stdin_error, had_partial_tail)
                 code = 2
             elif cancel_ev.is_set():
                 _terminate_child(proc)
@@ -1574,7 +1976,6 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
                     if wrapper_deadline is not None:
                         rem = wrapper_deadline - time.monotonic()
                         if rem <= 0:
-                            timed_out = True
                             _terminate_child(proc)
                             _emit_post_tail_error("turn_timeout", had_partial_tail)
                             code = 124
@@ -1592,6 +1993,7 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
                         code = rc if rc is not None else 1
                         break
         finally:
+            _close_child_stdin()
             try:
                 sel.close()
             except Exception:
@@ -1605,6 +2007,8 @@ def main(stream=None, *, script_dir=None, home=None, input_deadline_s: float = I
             drop_record(token, path=rec_path)
         return code
     finally:
+        if sys_prompt_dir is not None:
+            shutil.rmtree(sys_prompt_dir, ignore_errors=True)
         for sig, prev in prev_handlers.items():
             try:
                 signal.signal(sig, prev)

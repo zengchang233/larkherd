@@ -16,6 +16,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import threading
@@ -297,18 +298,23 @@ def menu_answer(text: str, labels) -> Optional[str]:
     return None
 
 
+def trust_dialog_keys(screen: str, folder: str, *, remote: bool = False, home: str = None):
+    """Verified key sequence to confirm folder trust for exactly `folder`, or None."""
+    if not isinstance(screen, str) or not screen or not isinstance(folder, str) or not folder:
+        return None
+    if remote:
+        return remote_agent.trust_answer(screen, folder, home=None)
+    eff_home = str(home) if home else str(Path.home())
+    for cand in dict.fromkeys((folder, os.path.realpath(folder))):
+        keys = remote_agent.trust_answer(screen, cand, home=eff_home)
+        if keys is not None:
+            return keys
+    return None
+
+
 def trust_dialog_folder(screen: str, folder: str) -> bool:
     """Is this Claude Code's (or agy's, same wording) folder-trust dialog, for exactly this folder?"""
-    flat = re.sub(r"\s+", "", screen or "")
-    if "Yes,Itrustthisfolder" not in flat:
-        return False
-    home = str(Path.home())
-    for shown in {folder, os.path.realpath(folder)}:
-        for form in {shown, shown.replace(home, "~", 1)}:
-            # Claude Code goes on with "Quick safety check", agy with "Do you trust the contents of this project?"
-            if re.search(r"Accessingworkspace:" + re.escape(re.sub(r"\s+", "", form)) + r"(?=Q|Doyoutrust|$)", flat):
-                return True
-    return False
+    return trust_dialog_keys(screen, folder, remote=False) is not None
 
 
 def choice_keys(screen: str, digit: str):
@@ -408,7 +414,8 @@ class GroupManager:
         self.last_create = 0.0
         self.last_sync = 0.0
         self.warned = set()
-        if not defer_load and self._migrate_pending_all() and self.store.exists():
+        migrated = (self._migrate_pending_all() | self._migrate_start_argv_all()) if not defer_load else False
+        if not defer_load and migrated and self.store.exists():
             self.save()
 
     def _spawn_bg(self, fn):
@@ -434,6 +441,7 @@ class GroupManager:
             self.resumed_herdr = data.get("resumed_herdr")
             self.resume_history = list(data.get("resume_history") or [])
             self._migrate_pending_all()
+            self._migrate_start_argv_all()
 
     def set_owner(self, owner: str):
         with self.lock:
@@ -530,10 +538,46 @@ class GroupManager:
                 changed = True
         return changed
 
+    @staticmethod
+    def _migrate_start_argv_group(g) -> bool:
+        """Sanitize any stored start_argv so raw prompts, secrets, or unsupported flags never persist on disk."""
+        if not isinstance(g, dict) or "start_argv" not in g:
+            return False
+        raw = g.get("start_argv")
+        if raw is None:
+            g.pop("start_argv", None)
+            return True
+        kind = g.get("kind") or "claude"
+        canon, perm_info, refusal = sanitize_start_argv(kind, raw)
+        if refusal:
+            g.pop("start_argv", None)
+            g.pop("permission_provenance", None)
+            g["start_argv_refused"] = refusal
+            return True
+        changed = False
+        if canon != raw:
+            g["start_argv"] = canon
+            changed = True
+        prov = g.get("permission_provenance")
+        if prov is not None and not _provenance_matches(prov, kind, perm_info, sid=g.get("session_id")):
+            g.pop("start_argv", None)
+            g.pop("permission_provenance", None)
+            g["start_argv_refused"] = "conflicting_permission_provenance"
+            return True
+        return changed
+
+    def _migrate_start_argv_all(self) -> bool:
+        changed = False
+        for g in self.groups.values():
+            if self._migrate_start_argv_group(g):
+                changed = True
+        return changed
+
     # ------------------------------------------------------------ persistence
     def save(self):
         with self.lock:
             self._migrate_pending_all()
+            self._migrate_start_argv_all()
             for key, tail in self.tails.items():
                 if key in self.groups:
                     self.groups[key]["offset"] = tail.offset
@@ -812,10 +856,53 @@ class GroupManager:
         if g.get("restarting") and rec.get("pid") != g.get("pid"):
             g.pop("restarting", None)
         argv_of = getattr(self.adapter, "argv_of", None)
-        if argv_of and not rec.get("remote") and g.get("argv_pid") != rec.get("pid"):
-            argv = argv_of(rec["pid"])  # kept so that after a Mac restart it starts again the same way
-            if argv:
-                g["start_argv"], g["argv_pid"] = argv, rec["pid"]
+        rec_sid = rec.get("session_id") or ""
+        prov = g.get("permission_provenance")
+        prov_sid_changed = bool(
+            rec_sid and isinstance(prov, dict) and prov.get("session_id") != rec_sid
+        )
+        proc_changed = (
+            g.get("argv_pid") != rec.get("pid")
+            or g.get("argv_process_start") != rec.get("process_start")
+            or (rec.get("kind") and g.get("kind") and rec.get("kind") != g.get("kind"))
+        )
+        if argv_of and not rec.get("remote") and (
+            proc_changed
+            or changed_session
+            or prov_sid_changed
+            or g.get("start_argv_refused") == "conflicting_permission_provenance"
+        ):
+            raw_argv = argv_of(rec["pid"])  # kept sanitized so after a Mac restart it starts safely
+            g.pop("start_argv", None)
+            g.pop("permission_provenance", None)
+            g.pop("start_argv_refused", None)
+            kind = rec.get("kind") or g.get("kind") or "claude"
+            if raw_argv:
+                canon_argv, perm_info, refusal = sanitize_start_argv(kind, raw_argv)
+                g["argv_pid"] = rec["pid"]
+                if rec.get("process_start"):
+                    g["argv_process_start"] = rec["process_start"]
+                else:
+                    g.pop("argv_process_start", None)
+                if refusal:
+                    g["start_argv_refused"] = refusal
+                else:
+                    g["start_argv"] = canon_argv
+                    g["permission_provenance"] = {
+                        "version": 1,
+                        "source": "observed_argv",
+                        "kind": kind,
+                        "policy": perm_info["policy"],
+                        "perm_args": list(perm_info["perm_args"]),
+                        "complete": True,
+                        "pid": rec["pid"],
+                        "process_start": rec.get("process_start"),
+                        "session_id": rec_sid or ("" if proc_changed else (g.get("session_id") or "")),
+                    }
+            else:
+                g.pop("argv_pid", None)
+                g.pop("argv_process_start", None)
+                g["start_argv_refused"] = "argv_unavailable"
         prev_pid, prev_start = g.get("pid"), g.get("process_start")
         g.update({k: rec[k] for k in ("pane_id", "pid", "workspace_id", "agent_status")})
         g.pop("identity_state", None)
@@ -1355,11 +1442,19 @@ class GroupManager:
             if g.get("bare") and d.arg == "on":
                 self._post(g, prefix + BARE_REFUSAL, level=levels.ACTION)
                 return
-            g["remote_input"] = d.arg == "on"
-            self.save()
-            self._post(g, prefix + (f"已开放：你（群主）@机器人 的消息会打进 {g.get('workspace_id')} 上的终端。"
-                                    "其他人、其他机器人、其他会话派的活仍然不进。/input off 可以关掉。"
-                                    if g["remote_input"] else "已关闭，回到只出不进。"))
+            cancelled_switch = False
+            with self.lock:
+                g["remote_input"] = d.arg == "on"
+                if not g["remote_input"] and g.pop("switch_pending", None) is not None:
+                    cancelled_switch = True
+                self.save()
+            if g["remote_input"]:
+                self._post(g, prefix + f"已开放：你（群主）@机器人 的消息会打进 {g.get('workspace_id')} 上的终端。"
+                                       "其他人、其他机器人、其他会话派的活仍然不进。/input off 可以关掉。")
+            elif cancelled_switch:
+                self._post(g, prefix + "已关闭，回到只出不进。之前排队的切换已取消。", mention=self.owner)
+            else:
+                self._post(g, prefix + "已关闭，回到只出不进。")
             return
         if cmd == "discard":
             if not g.get("remote"):
@@ -1662,47 +1757,138 @@ class GroupManager:
                                                     else f"出错了（{code}）")
 
     def _start_switch(self, key, g, binding):
-        req = g.pop("switch_pending", None)
-        if not req:
+        with self.lock:
+            req = g.pop("switch_pending", None)
+            if not req:
+                return
+            if g.get("remote") and not input_open(g):
+                g.pop("restarting", None)
+                self.save()
+                cancelled_remote = True
+            else:
+                g["restarting"], g["restarting_reason"] = int(self.clock()), "switch"
+                self.save()
+                cancelled_remote = False
+                name = str(g.get("name") or key.split("/", 1)[-1])
+                sid = g["session_id"]
+        if cancelled_remote:
+            self._post(g, "ℹ️ 远端输入已关闭（/input off），排队的切换已取消；需要切换时请先发 /input on 再重新发起。",
+                       mention=self.owner, level=levels.REPLY)
             return
-        g["restarting"], g["restarting_reason"] = int(self.clock()), "switch"
-        self.save()
         if not req.get("announced"):
             self._post(g, f"🔄 切到 {self._combo(req.get('model'), req.get('effort'), g.get('kind') or 'claude')}："
                           "现在用同一个会话号重开这个会话，"
                           "上下文和群都不变，大约十几秒，期间先别发消息。", level=levels.RECORD)
-        name = str(g.get("name") or key.split("/", 1)[-1])
-        self.background(lambda: self._do_switch(key, g, binding, req, name, g["session_id"]))
+        self.background(lambda: self._do_switch(key, g, binding, req, name, sid))
 
     def _do_switch(self, key, g, binding, req, name, sid):
-        try:
-            res = self.adapter.relaunch(binding, name=name, sid=sid, model=req.get("model"),
-                                        effort=req.get("effort"), human=True)
-        except AdapterError as exc:
+        is_remote = False
+        cancelled_remote = False
+        res = None
+        exc_caught = None
+        bg_requeued = False
+        with self.lock:
+            cur_g = self.groups.get(key)
+            cur_binding = self.bindings.get(key)
+            if (cur_g is not g or cur_g.get("status") != "active"
+                    or cur_g.get("session_id") != sid):
+                g.pop("restarting", None)
+                g.pop("restarting_reason", None)
+                if cur_g is g:
+                    self.save()
+                return
+            is_remote = bool(g.get("remote"))
+            if is_remote and not input_open(g):
+                g.pop("switch_pending", None)
+                g.pop("restarting", None)
+                g.pop("restarting_reason", None)
+                self.save()
+                cancelled_remote = True
+            elif cur_binding is None or cur_binding is not binding:
+                g.pop("restarting", None)
+                g.pop("restarting_reason", None)
+                self.save()
+                return
+            elif is_remote:
+                # Hold self.lock across final remote authorization check and synchronous adapter.relaunch()
+                # so /input off + save() cannot interleave between authorization and terminal dispatch.
+                try:
+                    res = self.adapter.relaunch(binding, name=name, sid=sid, model=req.get("model"),
+                                                effort=req.get("effort"), human=True)
+                except AdapterError as exc:
+                    exc_caught = exc
+                    reason = exc.code.split(":", 1)[1] if exc.code.startswith(("remote_not_sent:", "delivery_unknown:")) \
+                        else exc.code
+                    if reason == "background_work" and not g.get("switch_pending"):
+                        g.pop("restarting", None)
+                        g.pop("restarting_reason", None)
+                        if not input_open(g):
+                            cancelled_remote = True
+                        else:
+                            g["switch_pending"] = dict(req, retry_at=int(self.clock()) + 30, announced=True)
+                            bg_requeued = True
+                        self.save()
+                    else:
+                        after_exit = reason.split(":", 1)[0] in self.AFTER_EXIT
+                        if not exc.code.startswith("delivery_unknown:") and not after_exit:
+                            g.pop("restarting", None)
+                            g.pop("restarting_reason", None)
+                        self.save()
+                else:
+                    g["switch_expect"] = {"model": req.get("model"), "effort": req.get("effort"), "at": int(self.clock())}
+                    self.bindings.pop(key, None)
+                    self.last_sync = 0  # new process, same session id: rebind at once
+                    try:
+                        SYNC_FLAG.touch()
+                    except OSError:
+                        pass
+                    self.save()
+        if cancelled_remote:
+            if exc_caught is not None:
+                self._post(g, "ℹ️ 远端输入已关闭（/input off），排队的切换已取消；需要切换时请先发 /input on 再重新发起。",
+                           mention=self.owner, level=levels.REPLY)
+            else:
+                self._post(g, "ℹ️ 远端输入已关闭（/input off），切换已取消；需要切换时请先发 /input on 再重新发起。",
+                           mention=self.owner, level=levels.REPLY)
+            return
+        if bg_requeued:
+            if not req.get("announced"):
+                self._post(g, "⏳ 它还有后台任务在跑（退出会把它们停掉），先不重开；等后台任务都跑完再切，切的时候会说。", level=levels.RECORD)
+            return
+        if not is_remote:
+            try:
+                res = self.adapter.relaunch(binding, name=name, sid=sid, model=req.get("model"),
+                                            effort=req.get("effort"), human=True)
+            except AdapterError as exc:
+                exc_caught = exc
+        if exc_caught is not None:
+            exc = exc_caught
             reason = exc.code.split(":", 1)[1] if exc.code.startswith(("remote_not_sent:", "delivery_unknown:")) \
                 else exc.code
-            if reason == "background_work" and not g.get("switch_pending"):  # wait for it, keep the request
+            if not is_remote and reason == "background_work" and not g.get("switch_pending"):  # wait for it, keep the request
                 with self.lock:
                     g.pop("restarting", None)
+                    g.pop("restarting_reason", None)
                     g["switch_pending"] = dict(req, retry_at=int(self.clock()) + 30, announced=True)
                     self.save()
                 if not req.get("announced"):
                     self._post(g, "⏳ 它还有后台任务在跑（退出会把它们停掉），先不重开；等后台任务都跑完再切，切的时候会说。", level=levels.RECORD)
                 return
             after_exit = reason.split(":", 1)[0] in self.AFTER_EXIT
-            with self.lock:
-                if not exc.code.startswith("delivery_unknown:") and not after_exit:
-                    g.pop("restarting", None)
-                self.save()
+            if not is_remote:
+                with self.lock:
+                    if not exc.code.startswith("delivery_unknown:") and not after_exit:
+                        g.pop("restarting", None)
+                        g.pop("restarting_reason", None)
+                    self.save()
             self.log(f"group {key}: relaunch for /model or /effort failed: {exc.code}")
             if after_exit:
                 kind = g.get("kind") or "claude"
-                try:
-                    argv = g.get("start_argv") or ([kind, "-n", name] if kind == "claude" else [kind])
-                    cmd = " ".join([kind] + remote_agent.kind_relaunch_args(kind, argv, sid, req.get("model"),
-                                                                            req.get("effort")))
-                except ValueError:
-                    cmd = remote_agent.kind_resume_command(kind, sid)
+                safe_args, _ = resume_args(g, sid, req.get("model"), req.get("effort"))
+                if safe_args is not None:
+                    cmd = " ".join(shlex.quote(x) for x in [kind] + safe_args)
+                else:
+                    cmd = remote_agent.kind_resume_command(kind, sid, bypass=False)
                 self._post(g, f"⚠️ 会话已经退出，但{self.AFTER_EXIT[reason.split(':', 1)[0]]}（{reason}）。"
                               f"请在它的终端里运行：\n{cmd}\n30 分钟内回来，这个群照常用。", level=levels.ACTION)
             elif exc.code.startswith("delivery_unknown:"):
@@ -1710,15 +1896,16 @@ class GroupManager:
             else:
                 self._post(g, f"⚠️ 没切成：{self._relaunch_error(exc.code)}。会话照旧在跑。")
             return
-        with self.lock:
-            g["switch_expect"] = {"model": req.get("model"), "effort": req.get("effort"), "at": int(self.clock())}
-            self.bindings.pop(key, None)
-            self.last_sync = 0  # new process, same session id: rebind at once
-            try:
-                SYNC_FLAG.touch()
-            except OSError:
-                pass
-            self.save()
+        if not is_remote:
+            with self.lock:
+                g["switch_expect"] = {"model": req.get("model"), "effort": req.get("effort"), "at": int(self.clock())}
+                self.bindings.pop(key, None)
+                self.last_sync = 0  # new process, same session id: rebind at once
+                try:
+                    SYNC_FLAG.touch()
+                except OSError:
+                    pass
+                self.save()
         flags = " ".join(remote_agent.kind_effort_args(g.get("kind") or "claude", req.get("model"), req.get("effort")))
         self.log(f"group {key}: relaunched with {flags}")
         self._post(g, f"✅ 已重开（会话号不变，启动参数 {flags}）。下一轮跑完，我会按会话记录核实它实际用的模型。", level=levels.RECORD)
@@ -1798,7 +1985,7 @@ class GroupManager:
         resume = getattr(self.adapter, "resume_session", None)
         if not resume or not when or now - when > RESUME_WINDOW:
             return
-        items = []
+        items, refused = [], []
         for key, g in self.groups.items():
             if g.get("status") != "active" or key in seen or g.get("remote"):
                 continue
@@ -1811,71 +1998,142 @@ class GroupManager:
             state, model, effort = transcript_state(g.get("transcript"), kind=kind)
             if state == "exited" or self._held(g, sid):
                 continue
-            args, dropped = resume_args(g, sid, model, effort)
-            items.append((key, g, args, dropped, state))
-        if not items:
+            args, reasons = resume_args(g, sid, model, effort)
+            if args is None:
+                refused.append((key, g, reasons))
+            else:
+                items.append((key, g, sid, kind, cwd, model, effort, state))
+        if not items and not refused:
             return
         what = restart_what(when, reason)
+        refused_names = []
+        for key, g, reasons in refused:
+            name = str(g.get("name") or key.split("/", 1)[-1])
+            why = ", ".join(reasons) if reasons else "missing_permission_provenance"
+            refused_names.append(f"{name}（{why}）")
+            kind = g.get("kind") or "claude"
+            manual = _manual_resume_command(kind, g["cwd"], g["session_id"])
+            self._post(g, f"⚠️ {what}，为避免改变原权限/限制设置，已拒绝自动接回（{why}）。"
+                          f"请在终端手动接回并按需补回原权限参数：\n{manual}\n30 分钟内接回，这个群就继续用。",
+                       level=levels.ACTION)
+        if not items:
+            note, self.up_note = self.up_note, None
+            self.send("\n".join(([note] if note else []) + [
+                f"⚠️ {what}。为避免静默提权或丢失限制参数，未自动接回：{'、'.join(refused_names)}。"
+                "各自的群里写了不带自动跳权的手动接回命令（请按需补回原权限参数）。"]),
+                user_id=self.owner)
+            return
         self.resume_history = [t for t in self.resume_history if now - t < RESUME_LIMIT_WINDOW]
         if len(self.resume_history) >= RESUME_LIMIT:
             names = "、".join(str(g.get("name") or key.split("/", 1)[-1]) for key, g, *_ in items)
             self.log(f"{what}: not resuming {names} (already {len(self.resume_history)} automatic resumes "
                      f"in {RESUME_LIMIT_WINDOW // 60} min)")
             for key, g, *_ in items:
+                manual = _manual_resume_command(g.get("kind") or "claude", g["cwd"], g["session_id"])
                 self._post(g, f"⚠️ {what}。半小时内已经自动接回过 {RESUME_LIMIT} 次，这次不再自动接回，免得反复重启。"
-                              f"可以在终端里接回：cd {g['cwd']} && "
-                              f"{remote_agent.kind_resume_command(g.get('kind') or 'claude', g['session_id'])}；"
+                              f"可以在终端里接回：{manual}；"
                               "30 分钟内接回，这个群就继续用。", level=levels.ACTION)
             note, self.up_note = self.up_note, None
-            self.send("\n".join(([note] if note else []) + [
+            lines = ([note] if note else []) + [
                 f"⚠️ {what}。半小时内已经自动接回过 {RESUME_LIMIT} 次，这次停了自动接回：{names}。"
-                f"各自的群里写了手动接回的命令。herdr 可能在反复重启，先看看 {HERE / 'herdr-server.out'}。"]),
-                user_id=self.owner)
+                f"各自的群里写了手动接回的命令。herdr 可能在反复重启，先看看 {HERE / 'herdr-server.out'}。"]
+            if refused_names:
+                lines.append(f"另有拒绝自动接回的会话：{'、'.join(refused_names)}。")
+            self.send("\n".join(lines), user_id=self.owner)
             return
-        self.resume_history.append(int(now))
+        history_stamp = int(now)
+        self.resume_history.append(history_stamp)
         for key, g, *_ in items:
-            g["restarting"], g["restarting_reason"] = int(now), "resume"
+            g["restarting"], g["restarting_reason"] = history_stamp, "resume"
         self.save()  # before resuming: a crash half way must not get around the limit
         note, self.up_note = self.up_note, None
         self.log(f"{what}: resuming " + ", ".join(i[0] for i in items))
-        self.background(lambda: self._resume_all(items, when, reason, note))
+        self.background(lambda: self._resume_all(items, when, reason, note, refused=refused_names,
+                                                 history_stamp=history_stamp))
 
-    def _resume_all(self, items, when, reason="reboot", note=None):
+    def _resume_all(self, items, when, reason="reboot", note=None, refused=(), history_stamp=None):
         what = restart_what(when, reason)
         done, failed, claimed = [], [], set()
-        for n, (key, g, args, dropped, state) in enumerate(items):
+        refused_list = list(refused)
+        attempted = 0
+        for n, item in enumerate(items):
+            key, g, queued_sid, queued_kind, queued_cwd, queued_model, queued_effort, state = item
             name = str(g.get("name") or key.split("/", 1)[-1])
             line = registry.find(name, g.get("workspace_id") or "", self.registry_path) or {}
             label = f"{name} · {line.get('doing')}" if line.get("doing") else name
+            skip_item = False
+            refused_now = None
+            adapter_err = None
+            args = None
+            dropped = []
             with self.lock:
-                stamp = int(self.clock())
-                for _, other, *_ in items[n:]:  # the ones still waiting are not "missing" either
-                    other["restarting"], other["restarting_reason"] = stamp, "resume"
-            kind = g.get("kind") or "claude"
-            own = g.get("pane_id") if g.get("pane_id") and g.get("pane_id") not in claimed else None
-            extra = {"preferred_pane": own} if own else {}
-            try:
-                if self._held(g, g["session_id"]):
-                    raise AdapterError("already_running_elsewhere")
-                if kind == "claude":
-                    res = self.adapter.resume_session(g.get("workspace_id") or "", g["cwd"], name, args, label,
-                                                      **extra)
-                else:
-                    res = self.adapter.resume_session(g.get("workspace_id") or "", g["cwd"], name, args, label,
-                                                      kind=kind, **extra)
-            except AdapterError as exc:
-                with self.lock:
+                cur_g = self.groups.get(key)
+                if (cur_g is not g
+                        or g.get("status") != "active"
+                        or g.get("remote")
+                        or g.get("session_id") != queued_sid
+                        or (g.get("kind") or "claude") != queued_kind
+                        or g.get("cwd") != queued_cwd
+                        or not queued_cwd
+                        or not os.path.isdir(queued_cwd)
+                        or testdirs.is_test_path(queued_cwd)):
                     g.pop("restarting", None)
-                failed.append(f"{name}（{exc.code}）")
-                self._post(g, f"⚠️ {what}，没能自动接回这个会话（{exc.code}）。可以在终端里接回："
-                              f"cd {g['cwd']} && {remote_agent.kind_resume_command(kind, g['session_id'])}；"
+                    g.pop("restarting_reason", None)
+                    if cur_g is g:
+                        self.save()
+                    skip_item = True
+                else:
+                    args, reasons = resume_args(g, queued_sid, queued_model, queued_effort)
+                    if args is None:
+                        g.pop("restarting", None)
+                        g.pop("restarting_reason", None)
+                        self.save()
+                        why = ", ".join(reasons) if reasons else "missing_permission_provenance"
+                        refused_now = why
+                    else:
+                        dropped = list(reasons)
+                        stamp = int(self.clock())
+                        for other_key, other, *_ in items[n:]:  # still-valid waiting items stay marked
+                            if self.groups.get(other_key) is other:
+                                other["restarting"], other["restarting_reason"] = stamp, "resume"
+                        own = g.get("pane_id") if g.get("pane_id") and g.get("pane_id") not in claimed else None
+                        extra = {"preferred_pane": own} if own else {}
+                        try:
+                            if self._held(g, queued_sid):
+                                raise AdapterError("already_running_elsewhere")
+                            attempted += 1
+                            if queued_kind == "claude":
+                                res = self.adapter.resume_session(g.get("workspace_id") or "", queued_cwd, name,
+                                                                  args, label, **extra)
+                            else:
+                                res = self.adapter.resume_session(g.get("workspace_id") or "", queued_cwd, name,
+                                                                  args, label, kind=queued_kind, **extra)
+                        except AdapterError as exc:
+                            g.pop("restarting", None)
+                            g.pop("restarting_reason", None)
+                            self.save()
+                            adapter_err = exc.code
+                        else:
+                            pane = (res or {}).get("pane") if isinstance(res, dict) else None
+                            if pane:
+                                claimed.add(pane)
+                                g["pane_id"] = pane
+            if skip_item:
+                continue
+            if refused_now is not None:
+                refused_list.append(f"{name}（{refused_now}）")
+                manual = _manual_resume_command(queued_kind, queued_cwd, queued_sid)
+                self._post(g, f"⚠️ {what}，为避免改变原权限/限制设置，已拒绝自动接回（{refused_now}）。"
+                              f"请在终端手动接回并按需补回原权限参数：\n{manual}\n30 分钟内接回，这个群就继续用。",
+                           level=levels.ACTION)
+                continue
+            if adapter_err is not None:
+                failed.append(f"{name}（{adapter_err}）")
+                manual = _manual_resume_command(queued_kind, queued_cwd, queued_sid)
+                self._post(g, f"⚠️ {what}，没能自动接回这个会话（{adapter_err}）。可以在终端里接回："
+                              f"{manual}；"
                               "30 分钟内接回，这个群就继续用。", level=levels.ACTION)
                 continue
-            pane = (res or {}).get("pane") if isinstance(res, dict) else None
-            if pane:
-                claimed.add(pane)
-                with self.lock:
-                    g["pane_id"] = pane
             done.append(name)
             model = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--model", "-m")), None)
             effort = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--effort"), None) or next(
@@ -1883,12 +2141,17 @@ class GroupManager:
                  if a == "-c" and args[i + 1].startswith("model_reasoning_effort=")), None)
             flags = model or effort
             text = (f"🔁 {what}，桥已用原会话号在 herdr 里把这个会话接回来了"
-                    f"（{self._combo(model, effort, kind) if flags else '启动参数照旧'}），群照常用。")
+                    f"（{self._combo(model, effort, queued_kind) if flags else '启动参数照旧'}），群照常用。")
             if dropped:
                 text += f"原来的启动参数里有 {', '.join(dropped)}，这次没带上。"
             if state == "interrupted":
                 text += "重启时它正在干活，那一轮被打断了；要它接着干，@机器人 continue。"
             self._post(g, text, level=levels.RECORD)
+        if attempted == 0 and history_stamp is not None:
+            with self.lock:
+                if history_stamp in self.resume_history:
+                    self.resume_history.remove(history_stamp)
+                    self.save()
         self.last_sync = 0
         try:
             SYNC_FLAG.touch()
@@ -1898,6 +2161,8 @@ class GroupManager:
         lines.append(f"{what}。桥自动用原会话号接回了 {len(done)} 个会话：{'、'.join(done) or '无'}。")
         if failed:
             lines.append(f"没接回：{'、'.join(failed)}，各自的群里写了手动接回的命令。")
+        if refused_list:
+            lines.append(f"拒绝自动接回（避免静默提权/丢失限制）：{'、'.join(refused_list)}，各自的群里写了不带自动跳权的手动接回命令。")
         lines.append("重启前已经退出的会话、测试会话不接。被打断的那一轮不会自动续跑，要接着干在各自的群里 @机器人 continue。")
         self.send("\n".join(lines), user_id=self.owner)
 
@@ -1946,12 +2211,17 @@ class GroupManager:
             return False
         if not g.get("remote") and g.get("cwd") and os.path.realpath(g["cwd"]) != os.path.realpath(rec["cwd"]):
             return False
-        screen = self.adapter.read(binding, 45)
-        if not trust_dialog_folder(screen, rec["cwd"]):
+        reader = getattr(self.adapter, "read_for_trust", None)
+        if not callable(reader):
             return False
-        labels = menu_labels(screen)
-        idx = next((i for i, label in enumerate(labels, 1) if label.lower().startswith("yes, i trust")), None)
-        keys = choice_keys(screen, str(idx)) if idx else None
+        try:
+            screen = reader(binding, 45)
+        except AdapterError as exc:
+            self.log(f"auto folder trust read failed in {key}: {exc.code}")
+            return False
+        local_adapter = getattr(self.adapter, "local", self.adapter)
+        local_home = getattr(local_adapter, "home", None) if not g.get("remote") else None
+        keys = trust_dialog_keys(screen, rec["cwd"], remote=bool(g.get("remote")), home=local_home)
         if not keys:
             return False
         try:
@@ -3000,34 +3270,486 @@ def restart_what(when, reason) -> str:
     return f"Mac 在 {time.strftime('%m-%d %H:%M', time.localtime(when))} 重启过"
 
 
+CLAUDE_PERMISSION_MODES = frozenset({
+    "default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions", "manual",
+})
+CODEX_APPROVAL_POLICIES = frozenset({"untrusted", "on-failure", "on-request", "never"})
+CODEX_SANDBOX_MODES = frozenset({"read-only", "workspace-write", "danger-full-access"})
+AGY_EXECUTION_MODES = frozenset({"accept-edits", "auto", "plan"})
+_SAFE_SID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SAFE_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _has_ctrl(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _manual_resume_command(kind: str, cwd: str, sid: str) -> str:
+    """Bypass-free shell command for manual terminal recovery."""
+    safe_kind = kind if kind in remote_agent.AGENT_KINDS else "claude"
+    safe_sid = sid if isinstance(sid, str) and _SAFE_SID_RE.fullmatch(sid) else "<session-id>"
+    safe_cwd = shlex.quote(str(cwd or ""))
+    return f"cd {safe_cwd} && {remote_agent.kind_resume_command(safe_kind, safe_sid, bypass=False)}"
+
+
+def _next_flag_val(argv, idx, eq, eq_val):
+    if eq:
+        return eq_val, idx + 1
+    if idx + 1 >= len(argv):
+        return None, idx + 1
+    return argv[idx + 1], idx + 2
+
+
+def _check_safe_kept_value(val: str) -> Optional[str]:
+    if not isinstance(val, str) or not val or _has_ctrl(val):
+        return "invalid_arg_value"
+    if "[已隐藏]" in val:
+        return "redacted_argv"
+    if common.redact(val) != val:
+        return "secret_in_argv"
+    return None
+
+
+def _take_kept_flag_val(argv, idx, eq, eq_val):
+    val, nxt = _next_flag_val(argv, idx, eq, eq_val)
+    if val is None or val.startswith("-"):
+        return None, nxt, "missing_flag_value"
+    bad = _check_safe_kept_value(val)
+    if bad:
+        return None, nxt, bad
+    return val, nxt, None
+
+
+def sanitize_start_argv(kind: str, argv):
+    """Strict automatic-resume parser and normalizer.
+    Returns (canonical_argv, perm_info, refusal_reason).
+    On any unsupported/restricting flag, missing value, conflict, control char, redacted placeholder, or
+    secret-bearing kept argument, returns (None, None, reason_code) with no executable argv."""
+    if kind not in remote_agent.AGENT_KINDS:
+        return None, None, "unsupported_kind"
+    if not isinstance(argv, (list, tuple)) or not argv or len(argv) > 64:
+        return None, None, "malformed_argv"
+    tokens = list(argv)
+    for tok in tokens:
+        if not isinstance(tok, str) or not tok or _has_ctrl(tok):
+            return None, None, "control_char_in_argv"
+        if len(tok.encode("utf-8", "replace")) > 4096:
+            return None, None, "oversized_argv_token"
+        if "[已隐藏]" in tok:
+            return None, None, "redacted_argv"
+
+    if kind == "claude":
+        name = None
+        model = None
+        effort = None
+        skip_perm = False
+        allow_skip = False
+        perm_mode = None
+        pos_count = 0
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            flag, eq, eq_val = tok.partition("=")
+            if flag in ("--resume", "-r"):
+                if eq:
+                    i += 1
+                elif i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                    i += 2
+                else:
+                    i += 1
+            elif flag in ("--session-id",):
+                val, nxt = _next_flag_val(tokens, i, eq, eq_val)
+                if val is None or val.startswith("-"):
+                    return None, None, "missing_flag_value"
+                i = nxt
+            elif flag in ("--fork-session", "--continue", "-c"):
+                if eq:
+                    return None, None, f"unsupported_flag:{flag}"
+                i += 1
+            elif flag in ("-n", "--name"):
+                if name is not None:
+                    return None, None, "duplicate_flag:-n"
+                val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+                if bad:
+                    return None, None, bad
+                if not _SAFE_SESSION_NAME_RE.fullmatch(val):
+                    return None, None, "invalid_session_name"
+                name = val
+                i = nxt
+            elif flag == "--model":
+                if model is not None:
+                    return None, None, "duplicate_flag:--model"
+                val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+                if bad:
+                    return None, None, bad
+                resolved = remote_agent.resolve_model(val)
+                if not resolved:
+                    return None, None, "invalid_model"
+                model = resolved
+                i = nxt
+            elif flag == "--effort":
+                if effort is not None:
+                    return None, None, "duplicate_flag:--effort"
+                val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+                if bad:
+                    return None, None, bad
+                if val not in remote_agent.EFFORTS:
+                    return None, None, "invalid_effort"
+                effort = val
+                i = nxt
+            elif flag == "--dangerously-skip-permissions":
+                if eq or skip_perm:
+                    return None, None, "duplicate_flag:--dangerously-skip-permissions"
+                skip_perm = True
+                i += 1
+            elif flag == "--allow-dangerously-skip-permissions":
+                if eq or allow_skip:
+                    return None, None, "duplicate_flag:--allow-dangerously-skip-permissions"
+                allow_skip = True
+                i += 1
+            elif flag == "--permission-mode":
+                if perm_mode is not None:
+                    return None, None, "duplicate_flag:--permission-mode"
+                val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+                if bad:
+                    return None, None, bad
+                if val not in CLAUDE_PERMISSION_MODES:
+                    return None, None, "invalid_permission_mode"
+                perm_mode = val
+                i = nxt
+            elif tok.startswith("-"):
+                return None, None, f"unsupported_flag:{flag}"
+            else:
+                pos_count += 1
+                if pos_count > 1:
+                    return None, None, "ambiguous_positional"
+                i += 1  # drop initial prompt
+        if skip_perm and perm_mode is not None and perm_mode != "bypassPermissions":
+            return None, None, "conflicting_permission_flags"
+        perm_args = []
+        if skip_perm:
+            perm_args.append("--dangerously-skip-permissions")
+        if allow_skip:
+            perm_args.append("--allow-dangerously-skip-permissions")
+        if perm_mode is not None:
+            perm_args.extend(["--permission-mode", perm_mode])
+        # Note: --allow-dangerously-skip-permissions alone is NOT bypass and does NOT establish explicit bypass policy.
+        explicit = bool(skip_perm or perm_mode is not None)
+        canon = ["claude"]
+        if name:
+            canon.extend(["-n", name])
+        canon.extend(perm_args)
+        if model:
+            canon.extend(["--model", model])
+        if effort:
+            canon.extend(["--effort", effort])
+        return canon, {
+            "policy": "explicit" if explicit else "default",
+            "explicit": explicit,
+            "perm_args": perm_args,
+            "name": name,
+            "model": model,
+            "effort": effort,
+        }, None
+
+    if kind == "codex":
+        model = None
+        effort = None
+        quiet = False
+        bypass = False
+        full_auto = False
+        approval = None
+        sandbox = None
+        saw_resume = False
+        pos_count = 0
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            flag, eq, eq_val = tok.partition("=")
+            if tok == "resume" and not saw_resume:
+                saw_resume = True
+                if i + 1 < len(tokens) and remote_agent._SID.fullmatch(tokens[i + 1]):
+                    i += 2
+                else:
+                    i += 1
+            elif flag in ("--last", "--all"):
+                if eq:
+                    return None, None, f"unsupported_flag:{flag}"
+                i += 1
+            elif flag in ("-m", "--model"):
+                if model is not None:
+                    return None, None, "duplicate_flag:--model"
+                val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+                if bad:
+                    return None, None, bad
+                resolved = remote_agent.kind_resolve_model("codex", val)
+                if not resolved:
+                    return None, None, "invalid_model"
+                model = resolved
+                i = nxt
+            elif flag in ("-c", "--config"):
+                val, nxt = _next_flag_val(tokens, i, eq, eq_val)
+                if val is None:
+                    return None, None, "missing_flag_value"
+                bad = _check_safe_kept_value(val)
+                if bad:
+                    return None, None, bad
+                if val == "check_for_update_on_startup=false":
+                    quiet = True
+                    i = nxt
+                else:
+                    m_eff = re.fullmatch(r'model_reasoning_effort=["\']?([a-z]+)["\']?', val.strip())
+                    if m_eff and effort is None and m_eff.group(1) in remote_agent.CODEX_EFFORTS:
+                        effort = m_eff.group(1)
+                        i = nxt
+                    else:
+                        return None, None, "unsupported_flag:-c"
+            elif flag in ("--dangerously-bypass-approvals-and-sandbox", "--yolo"):
+                if eq or bypass:
+                    return None, None, f"duplicate_flag:{flag}"
+                bypass = True
+                i += 1
+            elif flag == "--full-auto":
+                if eq or full_auto:
+                    return None, None, "duplicate_flag:--full-auto"
+                full_auto = True
+                i += 1
+            elif flag in ("-a", "--ask-for-approval"):
+                if approval is not None:
+                    return None, None, "duplicate_flag:--ask-for-approval"
+                val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+                if bad:
+                    return None, None, bad
+                if val not in CODEX_APPROVAL_POLICIES:
+                    return None, None, "invalid_approval_policy"
+                approval = val
+                i = nxt
+            elif flag in ("-s", "--sandbox"):
+                if sandbox is not None:
+                    return None, None, "duplicate_flag:--sandbox"
+                val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+                if bad:
+                    return None, None, bad
+                if val not in CODEX_SANDBOX_MODES:
+                    return None, None, "invalid_sandbox_mode"
+                sandbox = val
+                i = nxt
+            elif tok.startswith("-"):
+                return None, None, f"unsupported_flag:{flag}"
+            else:
+                pos_count += 1
+                if pos_count > 1:
+                    return None, None, "ambiguous_positional"
+                i += 1
+        if (approval is None) != (sandbox is None):
+            return None, None, "incomplete_codex_permissions"
+        modes_selected = int(bypass) + int(full_auto) + int(approval is not None)
+        if modes_selected > 1:
+            return None, None, "conflicting_permission_flags"
+        perm_args = []
+        if bypass:
+            perm_args.append("--dangerously-bypass-approvals-and-sandbox")
+        elif full_auto:
+            perm_args.append("--full-auto")
+        elif approval is not None:
+            perm_args.extend(["-a", approval, "-s", sandbox])
+        explicit = modes_selected == 1
+        canon = ["codex"] + perm_args
+        if model:
+            canon.extend(["-m", model])
+        if effort:
+            canon.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        if quiet:
+            canon.extend(["-c", "check_for_update_on_startup=false"])
+        return canon, {
+            "policy": "explicit" if explicit else "default",
+            "explicit": explicit,
+            "perm_args": perm_args,
+            "name": None,
+            "model": model,
+            "effort": effort,
+            "quiet": quiet,
+        }, None
+
+    # kind == "agy"
+    model = None
+    effort = None
+    bypass = False
+    mode = None
+    sandbox = False
+    pos_count = 0
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        flag, eq, eq_val = tok.partition("=")
+        if flag in ("--conversation", "--resume", "-r"):
+            val, nxt = _next_flag_val(tokens, i, eq, eq_val)
+            if val is None or val.startswith("-"):
+                return None, None, "missing_flag_value"
+            i = nxt
+        elif flag in ("-c", "--continue"):
+            if eq:
+                return None, None, f"unsupported_flag:{flag}"
+            i += 1
+        elif flag == "--model":
+            if model is not None:
+                return None, None, "duplicate_flag:--model"
+            val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+            if bad:
+                return None, None, bad
+            resolved = remote_agent.kind_resolve_model("agy", val)
+            if not resolved:
+                return None, None, "invalid_model"
+            model = resolved
+            i = nxt
+        elif flag == "--effort":
+            if effort is not None:
+                return None, None, "duplicate_flag:--effort"
+            val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+            if bad:
+                return None, None, bad
+            effort = val
+            i = nxt
+        elif flag == "--dangerously-skip-permissions":
+            if eq or bypass:
+                return None, None, "duplicate_flag:--dangerously-skip-permissions"
+            bypass = True
+            i += 1
+        elif flag == "--mode":
+            if mode is not None:
+                return None, None, "duplicate_flag:--mode"
+            val, nxt, bad = _take_kept_flag_val(tokens, i, eq, eq_val)
+            if bad:
+                return None, None, bad
+            if val not in AGY_EXECUTION_MODES:
+                return None, None, "invalid_mode"
+            mode = val
+            i = nxt
+        elif flag == "--sandbox":
+            if eq or sandbox:
+                return None, None, "duplicate_flag:--sandbox"
+            sandbox = True
+            i += 1
+        elif tok.startswith("-"):
+            return None, None, f"unsupported_flag:{flag}"
+        else:
+            pos_count += 1
+            if pos_count > 1:
+                return None, None, "ambiguous_positional"
+            i += 1
+    if effort is not None and effort not in remote_agent.kind_efforts("agy", model):
+        return None, None, "invalid_effort"
+    if bypass and (mode is not None or sandbox):
+        return None, None, "conflicting_permission_flags"
+    perm_args = []
+    if bypass:
+        perm_args.append("--dangerously-skip-permissions")
+    if mode is not None:
+        perm_args.extend(["--mode", mode])
+    if sandbox:
+        perm_args.append("--sandbox")
+    explicit = bool(bypass or mode is not None or sandbox)
+    canon = ["agy"] + perm_args
+    if model:
+        canon.extend(["--model", model])
+    if effort:
+        canon.extend(["--effort", effort])
+    return canon, {
+        "policy": "explicit" if explicit else "default",
+        "explicit": explicit,
+        "perm_args": perm_args,
+        "name": None,
+        "model": model,
+        "effort": effort,
+    }, None
+
+
+def _provenance_matches(prov, kind: str, perm_info: dict, sid: Optional[str] = None) -> bool:
+    if not isinstance(prov, dict):
+        return False
+    if (prov.get("version") != 1 or prov.get("source") != "observed_argv"
+            or prov.get("kind") != kind or prov.get("complete") is not True):
+        return False
+    if prov.get("perm_args") != perm_info["perm_args"]:
+        return False
+    if prov.get("policy") not in ("default", "explicit") or prov.get("policy") != perm_info["policy"]:
+        return False
+    psid = prov.get("session_id")
+    if sid and isinstance(psid, str) and psid and psid != sid:
+        return False
+    return True
+
+
 def resume_args(g, sid, model=None, effort=None):
-    """(args for `claude`, start flags that could not be carried over) to resume this group's session as it was
-    started: its recorded command line when there is one, else the bridge's permission flags plus the model and
-    effort its transcript last ran on."""
+    """Conservative automatic-resume argument builder.
+    Returns (args_list, []) ONLY when complete validated permission evidence exists, or (None, [reason_code])
+    to refuse automatic resume without ever silently escalating to bypass."""
+    if not isinstance(g, dict):
+        return None, ["invalid_group"]
     kind = g.get("kind") or "claude"
-    if kind != "claude":
-        argv = g.get("start_argv") or [kind] + remote_agent.KIND_BYPASS.get(kind, [])
-        try:
-            return remote_agent.kind_relaunch_args(kind, argv, sid, model or g.get("model_seen"),
-                                                   effort or g.get("effort_seen")), []
-        except ValueError as exc:
-            return remote_agent.kind_relaunch_args(kind, [kind] + remote_agent.KIND_BYPASS.get(kind, []), sid,
-                                                   model or g.get("model_seen"), effort or g.get("effort_seen")), \
-                [str(exc)]
-    argv = g.get("start_argv")
-    if argv:
-        try:
-            return remote_agent.relaunch_args(argv, sid), []
-        except ValueError as exc:
-            dropped = [str(exc)]
-    else:
-        dropped = []
-    name = str(g.get("name") or "")
-    perm = list(common.setting("CLAUDE_PERMISSION_ARGS", ["--dangerously-skip-permissions"]))
-    model = model or g.get("model_seen")
-    effort = effort or g.get("effort_seen")
-    args = (["-n", name] if name else []) + perm + ["--resume", sid]
-    return args + (["--model", model] if model else []) + (["--effort", effort] if effort else []), dropped
+    if kind not in remote_agent.AGENT_KINDS:
+        return None, ["unsupported_kind"]
+    if not isinstance(sid, str) or not _SAFE_SID_RE.fullmatch(sid):
+        return None, ["invalid_session_id"]
+
+    raw_argv = g.get("start_argv")
+    if not raw_argv:
+        refused = g.get("start_argv_refused")
+        return None, [str(refused) if isinstance(refused, str) and refused else "missing_permission_provenance"]
+
+    _, perm_info, refusal = sanitize_start_argv(kind, raw_argv)
+    if refusal:
+        return None, [refusal]
+
+    prov = g.get("permission_provenance")
+    if prov is not None:
+        if not _provenance_matches(prov, kind, perm_info, sid=sid):
+            return None, ["conflicting_permission_provenance"]
+    elif not perm_info["explicit"]:
+        # Legacy start_argv without observed provenance and without explicit permission flags: refuse.
+        return None, ["missing_permission_provenance"]
+
+    eff_model = perm_info["model"]
+    if model is not None:
+        resolved = remote_agent.resolve_model(model) if kind == "claude" else remote_agent.kind_resolve_model(kind, model)
+        if not resolved:
+            return None, ["invalid_model"]
+        eff_model = resolved
+    elif not eff_model and g.get("model_seen"):
+        cand = remote_agent.resolve_model(g["model_seen"]) if kind == "claude" else remote_agent.kind_resolve_model(kind, g["model_seen"])
+        if cand:
+            eff_model = cand
+
+    eff_effort = perm_info["effort"]
+    valid_efforts = remote_agent.EFFORTS if kind == "claude" else remote_agent.kind_efforts(kind, eff_model)
+    if effort is not None:
+        if effort not in valid_efforts:
+            return None, ["invalid_effort"]
+        eff_effort = effort
+    elif not eff_effort and g.get("effort_seen") in valid_efforts:
+        eff_effort = g["effort_seen"]
+
+    if kind == "claude":
+        out = []
+        if perm_info["name"]:
+            out.extend(["-n", perm_info["name"]])
+        out.extend(perm_info["perm_args"])
+        out.extend(["--resume", sid])
+        if eff_model:
+            out.extend(["--model", eff_model])
+        if eff_effort:
+            out.extend(["--effort", eff_effort])
+        return out, []
+
+    if kind == "codex":
+        out = ["resume", sid] + list(perm_info["perm_args"]) + list(remote_agent.CODEX_QUIET)
+        out.extend(remote_agent.kind_effort_args("codex", eff_model, eff_effort))
+        return out, []
+
+    # kind == "agy"
+    out = list(perm_info["perm_args"]) + [f"--conversation={sid}"]
+    out.extend(remote_agent.kind_effort_args("agy", eff_model, eff_effort))
+    return out, []
 
 
 def pid_alive(pid) -> bool:

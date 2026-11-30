@@ -35,14 +35,16 @@ import time
 from pathlib import Path
 
 import common
+import envpolicy
 import server_frontdesk_exec as _fdexec
 
 KINDS = ("claude", "agy")
 CANCEL_GRACE_S = 3.0
 PRE_LAUNCH_ERROR_CODES = frozenset({
-    "bad_version", "bad_request", "manifest_missing", "manifest_unsafe", "manifest_invalid",
+    "bad_version", "bad_request", "request_too_large", "manifest_missing", "manifest_unsafe", "manifest_invalid",
     "input_timeout", "tool_unavailable", "record_failed", "frontdesk_node_mismatch",
     "stale_leader", "leader_unavailable", "unsafe_leader", "missing_epoch", "unauthorized",
+    "rules_file_conflict", "rules_file_unsafe", "system_prompt_file_failed", "unsafe_workdir",
 })
 
 
@@ -119,7 +121,7 @@ def spawn_local_executor(exec_path, errlog: Path, *, env=None):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=dict(os.environ) if env is None else dict(env),
+        env=envpolicy.clean_env(env),
         start_new_session=True,
     )
     pgid = managed_pgid(proc)
@@ -823,8 +825,8 @@ class ClaudeEngine:
 
     def command(self, text: str, state: dict) -> list:
         sid = session_of(state, "claude")
-        cmd = [self.binary, "-p", text, "--output-format", "stream-json", "--verbose"] + self.perm_args \
-            + self.model_args + ["--append-system-prompt", self.system]
+        cmd = [self.binary, "-p", "--output-format", "stream-json", "--verbose"] + self.perm_args \
+            + self.model_args
         if sid:
             cmd += ["--resume", sid]
         elif not state.get("fresh_next") and self.parent_session:
@@ -921,7 +923,8 @@ def render_rules(system: str, workdir, router_dir, memory_dir=None, cap: int = R
     <stem>.local.md beside it; sessions_line: how it lists the sessions it can dispatch to."""
     workdir, router_dir = Path(workdir), Path(router_dir)
     local_md = Path(router_md).stem + ".local.md"
-    head = ("# Lark 前台说明（agy）\n\n这个文件由桥（router/frontdesk_engine.py）在每轮开始前重新生成，不要手改；"
+    head = (_fdexec.GEMINI_BRIDGE_MARKER + "\n"
+            "# Lark 前台说明（agy）\n\n这个文件由桥（router/frontdesk_engine.py）在每轮开始前重新生成，不要手改；"
             f"要改本机规矩改 `{workdir / LOCAL_RULES}`，你自己记下的事在 `{workdir / AGY_NOTES}`。\n\n"
             "## 通道规则\n" + system.strip() + "\n\n")
     tools = AGY_TOOLS.format(registry=router_dir / "sessions_registry.txt", groups=router_dir / "groups.json",
@@ -964,14 +967,15 @@ class AgyEngine:
         return render_rules(self.system, self.workdir, self.router_dir, self.memory_dir, router_md=self.router_md,
                             sessions_line=self.sessions_line)
 
-    def write_rules(self) -> Path:
-        path = self.workdir / RULES_FILE
-        self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    def write_rules(self, *, home=None) -> Path:
         text = self.render_turn_rules()
-        if _read(path) != text.strip():
-            _fdexec.secure_write_atomic(path, text.encode("utf-8"), mode=0o600, check_parent_private=False,
-                                        reject_unsafe_existing=True)
-        return path
+        out = _fdexec.write_gemini_rules(
+            str(self.workdir),
+            text,
+            home=str(Path.home()) if home is None else str(home),
+            lock_dir=str(Path(__file__).resolve().parent),
+        )
+        return Path(out)
 
     def prepare_prompt(self, state: dict, text: str) -> str:
         """Render first-turn handoff prompt without writing GEMINI.md (the executor writes GEMINI.md)."""
@@ -1017,8 +1021,8 @@ class AgyEngine:
         return norm
 
     def command(self, text: str, state: dict) -> list:
-        cmd = [self.binary, "-p", text, "--output-format", "stream-json", "--model", self.model, "--effort",
-               self.effort, "--dangerously-skip-permissions"] + self.extra_args
+        cmd = [self.binary, "--input-format", "stream-json", "--output-format", "stream-json",
+               "--model", self.model, "--effort", self.effort, "--dangerously-skip-permissions"] + self.extra_args
         if self.timeout_s:
             cmd += ["--print-timeout", f"{self.timeout_s}s"]
         sid = session_of(state, "agy")

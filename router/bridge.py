@@ -35,6 +35,7 @@ sys.path.insert(0, str(HERE))
 import attachments  # noqa: E402
 import common  # noqa: E402
 import config  # noqa: E402
+import envpolicy  # noqa: E402
 import frontdesk_engine as fde  # noqa: E402  (claude / agy front desk turns)
 import inject  # noqa: E402
 import netcheck  # noqa: E402
@@ -324,7 +325,7 @@ class Runner:
                     proc = subprocess.Popen(
                         [sys.executable or "python3", "-u", str(self._exec_script())],
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        start_new_session=True, env=dict(os.environ),
+                        start_new_session=True, env=envpolicy.clean_env(),
                     )
                     pgid = fde.managed_pgid(proc)
                     with self.lock:
@@ -760,10 +761,11 @@ def main() -> None:
         threading.Thread(target=group_worker, daemon=True).start()
     while not stop.is_set():
         # An unbounded consume exits on stdin EOF; a bounded one (--timeout) does not, and the loop restarts it.
-        consumer = subprocess.Popen([CLI, "--profile", PROFILE, "event", "consume", "im.message.receive_v1", "--as", "bot",
-                                     "--quiet", "--timeout", "6h"], env=lark_env(), stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=open(HERE / "consumer_stderr.log", "a"), text=True,
-                                    start_new_session=True)
+        with common.open_private_append(HERE / "consumer_stderr.log") as err_fh:
+            consumer = subprocess.Popen([CLI, "--profile", PROFILE, "event", "consume", "im.message.receive_v1", "--as", "bot",
+                                         "--quiet", "--timeout", "6h"], env=lark_env(), stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=err_fh, text=True,
+                                        start_new_session=True)
         try:
             service.record_group(CONSUMER_RECORD, consumer.pid)
         except Exception as exc:

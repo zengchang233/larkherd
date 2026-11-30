@@ -41,25 +41,33 @@ DM_WAIT = 120
 GROUP_WAIT = 600
 
 
-def _lark_json(args, cwd=HERE, timeout=120) -> dict:
+_MID_RE = re.compile(r"om_[A-Za-z0-9_]{1,80}")
+_SAFE_KEY_RE = re.compile(r"[A-Za-z0-9_.-]{1,200}")
+
+
+def _lark_json(args, cwd=None, timeout=120, max_file_bytes=None) -> dict:
     import voice  # same lark-cli environment as the voice download
-    return voice._lark(args, cwd=cwd, timeout=timeout)
+    run_cwd = INBOX.parent if cwd is None else cwd
+    return voice._lark(args, cwd=run_cwd, timeout=timeout, max_file_bytes=max_file_bytes)
 
 
 def _valid_mid(message_id: str) -> str:
-    if not isinstance(message_id, str) or not ra._MID.match(message_id):
+    if not isinstance(message_id, str) or not _MID_RE.fullmatch(message_id):
         raise Refused("bad_file_ref")
     return message_id
 
 
-def _ensure_private_dir(path: Path) -> None:
-    if path.is_symlink():
-        raise Refused("download_outside_inbox")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        raise Refused("download_outside_inbox")
-    os.chmod(path, 0o700)
+def _valid_key(key: str) -> str:
+    if not isinstance(key, str) or not _SAFE_KEY_RE.fullmatch(key) or ".." in key:
+        raise Refused("bad_file_ref")
+    return key
+
+
+def _ensure_private_dir(path: Path, root: Path = None) -> Path:
+    try:
+        return common.ensure_managed_dir(path, root=root)
+    except (OSError, PermissionError, ValueError):
+        raise Refused("download_outside_inbox") from None
 
 
 def _unlink_all(paths: List[Path]) -> None:
@@ -113,39 +121,61 @@ def fetch(message_id: str, api: Callable = common.api):
     return item.get("msg_type"), _content(item)
 
 
-def _post_paragraphs(content: dict):
+def _post_locale(content: dict) -> dict:
+    if not isinstance(content, dict):
+        return {}
     if isinstance(content.get("content"), list):
-        return content["content"]
-    for value in content.values():  # localized form: {"zh_cn": {"title": .., "content": [[..]]}}
-        if isinstance(value, dict) and isinstance(value.get("content"), list):
-            return value["content"]
-    return []
+        return content
+    for loc in ("zh_cn", "en_us"):
+        v = content.get(loc)
+        if isinstance(v, dict) and isinstance(v.get("content"), list):
+            return v
+    for loc in sorted(k for k in content if isinstance(k, str)):
+        v = content.get(loc)
+        if isinstance(v, dict) and isinstance(v.get("content"), list):
+            return v
+    return {}
+
+
+def _post_paragraphs(content: dict):
+    loc = _post_locale(content)
+    body = loc.get("content")
+    return body if isinstance(body, list) else []
 
 
 def image_keys(msg_type: str, content: dict) -> List[str]:
     if msg_type == "image":
         return [content["image_key"]] if content.get("image_key") else []
     if msg_type == "post":
-        return [e["image_key"] for para in _post_paragraphs(content) for e in (para or [])
-                if isinstance(e, dict) and e.get("tag") == "img" and e.get("image_key")]
+        return [e["image_key"] for para in _post_paragraphs(content) if isinstance(para, list)
+                for e in para if isinstance(e, dict) and e.get("tag") == "img" and e.get("image_key")]
     return []
 
 
 def post_text(content: dict) -> str:
-    title = content.get("title") or next((v.get("title") for v in content.values()
-                                          if isinstance(v, dict) and v.get("title")), "")
-    parts = [title or ""] + [e.get("text") or "" for para in _post_paragraphs(content) for e in (para or [])
-                             if isinstance(e, dict)]
+    loc = _post_locale(content)
+    title = loc.get("title") if isinstance(loc.get("title"), str) else ""
+    parts = [title] + [e.get("text") or "" for para in _post_paragraphs(content) if isinstance(para, list)
+                       for e in para if isinstance(e, dict)]
     return "\n".join(p for p in parts if p)
 
 
 def cleanup(days: int = KEEP_DAYS, now: float = None):
-    now = now or time.time()
-    if not INBOX.is_dir():
+    cur = time.time() if now is None else now
+    try:
+        st_root = os.lstat(INBOX)
+    except OSError:
+        return
+    if not stat.S_ISDIR(st_root.st_mode) or st_root.st_uid != os.getuid():
         return
     for d in INBOX.iterdir():
+        if d.name.startswith(".stage-"):
+            continue
         try:
-            if d.is_dir() and now - d.stat().st_mtime > days * 86400:
+            st = os.lstat(d)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                continue
+            if cur - st.st_mtime > days * 86400:
                 shutil.rmtree(d)
         except OSError:
             pass
@@ -163,9 +193,12 @@ def _stage_rel(stage: Path, filename: str) -> str:
     """Cwd-relative path inside stage (lark-cli rejects absolute --output paths)."""
     target = stage / filename
     try:
-        return str(target.relative_to(HERE))
+        return str(target.relative_to(INBOX.resolve().parent))
     except ValueError:
-        return str(target.relative_to(INBOX.parent))
+        try:
+            return str(target.relative_to(INBOX.parent))
+        except ValueError:
+            return str(target.relative_to(HERE))
 
 
 def _resolve_downloaded(saved, stage: Path, filename: str) -> Path:
@@ -178,6 +211,9 @@ def _resolve_downloaded(saved, stage: Path, filename: str) -> Path:
         cand_inbox = INBOX.parent / raw
         if cand_inbox.exists() or cand_inbox.is_symlink():
             return cand_inbox
+        cand_real = INBOX.resolve().parent / raw
+        if cand_real.exists() or cand_real.is_symlink():
+            return cand_real
         return HERE / raw
     # When CLI omits saved_path, look inside the request-scoped stage directory (CLI may append an extension).
     prefix = filename
@@ -187,82 +223,348 @@ def _resolve_downloaded(saved, stage: Path, filename: str) -> Path:
     return stage / filename
 
 
+def _inspect_staged_file(disk_path: Path, stage_root: Path, *, read_head: bool = False):
+    """Verify disk_path is a real current-UID regular non-symlink non-hardlinked file directly inside stage_root,
+    tighten mode to 0600 via descriptor, and return (size, head_bytes)."""
+    if disk_path.is_symlink():
+        raise Refused("download_outside_inbox")
+    try:
+        resolved = disk_path.resolve(strict=True)
+    except OSError:
+        raise Refused("download_outside_inbox") from None
+    if resolved.parent != stage_root:
+        raise Refused("download_outside_inbox")
+    flags = (os.O_RDONLY
+             | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_CLOEXEC", 0))
+    try:
+        fd = os.open(str(disk_path), flags)
+    except OSError as exc:
+        raise Refused("download_outside_inbox") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise Refused("download_outside_inbox")
+        os.fchmod(fd, 0o600)
+        head = os.read(fd, 8) if read_head else b""
+        return st.st_size, head
+    finally:
+        os.close(fd)
+
+
+def _open_verified_dir_fd(path: Path) -> int:
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise Refused("download_outside_inbox")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), dir_flags)
+    except OSError as exc:
+        raise Refused("download_outside_inbox") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            raise Refused("download_outside_inbox")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _backup_existing_for_commit(dst_name: str, bak_name: str, folder_fd: int, stage_fd: int, st_expected) -> None:
+    """Save an existing regular destination file inside stage_fd so rollback can restore exact bytes & mode."""
+    try:
+        os.link(dst_name, bak_name, src_dir_fd=folder_fd, dst_dir_fd=stage_fd, follow_symlinks=False)
+        return
+    except (NotImplementedError, OSError):
+        pass
+    rflags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+              | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    wflags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+              | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    rfd = -1
+    wfd = -1
+    try:
+        rfd = os.open(dst_name, rflags, dir_fd=folder_fd)
+        rst = os.fstat(rfd)
+        if (not stat.S_ISREG(rst.st_mode) or rst.st_uid != os.getuid()
+                or (rst.st_dev, rst.st_ino) != (st_expected.st_dev, st_expected.st_ino)):
+            raise Refused("download_outside_inbox")
+        orig_mode = stat.S_IMODE(rst.st_mode)
+        wfd = os.open(bak_name, wflags, orig_mode, dir_fd=stage_fd)
+        os.fchmod(wfd, orig_mode)
+        while True:
+            chunk = os.read(rfd, 65536)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            sent = 0
+            while sent < len(view):
+                n = os.write(wfd, view[sent:])
+                if n <= 0:
+                    raise OSError("short_backup_write")
+                sent += n
+    finally:
+        if rfd >= 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+        if wfd >= 0:
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
+
+
+class CommitRecoveryError(RuntimeError):
+    """Raised when attachment commit rollback fails or is interrupted before restoring/cleaning all destinations;
+    the private recovery stage and backups are preserved on disk rather than deleted."""
+
+    def __init__(self, message: str, *, stage: Path, errors: list, original_error: BaseException = None,
+                 interrupted_by: BaseException = None):
+        super().__init__(message)
+        self.stage = Path(stage)
+        self.errors = list(errors)
+        self.original_error = original_error
+        self.interrupted_by = interrupted_by
+
+
+class _StageTransaction:
+    """Explicit stage-deletion ownership state shared between callers and _commit_staged_files().
+    safe_to_delete starts True while no destination has been mutated, flips to False BEFORE mutating commit
+    begins, and returns to True ONLY after full commit success or fully verified rollback completion."""
+
+    def __init__(self, stage: Path):
+        self.stage = Path(stage)
+        self.safe_to_delete = True
+        self.commit_started = False
+
+    def mark_commit_started(self) -> None:
+        self.safe_to_delete = False
+        self.commit_started = True
+
+    def mark_resolved(self) -> None:
+        self.safe_to_delete = True
+
+
+def _commit_staged_files(folder: Path, stage: Path, staged_pairs: list, *, tx: _StageTransaction = None) -> List[str]:
+    """Validate all commit destinations up front and commit staged files transactionally using verified directory
+    descriptors. Revokes stage-deletion eligibility before mutating any destination, registers recovery intent
+    before each os.replace(), handles BaseException during rollback, and permits stage deletion ONLY after
+    full commit success or fully verified rollback completion."""
+    uid = os.getuid()
+    folder_fd = _open_verified_dir_fd(folder)
+    stage_fd = -1
+    try:
+        stage_fd = _open_verified_dir_fd(stage)
+        plan = []
+        seen_dst = set()
+        for disk_path, final_path in staged_pairs:
+            src_name = disk_path.name
+            dst_name = final_path.name
+            if (not src_name or "/" in src_name or src_name in (".", "..")
+                    or not dst_name or "/" in dst_name or dst_name in (".", "..")
+                    or dst_name in seen_dst or final_path.parent != folder):
+                raise Refused("download_outside_inbox")
+            seen_dst.add(dst_name)
+            try:
+                sst = os.lstat(src_name, dir_fd=stage_fd)
+            except OSError as exc:
+                raise Refused("download_outside_inbox") from exc
+            if not stat.S_ISREG(sst.st_mode) or sst.st_uid != uid or sst.st_nlink != 1:
+                raise Refused("download_outside_inbox")
+            src_id = (sst.st_dev, sst.st_ino)
+            try:
+                dst_st = os.lstat(dst_name, dir_fd=folder_fd)
+            except FileNotFoundError:
+                dst_st = None
+            except OSError as exc:
+                raise Refused("download_outside_inbox") from exc
+            if dst_st is not None:
+                if (stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode)
+                        or dst_st.st_uid != uid or dst_st.st_nlink != 1):
+                    raise Refused("download_outside_inbox")
+            plan.append((src_name, src_id, dst_name, final_path))
+
+        journal = []
+        paths = []
+        if tx is not None:
+            tx.mark_commit_started()
+        try:
+            for idx, (src_name, src_id, dst_name, final_path) in enumerate(plan):
+                bak_name = None
+                orig_id = None
+                try:
+                    cur_st = os.lstat(dst_name, dir_fd=folder_fd)
+                except FileNotFoundError:
+                    cur_st = None
+                except OSError as exc:
+                    raise Refused("download_outside_inbox") from exc
+                if cur_st is not None:
+                    if (stat.S_ISLNK(cur_st.st_mode) or not stat.S_ISREG(cur_st.st_mode)
+                            or cur_st.st_uid != uid or cur_st.st_nlink != 1):
+                        raise Refused("download_outside_inbox")
+                    orig_id = (cur_st.st_dev, cur_st.st_ino)
+                    bak_name = f".bak-{idx}-{uuid.uuid4().hex[:8]}"
+                    _backup_existing_for_commit(dst_name, bak_name, folder_fd, stage_fd, cur_st)
+                # Register recovery intent BEFORE the mutating replace so post-replace interrupts reconcile cleanly.
+                journal.append({
+                    "dst_name": dst_name,
+                    "src_id": src_id,
+                    "bak_name": bak_name,
+                    "orig_id": orig_id,
+                })
+                os.replace(src_name, dst_name, src_dir_fd=stage_fd, dst_dir_fd=folder_fd)
+                paths.append(str(final_path))
+        except BaseException as orig_exc:
+            recovery_errors = []
+            interrupted_exc = None
+            reconciled = 0
+            total_entries = len(journal)
+            for entry in reversed(journal):
+                dst_name = entry["dst_name"]
+                bak_name = entry["bak_name"]
+                src_id = entry["src_id"]
+                orig_id = entry["orig_id"]
+                try:
+                    try:
+                        st_now = os.lstat(dst_name, dir_fd=folder_fd)
+                    except FileNotFoundError:
+                        st_now = None
+                    if bak_name is not None:
+                        cur_id = (st_now.st_dev, st_now.st_ino) if st_now is not None else None
+                        if cur_id == orig_id:
+                            # Replace had not occurred yet; original file is still intact in place.
+                            reconciled += 1
+                            continue
+                        if st_now is not None and not stat.S_ISREG(st_now.st_mode):
+                            recovery_errors.append((dst_name, bak_name, PermissionError("unsafe_rollback_target")))
+                            continue
+                        os.rename(bak_name, dst_name, src_dir_fd=stage_fd, dst_dir_fd=folder_fd)
+                        reconciled += 1
+                    else:
+                        if (st_now is not None and stat.S_ISREG(st_now.st_mode)
+                                and st_now.st_uid == uid and (st_now.st_dev, st_now.st_ino) == src_id):
+                            os.unlink(dst_name, dir_fd=folder_fd)
+                        reconciled += 1
+                except BaseException as r_exc:
+                    recovery_errors.append((dst_name, bak_name, r_exc))
+                    if not isinstance(r_exc, Exception):
+                        interrupted_exc = r_exc
+                        break
+            if recovery_errors or reconciled != total_entries or interrupted_exc is not None:
+                # tx.safe_to_delete is structurally guaranteed False on entry and stays False on incomplete recovery.
+                raise CommitRecoveryError(
+                    f"attachment_rollback_failed:{stage}",
+                    stage=stage,
+                    errors=recovery_errors,
+                    original_error=orig_exc,
+                    interrupted_by=interrupted_exc,
+                ) from orig_exc
+            if tx is not None:
+                tx.mark_resolved()
+            raise
+        else:
+            # Terminal success publication sits outside the rollback-catching try so subsequent cancellation
+            # never reenters rollback.
+            if tx is not None:
+                tx.mark_resolved()
+            return paths
+    finally:
+        if stage_fd >= 0:
+            try:
+                os.close(stage_fd)
+            except OSError:
+                pass
+        try:
+            os.close(folder_fd)
+        except OSError:
+            pass
+
+
+def _extract_staged_download(out, stage: Path, expected_name: str, seen_names=()) -> Tuple[Path, Path]:
+    if out is not None and not isinstance(out, dict):
+        raise RuntimeError("malformed_download_response")
+    data = (out or {}).get("data")
+    if data is not None and not isinstance(data, dict):
+        raise RuntimeError("malformed_download_response")
+    saved = (data or {}).get("saved_path")
+    new_entries = [p for p in stage.iterdir() if p.name not in seen_names]
+    if len(new_entries) != 1:
+        raise Refused("download_outside_inbox")
+    cand = new_entries[0]
+    if saved is not None:
+        disk_path = _resolve_downloaded(saved, stage, expected_name)
+        if disk_path.is_symlink():
+            raise Refused("download_outside_inbox")
+        try:
+            if disk_path.resolve(strict=True) != cand.resolve(strict=True):
+                raise Refused("download_outside_inbox")
+        except OSError:
+            raise Refused("download_outside_inbox") from None
+    else:
+        disk_path = cand
+    return disk_path, cand
+
+
 def download(message_id: str, keys: List[str], run: Callable = _lark_json,
              max_bytes: int = None, remaining_bytes: int = None) -> List[str]:
     _valid_mid(message_id)
+    if not isinstance(keys, (list, tuple)):
+        raise Refused("bad_file_ref")
     if len(keys) > MAX_ATTACHMENTS:
         raise Refused("too_many_files")
-    cap = IMAGE_CAP if max_bytes is None else max_bytes
-    budget = TOTAL_ATTACH_CAP if remaining_bytes is None else remaining_bytes
+    for k in keys:
+        _valid_key(k)
+    if isinstance(max_bytes, bool) or isinstance(remaining_bytes, bool):
+        raise Refused("bad_file_ref")
+    cap = IMAGE_CAP if max_bytes is None else int(max_bytes)
+    budget = TOTAL_ATTACH_CAP if remaining_bytes is None else int(remaining_bytes)
+    if cap <= 0:
+        raise Refused("image_too_large")
     if budget <= 0 and keys:
         raise Refused("attachments_too_large")
+    _ensure_private_dir(INBOX)
     cleanup()
     day = time.strftime("%Y%m%d")
-    _ensure_private_dir(INBOX)
-    folder = INBOX / day
-    _ensure_private_dir(folder)
+    folder = _ensure_private_dir(INBOX / day, root=INBOX)
     stage = _make_stage_dir(folder)
-    paths, committed, extra_cleanup, total = [], [], [], 0
-    inbox_root = INBOX.resolve()
+    staged_ready, total = [], 0
     stage_root = stage.resolve()
+    tx = _StageTransaction(stage)
     try:
+        seen_names = set()
         for i, key in enumerate(keys, 1):
+            eff_cap = min(cap, budget - total)
+            if eff_cap <= 0:
+                raise Refused("attachments_too_large")
             stem = f"{message_id}-{i}"
             rel = _stage_rel(stage, stem)  # lark-cli writes only cwd-relative paths; it adds ext
             try:
-                out = run(["im", "+messages-resources-download", "--as", "bot", "--message-id", message_id,
-                           "--file-key", key, "--type", "image", "--output", rel])
+                cmd = ["im", "+messages-resources-download", "--as", "bot", "--message-id", message_id,
+                       "--file-key", key, "--type", "image", "--output", rel]
+                out = run(cmd, max_file_bytes=eff_cap) if run is _lark_json else run(cmd)
             except RuntimeError as exc:
                 if "234037" in str(exc):
                     raise Refused("file_too_large")
                 raise
-            if out is not None and not isinstance(out, dict):
-                raise RuntimeError("malformed_download_response")
-            data = (out or {}).get("data")
-            if data is not None and not isinstance(data, dict):
-                raise RuntimeError("malformed_download_response")
-            saved = (data or {}).get("saved_path")
-            disk_path = _resolve_downloaded(saved, stage, stem)
-            if disk_path.exists() or disk_path.is_symlink() or run is _lark_json:
-                allowed_root = stage_root if run is _lark_json else inbox_root
-                if disk_path.is_symlink() or allowed_root not in disk_path.resolve().parents:
-                    raise Refused("download_outside_inbox")
-                if stage_root not in disk_path.resolve().parents:
-                    extra_cleanup.append(disk_path)
-                try:
-                    fd = os.open(disk_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                    try:
-                        st = os.fstat(fd)
-                        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-                            raise Refused("download_outside_inbox")
-                        os.fchmod(fd, 0o600)
-                        size = st.st_size
-                    finally:
-                        os.close(fd)
-                except Refused:
-                    raise
-                except OSError as exc:
-                    raise RuntimeError(f"downloaded image unreadable: {exc!r}")
-                if size > cap:
-                    raise Refused("image_too_large")
-                if total + size > budget:
-                    raise Refused("attachments_too_large")
-                total += size
-                final = folder / f"{message_id}-{i}{disk_path.suffix}"
-                os.replace(disk_path, final)
-                committed.append(final)
-                paths.append(str(final))
-            else:
-                if out is None or not isinstance(saved, str) or not saved:
-                    raise RuntimeError("malformed_download_response")
-                paths.append(str(saved))
-    except BaseException:
-        _unlink_all(committed)
-        _unlink_all(extra_cleanup)
-        raise
+            disk_path, cand = _extract_staged_download(out, stage, stem, seen_names)
+            size, _ = _inspect_staged_file(disk_path, stage_root, read_head=False)
+            if size > cap:
+                raise Refused("image_too_large")
+            if total + size > budget:
+                raise Refused("attachments_too_large")
+            total += size
+            seen_names.add(cand.name)
+            final = folder / f"{message_id}-{i}{disk_path.suffix}"
+            staged_ready.append((disk_path, final))
+        if len(list(stage.iterdir())) != len(staged_ready):
+            raise Refused("download_outside_inbox")
+        return _commit_staged_files(folder, stage, staged_ready, tx=tx)
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
-    return paths
+        if tx.safe_to_delete:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def images_of(message_id: str, api: Callable = common.api, run: Callable = _lark_json,
@@ -376,58 +678,40 @@ def download_file(ref: dict, run: Callable = _lark_json, remaining_bytes: int = 
     """Download one file reference into router/inbox/<day>/<message id>-1-<safe name> (0600) -> the reference plus
     path and size. Refused(code) when Lark refuses it as too large, it exceeds single/cumulative byte caps,
     or the content is a program."""
+    if not isinstance(ref, dict):
+        raise Refused("bad_file_ref")
     mid = _valid_mid(ref.get("message_id"))
-    budget = TOTAL_ATTACH_CAP if remaining_bytes is None else remaining_bytes
+    file_key = _valid_key(ref.get("file_key"))
+    idx = ref.get("index", 1)
+    if isinstance(idx, bool) or not isinstance(idx, int) or idx < 1 or idx > MAX_ATTACHMENTS:
+        raise Refused("bad_file_ref")
+    if isinstance(remaining_bytes, bool):
+        raise Refused("bad_file_ref")
+    budget = TOTAL_ATTACH_CAP if remaining_bytes is None else int(remaining_bytes)
     if budget <= 0:
         raise Refused("attachments_too_large")
+    _ensure_private_dir(INBOX)
     cleanup()
     day = time.strftime("%Y%m%d")
-    _ensure_private_dir(INBOX)
-    folder = INBOX / day
-    _ensure_private_dir(folder)
-    idx = int(ref.get("index") or 1)
-    safe = ra.safe_name(ref["name"])
+    folder = _ensure_private_dir(INBOX / day, root=INBOX)
+    safe = ra.safe_name(str(ref.get("name") or "file"))
     stage = _make_stage_dir(folder)
     filename = f"{mid}-{idx}-{safe}"
     rel = _stage_rel(stage, filename)
-    inbox_root = INBOX.resolve()
     stage_root = stage.resolve()
-    committed, extra_cleanup = [], []
+    eff_cap = min(FILE_CAP, budget)
+    tx = _StageTransaction(stage)
     try:
         try:
-            out = run(["im", "+messages-resources-download", "--as", "bot", "--message-id", mid,
-                       "--file-key", ref["file_key"], "--type", "file", "--output", rel], timeout=600)
+            cmd = ["im", "+messages-resources-download", "--as", "bot", "--message-id", mid,
+                   "--file-key", file_key, "--type", "file", "--output", rel]
+            out = run(cmd, timeout=600, max_file_bytes=eff_cap) if run is _lark_json else run(cmd, timeout=600)
         except RuntimeError as exc:
             if "234037" in str(exc):
                 raise Refused("file_too_large")
             raise
-        if out is not None and not isinstance(out, dict):
-            raise RuntimeError("malformed_download_response")
-        data = (out or {}).get("data")
-        if data is not None and not isinstance(data, dict):
-            raise RuntimeError("malformed_download_response")
-        saved = (data or {}).get("saved_path")
-        path = _resolve_downloaded(saved, stage, filename)
-        allowed_root = stage_root if run is _lark_json else inbox_root
-        if path.is_symlink() or allowed_root not in path.resolve().parents:
-            raise Refused("download_outside_inbox")
-        if stage_root not in path.resolve().parents:
-            extra_cleanup.append(path)
-        try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-                    raise Refused("download_outside_inbox")
-                os.fchmod(fd, 0o600)
-                size = st.st_size
-                head = os.read(fd, 8)
-            finally:
-                os.close(fd)
-        except Refused:
-            raise
-        except OSError as exc:
-            raise RuntimeError(f"downloaded file unreadable: {exc!r}")
+        path, _ = _extract_staged_download(out, stage, filename)
+        size, head = _inspect_staged_file(path, stage_root, read_head=True)
         if size > FILE_CAP:
             raise Refused("file_too_large")
         if size > budget:
@@ -435,15 +719,11 @@ def download_file(ref: dict, run: Callable = _lark_json, remaining_bytes: int = 
         if ra.executable_bytes(head):
             raise Refused("file_refused:executable")
         final = folder / filename
-        os.replace(path, final)
-        committed.append(final)
+        _commit_staged_files(folder, stage, [(path, final)], tx=tx)
         return dict(ref, path=str(final), size=size)
-    except BaseException:
-        _unlink_all(committed)
-        _unlink_all(extra_cleanup)
-        raise
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        if tx.safe_to_delete:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def resolve_ref(value: str, api: Callable = common.api, owner: str = None) -> dict:
@@ -465,8 +745,18 @@ def is_ref(value) -> bool:
 def in_inbox(path) -> bool:
     """Only pictures and files the bridge itself downloaded may be attached (never an arbitrary local file)."""
     try:
-        p = Path(path).resolve()
-        return p.is_file() and INBOX.resolve() in p.parents
+        raw = Path(path)
+        if raw.is_symlink() or raw.parent.is_symlink():
+            return False
+        st = os.lstat(raw)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        p = raw.resolve(strict=True)
+        root = INBOX.resolve(strict=True)
+        if os.path.commonpath([str(root), str(p)]) != str(root) or p == root:
+            return False
+        st_parent = os.lstat(raw.parent)
+        return stat.S_ISDIR(st_parent.st_mode) and st_parent.st_uid == os.getuid()
     except (OSError, ValueError):
         return False
 

@@ -69,9 +69,11 @@ class ClaudeEngineTests(unittest.TestCase):
         eng = fde.ClaudeEngine("claude", ["--dangerously-skip-permissions"], ["--model", "m", "--effort", "xhigh"],
                                "SYS", parent_session="par")
         cmd = eng.command("hi", {"session_id": "s1"})
-        self.assertEqual(cmd[:6], ["claude", "-p", "hi", "--output-format", "stream-json", "--verbose"])
+        self.assertEqual(cmd[:5], ["claude", "-p", "--output-format", "stream-json", "--verbose"])
+        self.assertNotIn("hi", cmd)
+        self.assertNotIn("SYS", cmd)
+        self.assertNotIn("--append-system-prompt", cmd)
         self.assertEqual(cmd[-2:], ["--resume", "s1"])
-        self.assertIn("--append-system-prompt", cmd)
         self.assertEqual(eng.command("hi", {})[-3:], ["--resume", "par", "--fork-session"])
         self.assertNotIn("--resume", eng.command("hi", {"fresh_next": True}))
 
@@ -90,8 +92,10 @@ class AgyEngineTests(unittest.TestCase):
     def test_command(self):
         eng = agy_engine(self.tmp, timeout=7200)
         cmd = eng.command("hi", {"session_id": "claude-sid"})
-        self.assertEqual(cmd[:9], ["agy", "-p", "hi", "--output-format", "stream-json", "--model", "gemini-4-neon",
-                                   "--effort", "xhigh"])
+        self.assertEqual(cmd[:9], ["agy", "--input-format", "stream-json", "--output-format", "stream-json",
+                                   "--model", "gemini-4-neon", "--effort", "xhigh"])
+        self.assertNotIn("-p", cmd)
+        self.assertNotIn("hi", cmd)
         self.assertIn("--dangerously-skip-permissions", cmd)
         self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "7200s")
         self.assertNotIn("--resume", cmd)  # the Claude session id is never handed to agy
@@ -175,9 +179,12 @@ for _ in range(40):
     except Exception:
         pass
     time.sleep(0.01)
+raw_in = sys.stdin.read().strip()
+msg = json.loads(raw_in.splitlines()[0])
+assert msg.get("event") == "user", msg
+prompt = msg["message"]["content"]
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "calls.jsonl"), "a") as f:
-    f.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "pid": os.getpid(), "record": rec}) + "\n")
-prompt = argv[argv.index("-p") + 1]
+    f.write(json.dumps({"argv": argv, "prompt": prompt, "cwd": os.getcwd(), "pid": os.getpid(), "record": rec}) + "\n")
 if "FLAKY" in prompt and not os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "flaked")):
     open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "flaked"), "w").close()
     print(json.dumps({"event": "result", "result": {"status": "ERROR", "num_turns": 0,
@@ -207,9 +214,10 @@ class RunnerWithFakeAgy(unittest.TestCase):
         self.agy.chmod(self.agy.stat().st_mode | stat.S_IEXEC)
         self.claude = self.d / "claude"
         self.claude.write_text("#!/usr/bin/env python3\nimport json,sys\na=sys.argv[1:]\n"
+                               "prompt=sys.stdin.read()\n"
                                "sid=a[a.index('--resume')+1] if '--resume' in a else 'claude-new'\n"
                                "print(json.dumps({'type':'system','session_id':sid}))\n"
-                               "print(json.dumps({'type':'result','result':'claude:'+a[a.index('-p')+1][-8:],"
+                               "print(json.dumps({'type':'result','result':'claude:'+prompt[-8:],"
                                "'session_id':sid,'num_turns':1}))\n")
         self.claude.chmod(self.claude.stat().st_mode | stat.S_IEXEC)
         shutil.copy2(Path(__file__).resolve().parents[1] / "router" / "server_frontdesk_exec.py",
@@ -250,7 +258,10 @@ class RunnerWithFakeAgy(unittest.TestCase):
         self.assertEqual(state["agy_conversation_id"], "conv-new")
         self.assertEqual(state["session_id"], "e3dc5101")  # the Claude session is never written by agy
         first = self.calls()[0]
-        self.assertIn("第一次接手", first["argv"][first["argv"].index("-p") + 1])
+        self.assertIn("第一次接手", first["prompt"])
+        self.assertNotIn("第一次接手", " ".join(first["argv"]))
+        self.assertNotIn("-p", first["argv"])
+        self.assertIn("--input-format", first["argv"])
         self.assertNotIn("--resume", first["argv"])
         self.assertEqual(first["record"]["pid"], first["pid"])  # identity record names the running agy
         self.assertEqual(first["record"]["cwd"], os.path.realpath(str(self.d)))
@@ -260,7 +271,7 @@ class RunnerWithFakeAgy(unittest.TestCase):
         r.run("带图片：/tmp/a.png 看看")
         second = self.calls()[1]
         self.assertEqual(second["argv"][-2:], ["--resume", "conv-new"])
-        self.assertNotIn("第一次接手", second["argv"][second["argv"].index("-p") + 1])
+        self.assertNotIn("第一次接手", second["prompt"])
         state["frontdesk_kind"] = "claude"                 # /frontdesk claude
         self.assertEqual(r.run("回来了"), "claude:回来了")
         self.assertEqual(state["session_id"], "e3dc5101")

@@ -482,6 +482,9 @@ class NullAdapter:
 
     status = read = prompt = send_keys = relaunch = type_text = resume_session = _none
 
+    def read_for_trust(self, *a, **k):
+        return None
+
     def argv_of(self, pid):
         return None
 
@@ -1850,7 +1853,7 @@ class Leader:
                             if self._consumer_closed or self.stop.is_set() or self._consumer_active_gen != gen:
                                 lres["late_cancel"] = True
                                 return
-                        with open(lp, "a") as err:
+                        with common.open_private_append(lp) as err:
                             proc = self.popen(
                                 argv, env=lenv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=err, text=True, start_new_session=True,

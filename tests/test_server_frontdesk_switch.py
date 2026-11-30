@@ -27,6 +27,9 @@ FAKE_AGY = """#!%s
 import json, os, sys, time
 a = sys.argv[1:]
 cid = a[a.index('--resume') + 1] if '--resume' in a else 'conv-new'
+msg = json.loads(sys.stdin.read().strip().splitlines()[0])
+assert msg.get('event') == 'user', msg
+prompt = msg['message']['content']
 rules = os.path.exists('GEMINI.md') and 'SERVER_ROUTER.md' in open('GEMINI.md').read()
 rec = %r
 seen = False
@@ -42,7 +45,7 @@ if rec:
         time.sleep(0.01)
 print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)
 print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': cid,
-      'response': 'agy:' + a[a.index('-p') + 1][-6:] + ' rules=%%s record=%%s' %% (rules, seen),
+      'response': 'agy:' + prompt[-6:] + ' rules=%%s record=%%s' %% (rules, seen),
       'duration_seconds': 1, 'num_turns': 1}}), flush=True)
 """
 
@@ -50,6 +53,7 @@ FAKE_CLAUDE = """#!%s
 import json, os, sys, time
 a = sys.argv[1:]
 sid = a[a.index('--resume') + 1] if '--resume' in a else 'claude-new'
+prompt = sys.stdin.read()
 rec = %r
 if rec:
     for _ in range(40):
@@ -61,7 +65,7 @@ if rec:
             pass
         time.sleep(0.01)
 print(json.dumps({'type': 'system', 'session_id': sid}), flush=True)
-print(json.dumps({'type': 'result', 'result': 'claude:' + a[a.index('-p') + 1][-6:], 'session_id': sid,
+print(json.dumps({'type': 'result', 'result': 'claude:' + prompt[-6:], 'session_id': sid,
       'num_turns': 1}), flush=True)
 """
 
@@ -190,7 +194,9 @@ class ExecTests(base.Tmp):
         argv, _, _, err = sfx.build_engine_argv(norm, manifest, home=home, check_executable=False)
         self.assertEqual(err, "")
         self.assertEqual(argv[0], home + "/bin/agy")
-        self.assertIn("-p", argv)
+        self.assertNotIn("-p", argv)
+        self.assertNotIn("hi", argv)
+        self.assertEqual(argv[1:5], ["--input-format", "stream-json", "--output-format", "stream-json"])
         self.assertIn("--model", argv)
 
     def test_record_written_and_only_its_own_removed(self):

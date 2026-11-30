@@ -233,7 +233,7 @@ def load_state(session: str) -> dict:
 
 
 def save_state(session: str, st: dict) -> None:
-    STATE_DIR.mkdir(exist_ok=True)
+    common.ensure_managed_dir(STATE_DIR)
     common.write_json(state_path(session), st)
 
 

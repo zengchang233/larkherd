@@ -15,9 +15,9 @@ Attachments arrive verified (remote_agent.store_files: regular files, sizes and 
 ~/.lark-inbox: on the server by a local copy (shared /home), outside the server cluster over the gateway node's ssh (filepush), never
 back through the Mac. Then the bot tries to post the pictures in the group; refused, it says where they are.
 """
-import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -35,6 +35,167 @@ ASK_WAIT = 90
 SESSIONS = HERE / "server_sessions.json"
 GROUPS = HERE / "groups.json"
 SESSIONS_FRESH = 180
+_RID_RE = re.compile(r"[0-9a-f]{12}")
+_DAY_RE = re.compile(r"\d{8}")
+
+
+def _has_ctrl(text: str) -> bool:
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in text)
+
+
+def _open_incoming_rid_dir(rid: str, *, home: Path = None):
+    """Open ~/.cache/lark-bridge/server/incoming/<rid> strictly component-by-component with O_NOFOLLOW.
+    Returns (dir_fd, resolved_rid_dir)."""
+    if not isinstance(rid, str) or not _RID_RE.fullmatch(rid):
+        raise ValueError("bad_rid")
+    base_home = Path.home() if home is None else Path(home)
+    cache_dir = Path(os.path.realpath(str(base_home / ".cache")))
+    dir_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    cur_fd = os.open(str(cache_dir), dir_flags)
+    try:
+        st0 = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st0.st_mode) or st0.st_uid != os.getuid():
+            raise ValueError("unsafe_incoming_dir")
+        cur_path = cache_dir
+        for seg in ("lark-bridge", "server", "incoming", rid):
+            nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                raise ValueError("unsafe_incoming_dir")
+            cur_path = cur_path / seg
+        out_fd, cur_fd = cur_fd, -1
+        return out_fd, cur_path
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
+def _validate_incoming_files(files, rid: str, *, home: Path = None) -> list:
+    """Verify every file entry is a current-UID regular non-symlink file directly beneath
+    ~/.cache/lark-bridge/server/incoming/<rid> within size and type caps."""
+    if not isinstance(rid, str) or not _RID_RE.fullmatch(rid):
+        raise ValueError("bad_rid")
+    if not isinstance(files, list) or len(files) > ra.MAX_FILES:
+        raise ValueError("bad_files")
+    if not files:
+        return []
+    try:
+        dir_fd, rid_dir = _open_incoming_rid_dir(rid, home=home)
+    except OSError:
+        raise ValueError("invalid_incoming_dir") from None
+    rid_real = os.path.realpath(str(rid_dir))
+    base_home = Path.home() if home is None else Path(home)
+    expected_lexical = base_home / ".cache" / "lark-bridge" / "server" / "incoming" / rid
+    allowed_parents = {os.path.normpath(str(rid_dir)), os.path.normpath(str(expected_lexical))}
+    leaf_flags = (os.O_RDONLY
+                  | getattr(os, "O_NOFOLLOW", 0)
+                  | getattr(os, "O_NONBLOCK", 0)
+                  | getattr(os, "O_CLOEXEC", 0))
+    out, total = [], 0
+    try:
+        for e in files:
+            if not isinstance(e, dict):
+                raise ValueError("bad_file_entry")
+            kind = e.get("kind") or "image"
+            if kind not in ("image", "file"):
+                raise ValueError("bad_file_kind")
+            raw_path = e.get("path")
+            if not isinstance(raw_path, str) or not raw_path or _has_ctrl(raw_path):
+                raise ValueError("bad_file_path")
+            p = Path(raw_path)
+            if not p.is_absolute() or ".." in p.parts or not p.name or p.name in (".", ".."):
+                raise ValueError("file_outside_incoming")
+            if os.path.normpath(str(p.parent)) not in allowed_parents or p.parent.is_symlink():
+                raise ValueError("file_outside_incoming")
+            parent_real = os.path.realpath(str(p.parent))
+            if parent_real != rid_real:
+                raise ValueError("file_outside_incoming")
+            cand = rid_dir / p.name
+            if os.path.commonpath([rid_real, os.path.realpath(str(cand))]) != rid_real:
+                raise ValueError("file_outside_incoming")
+            try:
+                fd = os.open(p.name, leaf_flags, dir_fd=dir_fd)
+            except OSError:
+                raise ValueError("file_outside_incoming") from None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                    raise ValueError("unsafe_incoming_file")
+                declared = e.get("size")
+                if declared is not None:
+                    if isinstance(declared, bool) or not isinstance(declared, int) or declared != st.st_size:
+                        raise ValueError("size_mismatch")
+                cap = ra.FILE_CAP if kind == "image" else ra.DOC_CAP
+                if not 1 <= st.st_size <= cap:
+                    raise ValueError("file_too_large" if st.st_size > cap else "file_empty")
+                total += st.st_size
+                if total > ra.TOTAL_ATTACH_CAP:
+                    raise ValueError("attachments_too_large")
+                name = e.get("name")
+                if name is not None and (not isinstance(name, str) or _has_ctrl(name) or len(name) > 1000):
+                    raise ValueError("bad_file_name")
+                if kind == "file":
+                    head = os.read(fd, 8)
+                    if ra.executable_bytes(head) or ra.file_verdict(name or p.name):
+                        raise ValueError("file_refused")
+                out.append({"path": str(cand), "kind": kind, "name": name, "size": st.st_size})
+            finally:
+                os.close(fd)
+    finally:
+        os.close(dir_fd)
+    return out
+
+
+def _read_verified_incoming_bytes(path_str: str, kind: str, *, rid: str = None, home: Path = None) -> bytes:
+    """Open and read one verified incoming file via O_NOFOLLOW|O_NONBLOCK descriptor strictly inside
+    ~/.cache/lark-bridge/server/incoming/<rid>."""
+    if not isinstance(path_str, str) or not path_str or _has_ctrl(path_str):
+        raise ValueError("bad_file_path")
+    p = Path(path_str)
+    if not p.is_absolute() or ".." in p.parts or not p.name or p.name in (".", ".."):
+        raise ValueError("file_outside_incoming")
+    eff_rid = rid if rid is not None else p.parent.name
+    dir_fd, rid_dir = _open_incoming_rid_dir(eff_rid, home=home)
+    rid_real = os.path.realpath(str(rid_dir))
+    base_home = Path.home() if home is None else Path(home)
+    expected_lexical = base_home / ".cache" / "lark-bridge" / "server" / "incoming" / eff_rid
+    allowed_parents = {os.path.normpath(str(rid_dir)), os.path.normpath(str(expected_lexical))}
+    leaf_flags = (os.O_RDONLY
+                  | getattr(os, "O_NOFOLLOW", 0)
+                  | getattr(os, "O_NONBLOCK", 0)
+                  | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if (os.path.normpath(str(p.parent)) not in allowed_parents
+                or p.parent.is_symlink()
+                or os.path.realpath(str(p.parent)) != rid_real):
+            raise ValueError("file_outside_incoming")
+        fd = os.open(p.name, leaf_flags, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            cap = ra.FILE_CAP if kind == "image" else ra.DOC_CAP
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise ValueError("unsafe_incoming_file")
+            if not 1 <= st.st_size <= cap:
+                raise ValueError("file_too_large" if st.st_size > cap else "file_empty")
+            chunks, nread = [], 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                nread += len(chunk)
+                if nread > cap:
+                    raise ValueError("file_too_large")
+                chunks.append(chunk)
+            if nread != st.st_size:
+                raise ValueError("size_mismatch")
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _sessions():
@@ -47,18 +208,27 @@ def handle(payload: dict, transport=None, send_image=None) -> dict:
     req = payload.get("request") if isinstance(payload, dict) else None
     if not isinstance(req, dict):
         return {"ok": False, "reason": "bad_request"}
-    files = payload.get("files") or []
+    rid = payload.get("rid")
+    if rid is not None and (not isinstance(rid, str) or not _RID_RE.fullmatch(rid)):
+        return {"ok": False, "reason": "bad_rid"}
+    raw_files = payload.get("files")
+    if raw_files is None:
+        raw_files = []
+    if not isinstance(raw_files, list) or len(raw_files) > ra.MAX_FILES:
+        return {"ok": False, "reason": "bad_files"}
     kind = req.get("kind")
     if kind == "sessions":
         rows, fresh = _sessions()
         import server_bridge
         return {"ok": True, "text": server_bridge.sessions_text(), "sessions": list(rows.values()), "fresh": fresh}
     if kind == "ask":
-        return ask(req, files, payload.get("rid") or "x", transport, send_image)
+        if not isinstance(rid, str) or not _RID_RE.fullmatch(rid):
+            return {"ok": False, "reason": "bad_rid"}
+        return ask(req, raw_files, rid, transport, send_image)
     if kind == "spawn":
-        return spawn(req, files)
+        return spawn(req, raw_files)
     if kind == "resume":
-        return spawn(req, files, resume=True)
+        return spawn(req, raw_files, resume=True)
     if kind == "history":
         return history(req)
     return {"ok": False, "reason": "bad_kind"}
@@ -73,6 +243,12 @@ def _owned(host) -> bool:
 
 def ask(req, files, rid, transport=None, send_image=None) -> dict:
     import ask as askmod
+    if not isinstance(rid, str) or not _RID_RE.fullmatch(rid):
+        return {"ok": False, "reason": "bad_rid"}
+    try:
+        verified_files = _validate_incoming_files(files or [], rid)
+    except ValueError as exc:
+        return {"ok": False, "reason": f"bad_files:{exc}"}
     to = str(req.get("to") or "")
     host = to.split("/", 1)[0]
     if "/" not in to or not _owned(host):
@@ -91,8 +267,8 @@ def ask(req, files, rid, transport=None, send_image=None) -> dict:
     text = str(req.get("text") or "")
     exit_ = bool(req.get("exit"))
     placed, note = [], ""
-    if files and not exit_ and row.get("input"):  # closed input: the dispatch is refused anyway, keep the files here
-        placed, why = place(host, files, rid, transport)
+    if verified_files and not exit_ and row.get("input"):  # closed input: the dispatch is refused anyway, keep the files here
+        placed, why = place(host, verified_files, rid, transport)
         if why:
             return {"ok": False, "reason": "files_not_placed:" + common.redact(str(why))}
         note = "\n\n" + attachments.remote_note_head(placed, "用户") + "\n" + "\n".join(
@@ -108,7 +284,7 @@ def ask(req, files, rid, transport=None, send_image=None) -> dict:
     if placed:
         out["files"] = [e["path"] for e in placed]
         if outcome == "delivered":  # posted from this request's own verified copies (outside the server cluster the placed
-            local = [dict(e, local=f["path"]) for e, f in zip(placed, files)]  # paths are on the other host)
+            local = [dict(e, local=f["path"]) for e, f in zip(placed, verified_files)]  # paths are on the other host)
             out["pictures"] = post_pictures(to, host, local, send_image)
     return out
 
@@ -116,15 +292,19 @@ def ask(req, files, rid, transport=None, send_image=None) -> dict:
 def place(host, files, rid, transport=None):
     """The verified files of this request -> (entries on the target host, None) or (None, reason)."""
     import filepush
+    try:
+        verified = _validate_incoming_files(files or [], rid)
+    except ValueError as exc:
+        return None, str(exc)
     day = time.strftime("%Y%m%d")
     items = []
-    for i, e in enumerate(files, 1):
+    for i, e in enumerate(verified, 1):
         kind = e.get("kind") or "image"
         name = filepush.unique_name(f"mac-{rid}", i, e.get("name") or os.path.basename(e["path"]), kind,
                                     ra._ext(e["path"]) if kind == "image" else None)
         items.append({"path": e["path"], "kind": kind, "name": e.get("name"), "as": name})
     if host in clusters.safe_server_nodes():  # the server's own nodes: the same /home on every node
-        return place_local(items, day)
+        return place_local(items, day, rid=rid)
     target = clusters.safe_hosts("server").get(host)
     if not target:
         return None, "unknown_host"
@@ -149,28 +329,45 @@ def place(host, files, rid, transport=None):
                 pass
 
 
-def place_local(items, day):
+def place_local(items, day, *, rid=None):
+    if not isinstance(day, str) or not _DAY_RE.fullmatch(day):
+        return None, "bad_day"
+    if not isinstance(items, list) or len(items) > ra.MAX_FILES:
+        return None, "bad_files"
     root = Path.home() / ra.INBOX_DIR
-    written, out = [], []
+    written, out, total = [], [], 0
     try:
-        ra._private_dir(str(root))
-        folder = root / day
-        ra._private_dir(str(folder))
+        inbox_root = common.ensure_managed_dir(root)
+        folder = common.ensure_managed_dir(inbox_root / day, root=inbox_root)
         for it in items:
-            data = Path(it["path"]).read_bytes()
-            dst = folder / it["as"]
-            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            if not isinstance(it, dict):
+                raise ValueError("bad_file_entry")
+            kind = it.get("kind") or "image"
+            if kind not in ("image", "file"):
+                raise ValueError("bad_file_kind")
+            as_name = it.get("as")
+            if (not isinstance(as_name, str) or not as_name or "/" in as_name or "\\" in as_name
+                    or as_name in (".", "..") or _has_ctrl(as_name)):
+                raise ValueError("bad_target_name")
+            data = _read_verified_incoming_bytes(it.get("path"), kind, rid=rid)
+            total += len(data)
+            if total > ra.TOTAL_ATTACH_CAP:
+                raise ValueError("attachments_too_large")
+            dst = folder / as_name
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
             written.append(dst)
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
-            out.append({"path": str(dst), "kind": it["kind"], "name": it.get("name"), "size": len(data)})
-    except OSError as exc:
+            out.append({"path": str(dst), "kind": kind, "name": it.get("name"), "size": len(data)})
+    except (ValueError, OSError) as exc:
         for w in written:
             try:
                 os.unlink(w)
             except OSError:
                 pass
-        return None, f"file_write_failed:{type(exc).__name__}"
+        return None, str(exc) if isinstance(exc, ValueError) else f"file_write_failed:{type(exc).__name__}"
     return out, None
 
 
@@ -204,8 +401,20 @@ def post_pictures(key, host, placed, send_image=None) -> dict:
 def _send_image(chat, path):
     """Upload one picture to the group as the bot (lark-cli takes only cwd-relative paths)."""
     p = Path(path)
-    if not p.is_file():
+    if p.is_symlink() or p.parent.is_symlink():
+        return False, "unsafe_image_path"
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        fd = os.open(str(p), flags)
+    except OSError:
         return False, "not_on_this_node"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or not 1 <= st.st_size <= ra.FILE_CAP:
+            return False, "unsafe_image_path"
+    finally:
+        os.close(fd)
     try:
         res = subprocess.run([common.CLI, "--profile", common.PROFILE, "im", "+messages-send", "--as", "bot",
                               "--chat-id", chat, "--image", p.name], cwd=str(p.parent), capture_output=True,
