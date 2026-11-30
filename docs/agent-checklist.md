@@ -124,7 +124,7 @@
 
 ## 阶段三：Mac 桥启动、验收与常驻
 
-> 提示：本阶段的手动启动与安装常驻步骤，也可以直接改用统一入口 `python3 install.py --platform mac` 完成（先跑 `python3 install.py --platform mac --dry-run` 预演，再正式运行，并用 `python3 install.py --platform mac --check` 的 5 行 ✅ 作为通过标准之一）。前提是已完成阶段一的工具检查（`.venv` 不用手建，`install.py` 会自动建）以及阶段二的飞书应用、`lark-cli config init`、`router/config.py` 和 `herdr.local.json`。
+> 提示：本阶段的手动启动与安装常驻步骤，也可以直接改用统一入口 `python3 install.py --platform mac` 完成（先跑 `python3 install.py --platform mac --dry-run` 预演，再正式运行，并用 `python3 install.py --platform mac --check` 的 6 行 ✅ 作为通过标准之一）。前提是已完成阶段一的工具检查（`.venv` 不用手建，`install.py` 会自动建）以及阶段二的飞书应用、`lark-cli config init`、`router/config.py` 和 `herdr.local.json`。
 
 - [ ] **Mac 端**：启动 Mac 桥并检查日志。
   - 命令：
@@ -183,7 +183,7 @@
     HERDR_SESSION=lark herdr workspace list
     ```
     若 `workspace list` 里没有白名单工作区，按阶段二建一个；ID 变化则同步更新 `herdr.local.json` 并重启桥。
-  - 通过标准：`local.lark-cc-bridge.herdr` 和 `local.lark-cc-bridge.bridge` 均显示 `installed: true`、`loaded: true`、`state: running` 且有 `pid`；`python3 install.py --platform mac --check` 输出 5 行全是 ✅（`✅ 工具：齐了`、`✅ 配置：填好了`、`✅ 桥用的 Python：<CODE_DIR>/.venv/bin/python`、`✅ 登录自启：herdr running；bridge running`、`✅ 桥：在跑（pid N）`）；人注销重登录后私信 `/ping` 仍正常。
+  - 通过标准：`local.lark-cc-bridge.herdr` 和 `local.lark-cc-bridge.bridge` 均显示 `installed: true`、`loaded: true`、`state: running` 且有 `pid`；`python3 install.py --platform mac --check` 输出 6 行全是 ✅（`✅ 工具：齐了`、`✅ 配置：填好了`、`✅ 桥用的 Python：<CODE_DIR>/.venv/bin/python`、`✅ 前台执行清单：有`、`✅ 登录自启：herdr running；bridge running`、`✅ 桥：在跑（pid N）`）；人注销重登录后私信 `/ping` 仍正常。
 - [ ] **Mac 端（可选，需要人操作授权标签）**：补全已有群头像和标签。
   - 操作：`group_style.py backfill` 只处理状态为 active 的会话群（`router/group_style.py` `backfill`），做此项前要留一个会话群不 `/exit`。只有开了 `im:resource:upload` 才验收 `avatar: "ok"`，没开可跳过此项（不影响其他功能）。如需标签，先由人按 `lark-cli auth login --help` 完成用户身份授权；再执行：
     ```sh

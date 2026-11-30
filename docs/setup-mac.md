@@ -273,12 +273,14 @@ python3 install.py --platform mac --check
 
 - **前提与 profile 检查**：运行前仍需手动完成飞书应用创建、`lark-cli config init`（要粘贴 App Secret，**需要人操作**）、获取 `<YOUR_OPEN_ID>`（`install.py` 不去取，示例值会被报成没填）以及填好 `router/config.py` 和 `herdr.local.json`。`install.py` 会只读检查 `lark-cli` 的 `config.json` 里的 `name` 和 `appId`，profile 不在就停下并给出要运行的命令：`LARKSUITE_CLI_CONFIG_DIR=<LARK_CONFIG_DIR> lark-cli config init --app-id <APP_ID> --app-secret-stdin --brand <LARK_BRAND> --name <LARK_PROFILE>`。
 - **桥用的 Python（不用手建 `.venv`）**：按顺序定为 `BRIDGE_PYTHON` 环境变量 → 已装 LaunchAgent 里写的可用 Python（沿用以免改 plist 导致重启桥） → `<CODE_DIR>/.venv/bin/python`；不存在时自动运行 `python3 -m venv --without-pip .venv`（桥只用标准库，不装任何包；手动建了也没关系）。`--dry-run` 会列出「桥用的 Python：会新建：…venv…」。登录自启没起来时会报 ❌ 并以退出码 1 结束（例如 `❌ 登录自启：bridge 没起来（Bootstrap failed: 5）`）。
-- **`--check` 预期 5 行全是 ✅**（缺 Python 时第 3 行写 `不存在：再运行一次 install.py --platform mac 会建 .venv`）：
+- **前台执行清单**：install.py 按 `router/config.py` 里的 `CLAUDE`、`AGY`、`WORKDIR` 写出 `router/frontdesk-exec.json`（权限 0600，含本机路径，不进仓库），前台每一轮都要读它。只更新代码不会生成这个文件，所以升级后也要再运行一次 `install.py --platform mac`；缺了它前台回私信会报 `manifest_missing`。
+- **`--check` 预期 6 行全是 ✅**（缺 Python 时第 3 行写 `不存在：再运行一次 install.py --platform mac 会建 .venv`；缺前台执行清单时第 4 行写 `manifest_missing（前台每一轮都要它：再运行一次 install.py --platform mac 会写好）`）：
 
 ```
 ✅ 工具：齐了
 ✅ 配置：填好了
 ✅ 桥用的 Python：<CODE_DIR>/.venv/bin/python
+✅ 前台执行清单：有
 ✅ 登录自启：herdr running；bridge running
 ✅ 桥：在跑（pid N）
 ```

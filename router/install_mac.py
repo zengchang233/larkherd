@@ -454,6 +454,11 @@ def check(root: Path = ROOT, run: Callable = subprocess.run) -> list:
     out.append((usable, f"桥用的 Python：{path}" + ("（LaunchAgent 里现有的）" if source == "plist" else "") + (
         "" if usable else "（不存在：再运行一次 install.py --platform mac 会建 .venv"
         + ("，或改 BRIDGE_PYTHON" if source == "env" else "") + "）")))
+    sys.path.insert(0, str(HERE))
+    import server_frontdesk_exec as sfx
+    mst, _, merr = sfx.load_manifest(str(Path(root) / "router"))
+    out.append((mst == "ok", "前台执行清单：" + ("有" if mst == "ok" else
+                                           f"{merr}（前台每一轮都要它：再运行一次 install.py --platform mac 会写好）")))
     for script, label in (("autostart.py", "登录自启"), ("service.py", "桥")):
         res = run(_py(script, "status"), capture_output=True, text=True, timeout=60)
         try:

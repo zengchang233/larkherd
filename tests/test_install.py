@@ -489,6 +489,10 @@ class MacInstallTests(unittest.TestCase):
                                                  "local.x.bridge": {"loaded": True, "state": "running"}}))
             return done(args, 0, json.dumps({"running": True, "pid": 7}))
         with patch.dict(os.environ, {"BRIDGE_PYTHON": ""}):
+            rows = im.check(self.root, run)  # a dry run writes no front desk manifest, and every turn needs one
+            self.assertEqual([line for ok, line in rows if not ok],
+                             ["前台执行清单：manifest_missing（前台每一轮都要它：再运行一次 install.py --platform mac 会写好）"])
+            self.assertTrue(im.provision_manifest(self.root)["ok"])
             rows = im.check(self.root, run)
             self.assertTrue(all(ok for ok, _ in rows), rows)
             self.assertIn("在跑（pid 7）", rows[-1][1])

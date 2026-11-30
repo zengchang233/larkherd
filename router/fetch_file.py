@@ -21,9 +21,10 @@ import identity  # noqa: E402
 import remote_agent  # noqa: E402
 
 
-def authorize_caller(caller=identity.calling_session, tty=None) -> None:
+def authorize_caller(caller=None, tty=None) -> None:
     """Require a verified frontdesk/session/worker caller, or interactive TTY when no agent ancestry exists.
     The interactive TTY fallback guards only against non-interactive background misuse, not malicious same-UID code."""
+    caller = caller or identity.calling_session  # looked up now, so a patched identity applies
     info = caller()
     if info is not None:
         if info.get("role") == "unverified":

@@ -16,12 +16,14 @@ Walk the process tree upward from the caller, stopping at the nearest agent or r
 An unbound agent ancestor or spoofed agent environment variable yields an explicit "unverified" identity so callers
 never fall through to the interactive-terminal troubleshooting path.
 """
+import calendar
 import json
 import math
 import os
 import socket
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -252,7 +254,21 @@ def _match_proc_start(declared, live_start: str) -> bool:
     if want.isdigit():
         parts = live_start.split(":")
         return len(parts) == 3 and parts[0] == "linux" and bool(parts[1]) and parts[2].isdigit() and parts[2] == want
-    return False
+    # Claude Code's own session file on macOS writes the start as a UTC ctime string ("%a %b %d %H:%M:%S %Y",
+    # truncated to the second): it matches a darwin token only on exactly that second.
+    live_sec = _parse_darwin_start(live_start)
+    declared_sec = _parse_ctime_utc(want)
+    return live_sec is not None and declared_sec is not None and int(live_sec) == declared_sec
+
+
+def _parse_ctime_utc(text: str) -> Optional[int]:
+    """Seconds since the epoch for a UTC ctime string ("%a %b %d %H:%M:%S %Y"); None for anything else."""
+    if len(text) > 40:
+        return None
+    try:
+        return calendar.timegm(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
+    except (ValueError, OverflowError):
+        return None
 
 
 def native_session_metadata_conflicts(info: dict, pid: int, snap: dict, host: str) -> bool:

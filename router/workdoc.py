@@ -244,9 +244,10 @@ def group_for(session: str) -> dict:
     return hits[0] if len(hits) == 1 else {}
 
 
-def check_caller(session: str, caller=identity.calling_session, tty=None) -> None:
+def check_caller(session: str, caller=None, tty=None) -> None:
     """Verify `--session` matches the calling session. The no-session TTY fallback guards only against
     non-interactive background misuse, not OS authentication against malicious same-UID code."""
+    caller = caller or identity.calling_session  # looked up now, so a patched identity applies
     info = caller()
     if info is None:
         if (sys.stdin.isatty() if tty is None else tty):

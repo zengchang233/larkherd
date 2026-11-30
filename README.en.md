@@ -66,15 +66,16 @@ Prepare 1 or 2 custom enterprise Lark apps depending on your setup mode, grant p
    ```sh
    python3 install.py --platform mac --check
    ```
-   All 5 lines should show ✅:
+   All 6 lines should show ✅:
    ```
    ✅ 工具：齐了
    ✅ 配置：填好了
    ✅ 桥用的 Python：<CODE_DIR>/.venv/bin/python
+   ✅ 前台执行清单：有
    ✅ 登录自启：herdr running；bridge running
    ✅ 桥：在跑（pid N）
    ```
-   These lines confirm that required tools are present, configuration is filled in, the bridge's Python is `<CODE_DIR>/.venv/bin/python`, login autostart (`herdr` and `bridge`) is running, and the bridge process is running with its PID.
+   These lines confirm that required tools are present, configuration is filled in, the bridge's Python is `<CODE_DIR>/.venv/bin/python`, the front desk execution manifest (前台执行清单) exists, login autostart (`herdr` and `bridge`) is running, and the bridge process is running with its PID.
 
 ### Linux only
 
@@ -114,7 +115,7 @@ Prepare 1 or 2 custom enterprise Lark apps depending on your setup mode, grant p
 3. Pair (human action needed): direct-message the 8-digit pairing code to the server bot from Lark on your phone.
 4. Verify: run `python3 install.py --platform mac --check` on Mac, and run `python3 ~/.local/share/lark-bridge-server/router/server_bridge.py status` on any server node.
 
-Running `install.py` again performs an upgrade (run `git pull` first on Linux): completed steps are skipped automatically, and loaded unchanged LaunchAgents and running server bridges are not restarted. On Linux, if the installed files changed, it prints `⚠️ 在跑的桥还是旧代码` (warning: the running bridge is still on old code) and gives a `pkill -TERM` command. Run that command when the front desk is idle; the restart loop starts the new code 10 seconds after the old process exits (see [Remote servers and server bridge: Linux only](docs/setup-server.md#7-只装-linux不需要-mac)).
+Running `install.py` again performs an upgrade (run `git pull` first on Linux): completed steps are skipped automatically, and loaded unchanged LaunchAgents and running server bridges are not restarted. On Mac, also run `python3 install.py --platform mac` again after updating the code: the front desk reads its execution manifest `router/frontdesk-exec.json` on every turn. install.py writes it from `router/config.py`; updating the code alone does not create it, and without it the front desk answers direct messages with `manifest_missing`. On Linux, if the installed files changed, it prints `⚠️ 在跑的桥还是旧代码` (warning: the running bridge is still on old code) and gives a `pkill -TERM` command. Run that command when the front desk is idle; the restart loop starts the new code 10 seconds after the old process exits (see [Remote servers and server bridge: Linux only](docs/setup-server.md#7-只装-linux不需要-mac)).
 
 ## Let your coding agent install it
 

@@ -15,6 +15,7 @@ router/sync.now
 
 # Local configuration and credentials (copy the *.example files and fill them in)
 router/config.py
+router/frontdesk-exec.json
 router/clusters.json
 router/*.local.md
 herdr.local.json

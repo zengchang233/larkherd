@@ -173,8 +173,9 @@ def spawn_remote(host, title, task, name, cwd, kind, args, quote, model, effort,
             "input": "远端群默认只出不进：请用户在新群里发 /input on，任务随后自动打进去（30 分钟内有效）"}
 
 
-def authorize_caller(caller=identity.calling_session) -> dict:
+def authorize_caller(caller=None) -> dict:
     """Sensitive dispatch command: requires a verified frontdesk or ordinary session identity (never auto-allowed on TTY)."""
+    caller = caller or identity.calling_session  # looked up now, so a patched identity applies
     info = caller()
     if not isinstance(info, dict) or info.get("role") not in ("frontdesk", "session"):
         raise PermissionError("spawn_session.py 只能由活跃的 Lark 前台或已验证会话调用")

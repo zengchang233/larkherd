@@ -136,8 +136,9 @@ def _caller_owner_id(info: dict) -> str:
     return f"session:{info.get('sessionId') or info.get('name') or info.get('pid')}"
 
 
-def authorize_spawn(name: str, existing: dict = None, *, caller=identity.calling_session) -> dict:
+def authorize_spawn(name: str, existing: dict = None, *, caller=None) -> dict:
     """Require a verified frontdesk or ordinary session caller; bind continuation to owner (or frontdesk)."""
+    caller = caller or identity.calling_session  # looked up now, so a patched identity applies
     info = caller()
     if not isinstance(info, dict) or info.get("role") not in ("frontdesk", "session"):
         raise PermissionError("spawn_worker.py 只能由活跃的 Lark 前台或已验证会话调用")

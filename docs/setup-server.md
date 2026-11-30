@@ -474,4 +474,4 @@ App Secret 从 stdin 读取：终端里是看不见输入的提示，也可用�
 - **验证情况**：
   - 在真实的 Ubuntu 24.04 上用临时 HOME 隔离验证过：依赖检测、节点名、自启方式判断为 cron、装代码（config 里是找到的绝对路径）、起隔离的 herdr 和重启循环、单节点当上主节点、没有凭据时报 `no_lark_credentials` 退出、`--check`、`preflight --platform linux`。之后为审阅意见做的修改只有单元测试覆盖。
   - 只在单元测试里验证过：用真实机器人核对凭据、配对、收发消息；`systemd --user` 分支；真机写 crontab；Mac 的 `--server` 三步；新建 `.venv`。
-  - Mac 的 `--check` 5 行在真实的 Mac 上跑过。
+  - Mac 的 `--check` 6 行在真实的 Mac 上跑过。

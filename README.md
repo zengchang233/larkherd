@@ -64,11 +64,12 @@
    ```sh
    python3 install.py --platform mac --check
    ```
-   预期 5 行全是 ✅：
+   预期 6 行全是 ✅：
    ```
    ✅ 工具：齐了
    ✅ 配置：填好了
    ✅ 桥用的 Python：<CODE_DIR>/.venv/bin/python
+   ✅ 前台执行清单：有
    ✅ 登录自启：herdr running；bridge running
    ✅ 桥：在跑（pid N）
    ```
@@ -110,7 +111,7 @@
 3. 配对（需要人操作）：在手机飞书把 8 位配对码私信给服务器机器人。
 4. 验证：在 Mac 上运行 `python3 install.py --platform mac --check`，在任一服务器节点运行 `python3 ~/.local/share/lark-bridge-server/router/server_bridge.py status`。
 
-再运行一次 `install.py` 就是升级（Linux 端先 `git pull`）：已完成的步骤会自动跳过，已加载且未变的 LaunchAgent 和在跑的服务器桥都不会被重启。Linux 端若装进去的文件有变化，会提示 `⚠️ 在跑的桥还是旧代码` 并给出 `pkill -TERM` 命令，等前台空闲时运行，重启循环会在旧进程退出 10 秒后用新代码拉起（详见 [远端服务器与服务器桥：只装 Linux](docs/setup-server.md#7-只装-linux不需要-mac)）。
+再运行一次 `install.py` 就是升级（Linux 端先 `git pull`）：已完成的步骤会自动跳过，已加载且未变的 LaunchAgent 和在跑的服务器桥都不会被重启。Mac 端更新代码后也要再运行一次 `python3 install.py --platform mac`：前台每一轮都要读前台执行清单 `router/frontdesk-exec.json`，它由 install.py 按 `router/config.py` 写好，只更新代码不会生成，缺了它前台回私信会报 `manifest_missing`。Linux 端若装进去的文件有变化，会提示 `⚠️ 在跑的桥还是旧代码` 并给出 `pkill -TERM` 命令，等前台空闲时运行，重启循环会在旧进程退出 10 秒后用新代码拉起（详见 [远端服务器与服务器桥：只装 Linux](docs/setup-server.md#7-只装-linux不需要-mac)）。
 
 ## 让你的 coding agent 来装
 

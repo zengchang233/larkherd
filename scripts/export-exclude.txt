@@ -33,6 +33,7 @@ router/clusters.json
 app.json
 server-app.json
 server-owner.json
+router/frontdesk-exec.json
 
 # 运行状态（群、会话、发送队列、远端连接）
 router/state.json
