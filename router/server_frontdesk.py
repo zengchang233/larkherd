@@ -14,7 +14,6 @@ as the payload; the session itself is on the shared /home either way.
 import copy
 import os
 import re
-import signal
 import threading
 import time
 from pathlib import Path
@@ -110,21 +109,18 @@ def spawner(transport, node, root=relay.ROOT, log_path=None, exec_path=None):
     return spawn
 
 
-def _killpg(proc):
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
 class FrontDesk:
     """One headless turn at a time (bridge.Runner, for the server). state is the leader's shared dict: the session ids
     live in state["frontdesk"] ("session_id" for Claude, "agy_conversation_id" for agy, "frontdesk_kind" the owner's
     choice) so the next leader resumes the same front desk."""
 
-    def __init__(self, state: dict, save, spawn, *, node="", log=common.log, clock=time.time):
+    def __init__(self, state: dict, save, spawn, *, node="", log=common.log, clock=time.time,
+                 state_lock=None, save_locked=None):
         self.state, self.save, self.spawn, self.node, self.log, self.clock = state, save, spawn, node, log, clock
-        self.desk = state.setdefault("frontdesk", {"session_id": None, "fresh_next": False})
+        self._state_lock = state_lock if state_lock is not None else threading.RLock()
+        self._save_locked_fn = save_locked
+        with self._state_lock:
+            self.desk = state.setdefault("frontdesk", {"session_id": None, "fresh_next": False})
         self.lock = threading.Lock()
         self.proc, self.started, self.cancelled = None, None, False
         self.preview, self.turn, self.kind = "", None, None  # kind: the engine of the running (or last) turn
@@ -140,6 +136,28 @@ class FrontDesk:
         self._idle_ev.set()
         self._last_cleanup_ok = True
 
+    def _save_state_locked(self) -> None:
+        """Persist state while self._state_lock is held (never called while holding self.lock)."""
+        if self._save_locked_fn is not None:
+            self._save_locked_fn()
+        else:
+            self.save()
+
+    def _session_gen_of_locked(self, kind: str) -> int:
+        gens = self.desk.get("session_gen")
+        if isinstance(gens, dict):
+            try:
+                return int(gens.get(kind) or 0)
+            except (TypeError, ValueError):
+                return 0
+        return 0
+
+    def _fresh_gen_locked(self) -> int:
+        try:
+            return int(self.desk.get("fresh_gen") or 0)
+        except (TypeError, ValueError):
+            return 0
+
     @property
     def last_text(self):
         return self.turn.last_text if self.turn else ""
@@ -150,7 +168,8 @@ class FrontDesk:
 
     def current_kind(self) -> str:
         """The engine the next turn uses (a /frontdesk switch during a turn applies to the next one)."""
-        return fde.current_kind(self.desk, default_kind())
+        with self._state_lock:
+            return fde.current_kind(self.desk, default_kind())
 
     def engine(self, kind: str):
         wd = workdir()
@@ -175,16 +194,23 @@ class FrontDesk:
 
     def status(self, queued: int) -> str:
         with self.lock:
-            if not self.proc and not self._launching:
-                kind = self.current_kind()
-                return (f"空闲（前台在 {self.node}，{fde.LABEL[kind]}）。排队 {queued} 条。"
-                        f"会话：{fde.session_of(self.desk, kind) or '（下一条开新会话）'}")
-            mins = (self.clock() - (self.started or self.clock())) / 60
-            cur_kind = self.kind or self.current_kind()
-            nxt = self.current_kind()
-            switch = f"（这一轮做完后换成 {fde.LABEL[nxt]}）" if nxt != cur_kind else ""
-            return (f"正在处理（{mins:.0f} 分钟，在 {self.node}，{fde.LABEL[cur_kind]}{switch}）：{common.redact(self.preview)}\n"
-                    f"最近动作：{common.redact(self.last_tool) or '—'}\n最近说的：{common.redact(self.last_text)[-300:] or '—'}\n排队 {queued} 条。")
+            busy = bool(self.proc or self._launching)
+            started = self.started
+            cur_kind = self.kind
+            preview = self.preview
+            last_tool = self.last_tool
+            last_text = self.last_text
+        with self._state_lock:
+            nxt = fde.current_kind(self.desk, default_kind())
+            sid = fde.session_of(self.desk, nxt)
+        if not busy:
+            return (f"空闲（前台在 {self.node}，{fde.LABEL[nxt]}）。排队 {queued} 条。"
+                    f"会话：{sid or '（下一条开新会话）'}")
+        mins = (self.clock() - (started or self.clock())) / 60
+        cur_kind = cur_kind or nxt
+        switch = f"（这一轮做完后换成 {fde.LABEL[nxt]}）" if nxt != cur_kind else ""
+        return (f"正在处理（{mins:.0f} 分钟，在 {self.node}，{fde.LABEL[cur_kind]}{switch}）：{common.redact(preview)}\n"
+                f"最近动作：{common.redact(last_tool) or '—'}\n最近说的：{common.redact(last_text)[-300:] or '—'}\n排队 {queued} 条。")
 
     def busy(self) -> str:
         with self.lock:
@@ -253,29 +279,49 @@ class FrontDesk:
 
     def new(self) -> str:
         """The current engine's next turn starts a new session; the other engine's session is kept. -> that engine."""
-        kind = self.current_kind()
-        self.desk[fde.STATE_KEY[kind]] = None
-        self.desk["fresh_next"] = True
-        self.save()
-        return kind
+        with self._state_lock:
+            kind = fde.current_kind(self.desk, default_kind())
+            self.desk[fde.STATE_KEY[kind]] = None
+            self.desk["fresh_next"] = True
+            gens = self.desk.get("session_gen")
+            if not isinstance(gens, dict):
+                gens = {}
+                self.desk["session_gen"] = gens
+            gens[kind] = self._session_gen_of_locked(kind) + 1
+            self.desk["fresh_gen"] = self._fresh_gen_locked() + 1
+            self._save_state_locked()
+            return kind
 
     def switch(self, arg: str, busy: bool) -> tuple:
         """/frontdesk [claude|agy] (owner only, checked by the caller) -> (reply, new kind or None)."""
-        reply, new = fde.switch_text(self.desk, arg, busy=busy or bool(self.busy()), default=default_kind())
-        if new:
-            with self.lock:
+        is_busy = bool(busy) or bool(self.busy())
+        with self._state_lock:
+            reply, new = fde.switch_text(self.desk, arg, busy=is_busy, default=default_kind())
+            if new:
                 self.desk["frontdesk_kind"] = new
-            self.save()
+                self._save_state_locked()
+        if new:
             self.log(f"server front desk: engine -> {new} (from the owner)")
         return reply, new
 
     def request(self, text: str) -> dict:
-        return self.engine(self.current_kind()).build_request(text, self.desk)
+        with self._state_lock:
+            kind = fde.current_kind(self.desk, default_kind())
+            snap = dict(self.desk)
+        return self.engine(kind).build_request(text, snap)
 
     def command(self, text: str) -> list:
-        return self.engine(self.current_kind()).command(text, self.desk)
+        with self._state_lock:
+            kind = fde.current_kind(self.desk, default_kind())
+            snap = dict(self.desk)
+        return self.engine(kind).command(text, snap)
 
     def run(self, text: str, _retried: bool = False) -> str:
+        with self._state_lock:
+            kind = fde.current_kind(self.desk, default_kind())  # frozen for this entire turn (including one agy retry)
+            desk_snap = dict(self.desk)
+            start_sgen = self._session_gen_of_locked(kind)
+            start_fgen = self._fresh_gen_locked()
         with self.lock:
             if self._closed:
                 self.cancelled = True
@@ -288,8 +334,6 @@ class FrontDesk:
             self.preview = common.redact(text)[:80]
             self.started = self.clock()
             self._idle_ev.clear()
-            kind = self.current_kind()  # frozen for this entire turn (including one agy retry)
-            desk_snap = dict(self.desk)
             self.kind = kind
 
         try:
@@ -360,14 +404,23 @@ class FrontDesk:
                             continue
                         saw_engine_event = True
                         if was_fresh and not fresh_cleared:
-                            self.desk["fresh_next"] = False
+                            with self._state_lock:
+                                if self._fresh_gen_locked() == start_fgen and self.desk.get("fresh_next"):
+                                    self.desk["fresh_next"] = False
+                                    self._save_state_locked()
                             fresh_cleared = True
                         with self.lock:
                             eng.on_event(ev, turn)
-                        if turn.session_id and turn.session_id != self.desk.get(key):
-                            self.desk[key] = turn.session_id
-                            self.save()
-                            self.log(f"server front desk: {kind} session -> {turn.session_id}")
+                        if turn.session_id:
+                            updated_sid = False
+                            with self._state_lock:
+                                if (self._session_gen_of_locked(kind) == start_sgen
+                                        and turn.session_id != self.desk.get(key)):
+                                    self.desk[key] = turn.session_id
+                                    self._save_state_locked()
+                                    updated_sid = True
+                            if updated_sid:
+                                self.log(f"server front desk: {kind} session -> {turn.session_id}")
                     if not self._is_gen_cancelled(gen):
                         rc = proc.wait()
                         normal_exit = True
@@ -405,7 +458,11 @@ class FrontDesk:
                     not saw_engine_event and (rc == 125 or bool(write_err_box))
                 )
                 if was_fresh and not fresh_cleared and not rejected_before_launch:
-                    self.desk["fresh_next"] = False
+                    with self._state_lock:
+                        if self._fresh_gen_locked() == start_fgen and self.desk.get("fresh_next"):
+                            self.desk["fresh_next"] = False
+                            self._save_state_locked()
+                    fresh_cleared = True
                 if not bad and write_err_box:
                     bad = write_err_box[0]
                 if (attempt == 0 and not _retried and not bad and not write_err_box

@@ -23,8 +23,9 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 import sys  # noqa: E402
@@ -345,8 +346,28 @@ def write_json(path: Path, value) -> None:
 def file_lock(path: Path):
     """Cross-process lock for small JSON stores shared by the bridge and session-side scripts."""
     lock_path = str(path) + ".lock"
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(lock_path, flags, 0o600)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    last_exc = None
+    for _ in range(16):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow | cloexec, 0o600)
+            break
+        except FileExistsError:
+            try:
+                fd = os.open(lock_path, os.O_RDWR | nofollow | cloexec, 0o600)
+                break
+            except FileNotFoundError as exc:
+                last_exc = exc
+                continue
+        except OSError as exc:
+            if exc.errno == errno.ENOENT and Path(lock_path).parent.exists():
+                last_exc = exc
+                continue
+            raise
+    if fd < 0:
+        raise (last_exc or OSError(errno.ENOENT, "could not open lock file", lock_path))
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
@@ -375,6 +396,74 @@ def lark_env() -> dict:
     return env
 
 
+class NoEffectError(str):
+    """Error string carrying positive provenance that the target Lark write endpoint rejected or
+    never received the request (local validation, pre-effect TAT error, or validated API business
+    refusal)."""
+
+    def __new__(cls, text: str, *, provenance: str = "api_refusal"):
+        obj = super().__new__(cls, str(text))
+        obj.provenance = str(provenance or "api_refusal")
+        return obj
+
+
+class AmbiguousError(str):
+    """Error string carrying explicit provenance from CLI/transport/response parsing that an
+    external write outcome could not be proved absent (e.g., raw non-JSON CLI stderr, response
+    decode failure, timeout, or unvalidated error envelope)."""
+
+    def __new__(cls, text: str, *, provenance: str = "cli_ambiguous"):
+        obj = super().__new__(cls, str(text))
+        obj.provenance = str(provenance or "cli_ambiguous")
+        return obj
+
+
+_DEFINITE_API_ERROR_TYPES = frozenset({
+    "api", "api_error", "validation", "invalid_argument", "invalid_request",
+    "permission_denied", "forbidden", "bad_request",
+})
+
+_DEFINITE_REFUSAL_CODES = frozenset({
+    "permission_denied", "forbidden", "bad_request", "invalid_argument",
+    "invalid_markdown", "card_refused",
+})
+
+_LARK_BUSINESS_CODE_RE = re.compile(r"^(?:(?:api|code)\s+)?(\d{5,8})(?:\s|$)", re.I)
+
+_AMBIGUOUS_API_HINTS = (
+    "unexpected end of json", "invalid character", "unmarshal", "json decode", "failed to decode",
+    "failed to parse", "decode response", "parse response", "malformed_response",
+    "timed out", "timeout", "deadline", "broken pipe", "reset by peer",
+    "bad gateway", "service unavailable", "gateway timeout", "internal server error",
+    "eof", "connection", "network", "unknown", "ambiguous", "send_failed",
+    "delivery_unknown", "outbox_full", "outbox_write_failed",
+)
+
+
+def _has_ambiguous_api_hint(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(tok in low for tok in _AMBIGUOUS_API_HINTS)
+
+
+def _int_error_code(val) -> Optional[int]:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        try:
+            return int(val.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _is_definite_business_code(code_int: Optional[int]) -> bool:
+    if code_int is None or code_int <= 0:
+        return False
+    if 500 <= code_int <= 599 or code_int in (408, 429, 99991400):
+        return False
+    return (400 <= code_int < 500) or (code_int >= 10000)
+
+
 def _extract_payload_error(obj) -> str:
     if not isinstance(obj, dict):
         return ""
@@ -393,21 +482,194 @@ def _extract_payload_error(obj) -> str:
     return ""
 
 
+_SUCCESS_STATUS_TOKENS = frozenset({
+    "ok", "success", "succeeded", "sent", "delivered", "accepted", "queued",
+})
+
+_DELIVERY_ID_KEYS = (
+    "message_id", "msg_id", "open_message_id", "root_id", "parent_id", "thread_id",
+)
+
+_DELIVERY_BOOL_KEYS = ("delivered", "sent", "success")
+
+
+def _has_delivery_evidence(obj, *, _depth: int = 0) -> bool:
+    """True when a parsed JSON response carries returned delivery/effect evidence (such as a
+    message ID or success marker) that contradicts claiming the request had no effect."""
+    if not isinstance(obj, dict) or _depth > 2:
+        return False
+    st = obj.get("status")
+    if isinstance(st, str) and st.strip().lower() in _SUCCESS_STATUS_TOKENS:
+        return True
+    for key in _DELIVERY_BOOL_KEYS:
+        if obj.get(key) is True:
+            return True
+    for key in _DELIVERY_ID_KEYS:
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    msg_obj = obj.get("message")
+    if isinstance(msg_obj, dict) and _has_delivery_evidence(msg_obj, _depth=_depth + 1):
+        return True
+    sub = obj.get("data")
+    if isinstance(sub, dict):
+        if sub.get("ok") is True:
+            return True
+        sub_code = sub.get("code")
+        if isinstance(sub_code, int) and not isinstance(sub_code, bool) and sub_code == 0:
+            return True
+        if _has_delivery_evidence(sub, _depth=_depth + 1):
+            return True
+    return False
+
+
+def _raw_has_delivery_hint(raw: str) -> bool:
+    low = (raw or "").lower()
+    return any(
+        tok in low
+        for tok in ("message_id", "msg_id", "open_message_id", '"code":0', '"code": 0', '"ok":true', '"ok": true')
+    )
+
+
+def _envelope_has_error_field(parsed: dict) -> bool:
+    err = parsed.get("error")
+    if isinstance(err, dict):
+        return bool(err)
+    if isinstance(err, str):
+        return bool(err.strip())
+    return bool(err)
+
+
+def _envelope_contradiction_reason(parsed: dict) -> str:
+    """Validate all outcome-bearing fields of a JSON response together. Returns a non-empty reason
+    whenever status, error, code, or delivery-evidence fields are malformed or mutually contradictory."""
+    if not isinstance(parsed, dict):
+        return "malformed_response"
+    has_ok = "ok" in parsed
+    has_code = "code" in parsed
+    if has_ok and not isinstance(parsed["ok"], bool):
+        return "malformed_response"
+    if has_code and (isinstance(parsed["code"], bool) or not isinstance(parsed["code"], int)):
+        return "malformed_response"
+    has_err = _envelope_has_error_field(parsed)
+    has_delivery = _has_delivery_evidence(parsed)
+    if has_ok and has_code:
+        if (parsed["ok"] is True and parsed["code"] != 0) or (parsed["ok"] is False and parsed["code"] == 0):
+            return "malformed_response_contradictory_status"
+    if has_ok and parsed["ok"] is True and has_err:
+        return "malformed_response_contradictory_status"
+    if has_code and parsed["code"] == 0 and has_err:
+        return "malformed_response_contradictory_status"
+    if has_delivery and (has_err or (has_ok and parsed["ok"] is False) or (has_code and parsed["code"] != 0)):
+        return "malformed_response_contradictory_delivery"
+    top_code = _int_error_code(parsed.get("code"))
+    err_obj = parsed.get("error")
+    err_code = _int_error_code(err_obj.get("code")) if isinstance(err_obj, dict) else None
+    if top_code is not None and err_code is not None and top_code != err_code:
+        return "malformed_response_contradictory_code"
+    return ""
+
+
+def _classify_payload_error(parsed) -> str:
+    """Extract and classify an error from a parsed JSON envelope. Validates all outcome-bearing
+    fields first so any contradictory success status, conflicting code, or returned delivery
+    evidence yields `AmbiguousError`; returns `NoEffectError` only on validated pre-effect TAT
+    failures or non-contradictory API business refusals."""
+    if not isinstance(parsed, dict):
+        return ""
+    contradiction = _envelope_contradiction_reason(parsed)
+    if contradiction:
+        return AmbiguousError(contradiction, provenance="contradictory_response")
+    has_ok = "ok" in parsed
+    has_code = "code" in parsed
+    if ((has_ok and parsed["ok"] is True)
+            or (has_code and parsed["code"] == 0)
+            or _has_delivery_evidence(parsed)):
+        return AmbiguousError("malformed_response_contradictory_status", provenance="contradictory_response")
+    msg = _extract_payload_error(parsed)
+    if not msg:
+        return ""
+    if tat_transient(msg):
+        return NoEffectError(msg, provenance="tat_transient")
+    if retryable(msg) or _has_ambiguous_api_hint(msg):
+        return AmbiguousError(msg, provenance="envelope_ambiguous")
+    top_code = _int_error_code(parsed.get("code"))
+    err_obj = parsed.get("error")
+    err_code = _int_error_code(err_obj.get("code")) if isinstance(err_obj, dict) else None
+    err_type = str(err_obj.get("type") or "").strip().lower() if isinstance(err_obj, dict) else ""
+    eff_code = err_code if err_code is not None else top_code
+    if _is_definite_business_code(eff_code):
+        return NoEffectError(msg, provenance="api_refusal")
+    if err_type in _DEFINITE_API_ERROR_TYPES and eff_code is None:
+        return NoEffectError(msg, provenance="api_refusal")
+    return AmbiguousError(msg, provenance="envelope_unclassified")
+
+
+def _inspect_cli_stream(raw: str) -> tuple:
+    if not raw or not raw.strip():
+        return ("empty", None, None)
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return ("raw", raw, None)
+    if not isinstance(parsed, dict):
+        return ("raw", raw, None)
+    contradiction = _envelope_contradiction_reason(parsed)
+    if contradiction:
+        return ("contradictory", parsed, AmbiguousError(contradiction, provenance="contradictory_response"))
+    has_ok = "ok" in parsed
+    has_code = "code" in parsed
+    if ((has_ok and parsed["ok"] is True)
+            or (has_code and parsed["code"] == 0)
+            or _has_delivery_evidence(parsed)):
+        return ("success", parsed, None)
+    classified = _classify_payload_error(parsed)
+    if classified:
+        return ("error", parsed, classified)
+    return ("other_json", parsed, None)
+
+
 def _short_error(proc) -> str:
-    for raw in (proc.stderr or "", proc.stdout or ""):
-        if not raw or not raw.strip():
-            continue
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            parsed = None
-        msg = _extract_payload_error(parsed)
-        if msg:
-            return msg
-    raw = (proc.stderr or "") or (proc.stdout or "")
+    out_raw = proc.stdout or ""
+    err_raw = proc.stderr or ""
+    out_kind, _, out_err = _inspect_cli_stream(out_raw)
+    err_kind, _, err_err = _inspect_cli_stream(err_raw)
+    if out_kind == "contradictory":
+        return out_err
+    if err_kind == "contradictory":
+        return err_err
+    if out_kind == "success" or err_kind == "success":
+        return AmbiguousError("malformed_response_contradictory_status", provenance="contradictory_response")
+    if out_kind == "error" and err_kind == "error":
+        if isinstance(out_err, AmbiguousError):
+            return out_err
+        if isinstance(err_err, AmbiguousError):
+            return err_err
+        if str(out_err) == str(err_err):
+            return err_err
+        return AmbiguousError("malformed_response_contradictory_streams", provenance="contradictory_response")
+    if out_kind == "error" and err_kind == "empty":
+        return out_err
+    if err_kind == "error" and out_kind == "empty":
+        return err_err
+    if err_kind == "error" and out_kind == "raw":
+        return AmbiguousError(str(err_err), provenance="unparseable_stdout")
+    if out_kind == "error" and err_kind == "raw":
+        if isinstance(out_err, AmbiguousError):
+            return out_err
+        red_err = redact(err_raw).strip()
+        if retryable(red_err) or _has_ambiguous_api_hint(red_err) or _raw_has_delivery_hint(red_err):
+            return AmbiguousError(str(out_err), provenance="ambiguous_stderr")
+        if not tat_transient(red_err):
+            return AmbiguousError(str(out_err), provenance="raw_cli_stderr")
+        return out_err
+    raw = err_raw.strip() or out_raw.strip()
     red = redact(raw).strip()
     lines = [ln for ln in red.splitlines() if ln.strip()]
-    return (lines[-1] if lines else f"exit {proc.returncode}")[:300]
+    msg = (lines[-1] if lines else f"exit {proc.returncode}")[:300]
+    if tat_transient(msg) and not out_raw.strip() and not _raw_has_delivery_hint(err_raw):
+        return NoEffectError(msg, provenance="tat_transient")
+    return AmbiguousError(msg, provenance="raw_cli_stderr")
 
 
 def lark(args, data=None, timeout=90, runner=None, cwd=None):
@@ -424,9 +686,9 @@ def lark(args, data=None, timeout=90, runner=None, cwd=None):
         kwargs = {"cwd": str(cwd)} if cwd else {}
         proc = runner(cmd, input=stdin, env=lark_env(), capture_output=True, text=True, timeout=timeout, **kwargs)
     except subprocess.TimeoutExpired:
-        return False, None, "timeout"
+        return False, None, AmbiguousError("timeout", provenance="timeout")
     except OSError as exc:
-        return False, None, f"oserror {type(exc).__name__}"
+        return False, None, AmbiguousError(f"oserror {type(exc).__name__}", provenance="oserror")
     payload = None
     bad_json = False
     out_raw = proc.stdout or ""
@@ -443,25 +705,16 @@ def lark(args, data=None, timeout=90, runner=None, cwd=None):
     if proc.returncode != 0:
         return False, payload, _short_error(proc)
     if bad_json:
-        return False, None, "malformed_response"
+        return False, None, AmbiguousError("malformed_response", provenance="malformed_response")
     if isinstance(payload, dict):
-        has_ok = "ok" in payload
-        has_code = "code" in payload
-        if has_ok:
-            if not isinstance(payload["ok"], bool):
-                return False, payload, "malformed_response"
-        if has_code:
-            code = payload["code"]
-            if isinstance(code, bool) or not isinstance(code, int):
-                return False, payload, "malformed_response"
-        if has_ok and has_code:
-            if (payload["ok"] is True and payload["code"] != 0) or (payload["ok"] is False and payload["code"] == 0):
-                return False, payload, "malformed_response_contradictory_status"
-        if has_ok and payload["ok"] is False:
+        contradiction = _envelope_contradiction_reason(payload)
+        if contradiction:
+            return False, payload, AmbiguousError(contradiction, provenance="contradictory_response")
+        if "ok" in payload and payload["ok"] is False:
             return False, payload, _short_error(proc)
-        if has_code and payload["code"] != 0:
+        if "code" in payload and payload["code"] != 0:
             return False, payload, _short_error(proc)
-        if payload.get("error"):
+        if _envelope_has_error_field(payload):
             return False, payload, _short_error(proc)
     return True, payload, ""
 
@@ -475,6 +728,8 @@ def agy_path() -> str:
 def tat_transient(err) -> bool:
     """lark-cli could not get a tenant token (Lark answered the token request with 429 or a 5xx). The request itself
     never reached the endpoint, so repeating it cannot duplicate a write."""
+    if isinstance(err, AmbiguousError):
+        return False
     m = re.search(r"TAT response \(HTTP (\d{3})\)", err or "")
     return bool(m) and (m.group(1) == "429" or m.group(1).startswith("5"))
 
@@ -494,6 +749,8 @@ def api(method, path, params=None, data=None, timeout=90, sleep=time.sleep):
 
 
 def retryable(err: str) -> bool:
+    if tat_transient(err):
+        return True
     low = (err or "").lower()
     return any(tok.lower() in low for tok in RETRYABLE)
 
@@ -805,63 +1062,91 @@ _LOCAL_SEND_ERRORS = frozenset({
 })
 
 
+def is_definite_no_effect_error(err: str) -> bool:
+    """True only when positive provenance proves the target Lark write endpoint rejected or never
+    received the request. Explicit `AmbiguousError` values, unclassified CLI stderr, response
+    decode errors, and transport failures return False (ambiguous)."""
+    if not isinstance(err, str):
+        return False
+    if isinstance(err, AmbiguousError):
+        return False
+    s = err.strip()
+    if not s:
+        return False
+    if isinstance(err, NoEffectError):
+        return True
+    if s in _LOCAL_SEND_ERRORS or s in ("message_too_large", "missing_chat_id"):
+        return True
+    if tat_transient(s):
+        return True
+    if retryable(s) or _has_ambiguous_api_hint(s):
+        return False
+    if s.lower() in _DEFINITE_REFUSAL_CODES:
+        return True
+    m = _LARK_BUSINESS_CODE_RE.match(s)
+    if m and _is_definite_business_code(_int_error_code(m.group(1))):
+        return True
+    return False
+
+
 def _should_fallback_to_text(item: dict, err: str) -> bool:
     return (
         item.get("msg_type") != "interactive"
         and item.get("mode", "markdown") == "markdown"
-        and not retryable(err)
+        and is_definite_no_effect_error(err)
         and err not in _LOCAL_SEND_ERRORS
+        and not tat_transient(err)
     )
 
 
 def _send_one(item) -> tuple:
     if not isinstance(item, dict):
-        return False, None, "invalid_body"
+        return False, None, NoEffectError("invalid_body", provenance="local_validation")
     kind = item.get("kind")
     if kind == "chat":
         receive_id_type = "chat_id"
     elif kind == "user":
         receive_id_type = "open_id"
     else:
-        return False, None, "invalid_target_kind"
+        return False, None, NoEffectError("invalid_target_kind", provenance="local_validation")
     target = item.get("target")
     if not isinstance(target, str) or not _SAFE_TOKEN_RE.fullmatch(target):
-        return False, None, "missing_target"
+        return False, None, NoEffectError("missing_target", provenance="local_validation")
     key = item.get("key")
     if not isinstance(key, str) or not _IDEMPOTENCY_KEY_RE.fullmatch(key):
-        return False, None, "invalid_idempotency_key"
+        return False, None, NoEffectError("invalid_idempotency_key", provenance="local_validation")
     body = item.get("body")
     if not isinstance(body, str):
-        return False, None, "invalid_body"
+        return False, None, NoEffectError("invalid_body", provenance="local_validation")
 
     raw_msg_type = item.get("msg_type")
     if raw_msg_type == "interactive":
         try:
             card_obj = json.loads(body)
         except ValueError:
-            return False, None, "invalid_card_json"
+            return False, None, NoEffectError("invalid_card_json", provenance="local_validation")
         if not isinstance(card_obj, dict):
-            return False, None, "invalid_card_json"
+            return False, None, NoEffectError("invalid_card_json", provenance="local_validation")
         msg_type = "interactive"
         content_str = json.dumps(card_obj, ensure_ascii=False)
         if len(content_str.encode("utf-8")) > MAX_CARD_CONTENT_BYTES:
-            return False, None, "card_too_large"
+            return False, None, NoEffectError("card_too_large", provenance="local_validation")
     elif raw_msg_type not in (None, ""):
-        return False, None, "invalid_msg_type"
+        return False, None, NoEffectError("invalid_msg_type", provenance="local_validation")
     else:
         mode = item.get("mode", "markdown")
         if mode == "text":
             msg_type = "text"
             content_str = json.dumps({"text": body}, ensure_ascii=False)
             if len(content_str.encode("utf-8")) > MAX_TEXT_CONTENT_BYTES:
-                return False, None, "message_too_large"
+                return False, None, NoEffectError("message_too_large", provenance="local_validation")
         elif mode == "markdown":
             msg_type = "post"
             content_str = json.dumps({"zh_cn": {"content": [[{"tag": "md", "text": body}]]}}, ensure_ascii=False)
             if len(content_str.encode("utf-8")) > MAX_POST_CONTENT_BYTES:
-                return False, None, "message_too_large"
+                return False, None, NoEffectError("message_too_large", provenance="local_validation")
         else:
-            return False, None, "invalid_mode"
+            return False, None, NoEffectError("invalid_mode", provenance="local_validation")
 
     params = json.dumps({"receive_id_type": receive_id_type}, ensure_ascii=False, separators=(",", ":"))
     args = ["api", "POST", "/open-apis/im/v1/messages", "--as", "bot", "--params", params]
@@ -873,73 +1158,189 @@ def _send_one(item) -> tuple:
     }
     ok, payload, err = lark(args, data=req_data)
     if not ok:
-        return False, None, err or "send_failed"
+        return False, None, err or AmbiguousError("send_failed", provenance="send_failed")
     if not isinstance(payload, dict):
-        return False, None, "malformed_response"
+        return False, None, AmbiguousError("malformed_response", provenance="malformed_response")
     has_ok = "ok" in payload
     has_code = "code" in payload
     if not has_ok and not has_code:
-        return False, None, "malformed_response_ambiguous_envelope"
-    if has_ok and not isinstance(payload["ok"], bool):
-        return False, None, "malformed_response"
-    if has_code and (isinstance(payload["code"], bool) or not isinstance(payload["code"], int)):
-        return False, None, "malformed_response"
-    if has_ok and has_code:
-        if (payload["ok"] is True and payload["code"] != 0) or (payload["ok"] is False and payload["code"] == 0):
-            return False, None, "malformed_response_contradictory_status"
+        return False, None, AmbiguousError("malformed_response_ambiguous_envelope", provenance="malformed_response")
+    contradiction = _envelope_contradiction_reason(payload)
+    if contradiction:
+        return False, None, AmbiguousError(contradiction, provenance="contradictory_response")
     if has_ok and payload["ok"] is not True:
-        return False, None, _extract_payload_error(payload) or "malformed_response"
+        return False, None, _classify_payload_error(payload) or AmbiguousError("malformed_response", provenance="malformed_response")
     if has_code and payload["code"] != 0:
-        return False, None, _extract_payload_error(payload) or f"code {payload['code']}"
-    if payload.get("error"):
-        return False, None, _extract_payload_error(payload) or "api_error"
+        return False, None, _classify_payload_error(payload) or AmbiguousError(f"code {payload['code']}", provenance="malformed_response")
+    if _envelope_has_error_field(payload):
+        return False, None, _classify_payload_error(payload) or AmbiguousError("api_error", provenance="malformed_response")
     data = payload.get("data")
     if not isinstance(data, dict):
-        return False, None, "malformed_response_missing_message_id"
+        return False, None, AmbiguousError("malformed_response_missing_message_id", provenance="malformed_response")
     mid = data.get("message_id")
     if not isinstance(mid, str) or not _MESSAGE_ID_RE.fullmatch(mid):
-        return False, None, "malformed_response_invalid_message_id"
+        return False, None, AmbiguousError("malformed_response_invalid_message_id", provenance="malformed_response")
     return True, mid, ""
 
 
 _outbox_lock = threading.Lock()
+_outbox_drain_lock = threading.Lock()
+OUTBOX_MAX_ITEMS = 500
+OUTBOX_REJECTED_MAX = 500
 
 
-def _outbox_add(items):
+def outbox_rejected_path() -> Path:
+    """Durable diagnosable ledger for items permanently rejected after repeated non-retryable flush failures."""
+    return OUTBOX.parent / (OUTBOX.stem + "-rejected.json")
+
+
+def _read_outbox_strict() -> list:
+    """Read OUTBOX under lock; treat missing/empty file as [], but raise on corrupt non-list JSON."""
+    if not OUTBOX.exists():
+        return []
+    raw_text = OUTBOX.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        return []
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, list):
+        raise ValueError("outbox_corrupt")
+    return list(parsed)
+
+
+def _record_outbox_rejected(records: list) -> None:
+    if not records:
+        return
+    rpath = outbox_rejected_path()
+    with file_lock(rpath):
+        existing = read_json(rpath, [])
+        items = list(existing) if isinstance(existing, list) else []
+        seen_ids = {it.get("id") for it in items if isinstance(it, dict) and it.get("id")}
+        for rec in records:
+            rid = rec.get("id")
+            if rid and rid in seen_ids:
+                continue
+            items.append(rec)
+            if rid:
+                seen_ids.add(rid)
+        write_json(rpath, items[-OUTBOX_REJECTED_MAX:])
+
+
+def _ensure_outbox_id(item: dict) -> dict:
+    out = dict(item)
+    if not isinstance(out.get("id"), str) or not out["id"]:
+        out["id"] = uuid.uuid4().hex
+    return out
+
+
+def _outbox_add(items, *, max_items: Optional[int] = None) -> int:
+    """Atomically admit `items` into OUTBOX without ever evicting previously acknowledged items.
+    Returns exact count accepted (`len(stamped)` on success, or `0` if capacity would be exceeded)."""
+    stamped = [_ensure_outbox_id(it) for it in items if isinstance(it, dict)]
+    if not stamped:
+        return 0
+    cap = OUTBOX_MAX_ITEMS if max_items is None else int(max_items)
     with _outbox_lock, file_lock(OUTBOX):
-        box = read_json(OUTBOX, [])
-        box.extend(items)
-        write_json(OUTBOX, box[-500:])
+        box = _read_outbox_strict()
+        if cap >= 0 and len(box) + len(stamped) > cap:
+            return 0
+        box.extend(stamped)
+        write_json(OUTBOX, box)
+        return len(stamped)
 
 
 def flush_outbox(sender=_send_one) -> int:
-    """Send queued chunks in order; stop at the first one that still fails for a retryable reason."""
+    """Send queued chunks in order without holding the queue lock during network I/O.
+    Never evicts acknowledged items; stops at the first retryable failure; falls back to plain text only on
+    non-retryable refusal; records permanently rejected items to `outbox_rejected_path()` before removal."""
     sent = 0
-    with _outbox_lock, file_lock(OUTBOX):
-        box = read_json(OUTBOX, [])
-        keep = []
-        blocked = False
-        for item in box:
-            if blocked:
-                keep.append(item)
-                continue
-            cur = dict(item)
-            ok, _, err = sender(cur)
-            if not ok and _should_fallback_to_text(cur, err):
-                cur = dict(cur, mode="text")
+    drain_lock_path = OUTBOX.parent / (OUTBOX.name + ".drain")
+    with _outbox_drain_lock, file_lock(drain_lock_path):
+        with _outbox_lock, file_lock(OUTBOX):
+            raw = read_json(OUTBOX, [])
+            box = list(raw) if isinstance(raw, list) else []
+            if not box:
+                return 0
+            stamped = False
+            snapshot = []
+            for entry in box:
+                if not isinstance(entry, dict):
+                    stamped = True
+                    continue
+                if not isinstance(entry.get("id"), str) or not entry["id"]:
+                    entry = _ensure_outbox_id(entry)
+                    stamped = True
+                snapshot.append(dict(entry))
+            if stamped:
+                write_json(OUTBOX, snapshot)
+
+        removed_ids = set()
+        updates = {}
+        permanently_rejected = []
+        try:
+            for item in snapshot:
+                iid = item["id"]
+                cur = dict(item)
                 ok, _, err = sender(cur)
-            if ok:
-                sent += 1
-                continue
-            cur["attempts"] = cur.get("attempts", 0) + 1
-            if retryable(err):
-                keep.append(cur)
-                blocked = True
-            elif cur["attempts"] < 3:
-                keep.append(cur)
-            else:
-                log(f"outbox drop after {cur['attempts']} rejects: {err}")
-        write_json(OUTBOX, keep)
+                if not ok and _should_fallback_to_text(cur, err):
+                    cur = dict(cur, mode="text")
+                    ok, _, err = sender(cur)
+                if ok:
+                    sent += 1
+                    removed_ids.add(iid)
+                    continue
+                cur["attempts"] = cur.get("attempts", 0) + 1
+                if retryable(err):
+                    updates[iid] = cur
+                    break
+                if cur["attempts"] < 3:
+                    updates[iid] = cur
+                else:
+                    safe_err = redact(err or "rejected")[:300]
+                    log(f"outbox permanent reject after {cur['attempts']} attempts: {safe_err}")
+                    permanently_rejected.append({
+                        "id": iid,
+                        "key": cur.get("key"),
+                        "kind": cur.get("kind"),
+                        "target": cur.get("target"),
+                        "mode": cur.get("mode"),
+                        "body": redact(str(cur.get("body") or "")),
+                        "created": cur.get("created"),
+                        "attempts": cur["attempts"],
+                        "rejected_at": int(time.time()),
+                        "error": safe_err,
+                        "disposition": "permanently_rejected",
+                    })
+                    removed_ids.add(iid)
+        finally:
+            if permanently_rejected:
+                try:
+                    _record_outbox_rejected(permanently_rejected)
+                except Exception as exc:
+                    log(f"outbox reject ledger write failed: {redact(str(exc))}")
+                    for rec in permanently_rejected:
+                        rid = rec.get("id")
+                        if rid:
+                            removed_ids.discard(rid)
+                            for snap_it in snapshot:
+                                if snap_it.get("id") == rid:
+                                    updates[rid] = dict(snap_it, attempts=rec["attempts"])
+                                    break
+            if removed_ids or updates:
+                with _outbox_lock, file_lock(OUTBOX):
+                    raw_now = read_json(OUTBOX, [])
+                    cur_box = list(raw_now) if isinstance(raw_now, list) else []
+                    merged = []
+                    for entry in cur_box:
+                        if not isinstance(entry, dict):
+                            continue
+                        iid = entry.get("id")
+                        if iid in removed_ids:
+                            continue
+                        if iid in updates:
+                            merged.append(updates[iid])
+                        else:
+                            merged.append(entry)
+                    write_json(OUTBOX, merged)
     return sent
 
 
@@ -947,9 +1348,35 @@ def outbox_size() -> int:
     return len(read_json(OUTBOX, []))
 
 
+class SendReceipt(list):
+    """List of landed message IDs with structured delivery outcome metadata.
+    `status` is one of:
+      - "delivered": every chunk landed directly
+      - "queued": remaining chunks were durably accepted into OUTBOX (zero failed chunks)
+      - "rejected": zero chunks landed, zero chunks were queued, and error provenance proved zero external effect
+      - "uncertain": partial outcome or ambiguous dispatch where an external effect may already have occurred
+    """
+
+    def __init__(self, mids=(), *, status: str = "delivered", total_chunks: Optional[int] = None,
+                 queued_chunks: int = 0, failed_chunks: int = 0, reason: str = "", ambiguous: bool = False):
+        super().__init__(mids or ())
+        self.status = status
+        self.total_chunks = len(self) if total_chunks is None else int(total_chunks)
+        self.queued_chunks = int(queued_chunks)
+        self.failed_chunks = int(failed_chunks)
+        self.reason = str(reason or "")
+        self.ambiguous = bool(ambiguous or status == "uncertain")
+
+    @property
+    def durable(self) -> bool:
+        """True only when every chunk either landed or was durably accepted into OUTBOX."""
+        return self.status in ("delivered", "queued") and self.failed_chunks == 0 and not self.ambiguous
+
+
 def send(text: str, *, chat_id: str = None, user_id: str = None, mention: str = None, progress: bool = False,
-         seed: str = None, sender=_send_one, sleep=time.sleep) -> list:
-    """Send text (split, with fixed idempotency keys). Returns message ids of the chunks that landed.
+         seed: str = None, sender=_send_one, sleep=time.sleep) -> SendReceipt:
+    """Send text (split, with fixed idempotency keys). Returns a `SendReceipt(list)` containing message ids
+    of the chunks that landed plus structured delivery status (`delivered`, `queued`, `rejected`, or `uncertain`).
 
     progress=True marks throw-away status lines ("还在处理中"): they are not queued when the network is down.
     """
@@ -958,6 +1385,10 @@ def send(text: str, *, chat_id: str = None, user_id: str = None, mention: str = 
     text = redact(text)
     parts = list(chunks(text))
     landed, queued = [], []
+    failed = 0
+    first_err = ""
+    ambiguous_dispatch = False
+    ambiguous_err = ""
     for k, part in enumerate(parts):
         body = part if len(parts) == 1 else f"({k + 1}/{len(parts)})\n{part}"
         if mention and k == 0:
@@ -968,25 +1399,76 @@ def send(text: str, *, chat_id: str = None, user_id: str = None, mention: str = 
             queued.append(item)
             continue
         ok, mid, err = False, None, ""
+        chunk_ambiguous = False
+        chunk_ambiguous_err = ""
         for attempt in range(3):
             ok, mid, err = sender(item)
             if not ok and _should_fallback_to_text(item, err):
                 item = dict(item, mode="text")
                 ok, mid, err = sender(item)
-            if ok or not retryable(err):
+            if ok:
+                break
+            if not is_definite_no_effect_error(err):
+                chunk_ambiguous = True
+                if not chunk_ambiguous_err:
+                    chunk_ambiguous_err = err or "send_failed"
+            if not retryable(err):
                 break
             sleep(3 * (attempt + 1))
         if ok:
             landed.append(mid)
-        elif retryable(err) and not progress:
-            log(f"send queued to outbox ({err})")
-            queued.append(item)
         else:
-            log(f"send failed: {err}")
+            if chunk_ambiguous:
+                ambiguous_dispatch = True
+                if not ambiguous_err:
+                    ambiguous_err = chunk_ambiguous_err
+            if retryable(err) and not progress:
+                log(f"send queued to outbox ({err})")
+                queued.append(item)
+                if not first_err:
+                    first_err = err or ""
+            else:
+                log(f"send failed: {err}")
+                failed += 1
+                if not first_err:
+                    first_err = err or "send_failed"
         sleep(0.3)
+    queued_count = 0
     if queued:
-        _outbox_add(queued)
-    return landed
+        try:
+            accepted = _outbox_add(queued)
+            if isinstance(accepted, int):
+                queued_count = accepted
+            else:
+                queued_count = len(queued)
+            if queued_count < len(queued):
+                unaccepted = len(queued) - queued_count
+                failed += unaccepted
+                log(f"outbox capacity refused {unaccepted} chunk(s); retaining previously acknowledged items")
+                first_err = f"outbox_full ({ambiguous_err})" if ambiguous_dispatch else "outbox_full"
+        except Exception as exc:
+            log(f"outbox write failed: {redact(str(exc))}")
+            failed += len(queued)
+            base_err = f"outbox_write_failed: {type(exc).__name__}"
+            first_err = f"{base_err} ({ambiguous_err})" if ambiguous_dispatch else base_err
+    safe_reason = redact(first_err)[:300] if first_err else ""
+    if failed == 0:
+        status = "queued" if queued_count > 0 else "delivered"
+        is_ambiguous = False
+    elif ambiguous_dispatch:
+        status = "uncertain"
+        is_ambiguous = True
+    elif len(landed) == 0 and queued_count == 0:
+        status = "rejected"
+        is_ambiguous = False
+    else:
+        status = "uncertain"
+        is_ambiguous = True
+    return SendReceipt(
+        landed, status=status, total_chunks=len(parts),
+        queued_chunks=queued_count, failed_chunks=failed, reason=safe_reason,
+        ambiguous=is_ambiguous,
+    )
 
 
 def send_card(card: dict, *, chat_id: str = None, user_id: str = None, seed: str = None, sender=_send_one,
@@ -2275,3 +2757,430 @@ def drain_stderr_to_log(stream, errlog: Path, tail_box: list = None, *,
             stream.close()
         except Exception:
             pass
+
+
+# ------------------------------------------------------------------ paginated message catch-up
+CATCHUP_PAGE_SIZE = 50
+MAX_CATCHUP_PAGES = 20
+CATCHUP_LOOKBACK_S = 30 * 60
+
+
+class CatchUpResult(int):
+    """Int-compatible catch-up outcome (int value == handled count).
+    Never use truthiness on a CatchUpResult (0 messages is falsey); check .complete / .stopped."""
+
+    def __new__(cls, count: int, *, complete: bool = True, stopped: bool = False,
+                through_ms: Optional[int] = None, pages: int = 0, error: str = ""):
+        obj = super().__new__(cls, int(count))
+        obj.count = int(count)
+        obj.complete = bool(complete)
+        obj.stopped = bool(stopped)
+        obj.through_ms = through_ms
+        obj.pages = int(pages)
+        obj.error = str(error or "")
+        return obj
+
+
+def _is_expired_page_token_error(err: str) -> bool:
+    low = str(err or "").lower()
+    return ("page_token" in low or "pagetoken" in low) and any(
+        tok in low for tok in ("invalid", "expired", "illegal", "bad", "not found")
+    )
+
+
+def _chat_catchup_entry(cursors: Optional[dict], chat_id: str) -> dict:
+    if not isinstance(cursors, dict):
+        return {}
+    entry = cursors.get(chat_id)
+    if not isinstance(entry, dict):
+        entry = {}
+        cursors[chat_id] = entry
+    return entry
+
+
+def event_create_ms(ev_or_ts, *, default_sec: Optional[float] = None) -> int:
+    """Extract a Lark event's message timestamp in milliseconds (falling back to default_sec / current time)."""
+    raw = None
+    if isinstance(ev_or_ts, dict):
+        for key in ("create_time", "create_time_ms", "timestamp"):
+            if ev_or_ts.get(key) not in (None, ""):
+                raw = ev_or_ts[key]
+                break
+    elif ev_or_ts is not None:
+        raw = ev_or_ts
+    if raw is not None:
+        try:
+            val = float(raw)
+            if val > 0:
+                if val < 10**11:
+                    val *= 1000.0
+                return int(val)
+        except (TypeError, ValueError):
+            pass
+    base = float(default_sec) if default_sec is not None else time.time()
+    return max(0, int(base * 1000))
+
+
+def _chat_disposition_key(chat_id: Optional[str]) -> str:
+    return str(chat_id) if isinstance(chat_id, str) and chat_id else "_global"
+
+
+def claim_message_disposition(
+    cursors: dict,
+    chat_id: Optional[str],
+    mid: Optional[str],
+    *,
+    create_ms: Optional[int] = None,
+    disposition: str = "uncertain",
+    state_lock=None,
+    persist_fn=None,
+    seen: Optional[list] = None,
+    seen_limit: int = 2000,
+    now_sec: Optional[float] = None,
+    state_dict: Optional[dict] = None,
+) -> bool:
+    """Atomically claim one message across live receipt and catch-up history in the durable disposition ledger.
+    Persists the `'uncertain'` claim BEFORE side effects occur and rolls back on persistence failure."""
+    if not isinstance(mid, str) or not mid:
+        return False
+    lock_cm = (lambda: state_lock) if state_lock is not None else nullcontext
+    eff_ms = event_create_ms(create_ms, default_sec=now_sec) if create_ms is not None else event_create_ms(None, default_sec=now_sec)
+    chat_key = _chat_disposition_key(chat_id)
+    with lock_cm():
+        if not isinstance(cursors, dict):
+            return False
+        entry = _chat_catchup_entry(cursors, chat_key)
+        disps = entry.get("dispositions")
+        if not isinstance(disps, dict):
+            disps = {}
+            entry["dispositions"] = disps
+        if mid in disps:
+            return False
+        if chat_key != "_global":
+            g_entry = cursors.get("_global")
+            g_disps = g_entry.get("dispositions") if isinstance(g_entry, dict) else None
+            if isinstance(g_disps, dict) and mid in g_disps:
+                disps[mid] = dict(g_disps[mid])
+                return False
+        if seen is not None and mid in seen:
+            disps[mid] = {"at": int(eff_ms), "d": "seen"}
+            if callable(persist_fn):
+                try:
+                    persist_fn()
+                except Exception:
+                    disps.pop(mid, None)
+                    raise
+            return False
+        old_seen = list(seen) if seen is not None else None
+        old_state_seen = state_dict.get("seen") if isinstance(state_dict, dict) else None
+        disps[mid] = {"at": int(eff_ms), "d": str(disposition)}
+        if seen is not None:
+            seen[:] = (seen + [mid])[-seen_limit:]
+            if isinstance(state_dict, dict):
+                state_dict["seen"] = list(seen)
+        if callable(persist_fn):
+            try:
+                persist_fn()
+            except Exception:
+                disps.pop(mid, None)
+                if seen is not None and old_seen is not None:
+                    seen[:] = old_seen
+                if isinstance(state_dict, dict):
+                    if old_state_seen is None:
+                        state_dict.pop("seen", None)
+                    else:
+                        state_dict["seen"] = old_state_seen
+                raise
+        return True
+
+
+def finish_message_disposition(
+    cursors: dict,
+    chat_id: Optional[str],
+    mid: Optional[str],
+    *,
+    create_ms: Optional[int] = None,
+    disposition: str = "done",
+    state_lock=None,
+    persist_fn=None,
+    now_sec: Optional[float] = None,
+) -> None:
+    """Update an admitted message's durable disposition (e.g., `'uncertain'` -> `'done'`)."""
+    if not isinstance(mid, str) or not mid or not isinstance(cursors, dict):
+        return
+    lock_cm = (lambda: state_lock) if state_lock is not None else nullcontext
+    chat_key = _chat_disposition_key(chat_id)
+    with lock_cm():
+        entry = _chat_catchup_entry(cursors, chat_key)
+        disps = entry.get("dispositions")
+        if not isinstance(disps, dict):
+            disps = {}
+            entry["dispositions"] = disps
+        prev = disps.get(mid)
+        if isinstance(prev, dict) and create_ms is None and isinstance(prev.get("at"), (int, float)):
+            eff_ms = int(prev["at"])
+        else:
+            eff_ms = event_create_ms(create_ms, default_sec=now_sec) if create_ms is not None else event_create_ms(None, default_sec=now_sec)
+        new_rec = {"at": int(eff_ms), "d": str(disposition)}
+        if prev == new_rec:
+            return
+        disps[mid] = new_rec
+        if callable(persist_fn):
+            persist_fn()
+
+
+def _prune_catchup_dispositions(
+    entry: dict,
+    *,
+    has_active_cursor: bool,
+    shared_floor_sec: Optional[float] = None,
+    current_since_sec: Optional[float] = None,
+) -> int:
+    """Retire message dispositions ONLY once strictly older than the global replay floor,
+    the current sweep's replay start, this chat's active cursor, and the next lookback overlap."""
+    disps = entry.get("dispositions")
+    if not isinstance(disps, dict) or not disps:
+        return 0
+    bounds_sec = []
+    if has_active_cursor:
+        active_start = entry.get("start_time")
+        if isinstance(active_start, (int, float)) and not isinstance(active_start, bool):
+            bounds_sec.append(float(active_start) - 60.0)
+        else:
+            return 0
+    else:
+        last_through = entry.get("last_through")
+        if isinstance(last_through, (int, float)) and not isinstance(last_through, bool):
+            bounds_sec.append(float(last_through) - CATCHUP_LOOKBACK_S - 60.0)
+    if current_since_sec is not None and not isinstance(current_since_sec, bool):
+        bounds_sec.append(float(current_since_sec) - CATCHUP_LOOKBACK_S - 60.0)
+    if shared_floor_sec is not None and not isinstance(shared_floor_sec, bool):
+        bounds_sec.append(float(shared_floor_sec) - CATCHUP_LOOKBACK_S - 60.0)
+    if not bounds_sec:
+        return 0
+    cutoff_ms = max(0, int(min(bounds_sec) * 1000))
+    removed = 0
+    for mid in [k for k, v in list(disps.items()) if isinstance(v, dict) and int(v.get("at") or 0) < cutoff_ms]:
+        disps.pop(mid, None)
+        removed += 1
+    return removed
+
+
+def prune_catchup_store(
+    cursors: dict,
+    *,
+    shared_floor_sec: Optional[float],
+    state_lock=None,
+    persist_fn=None,
+) -> int:
+    """Prune expired dispositions across all chats ONLY after the aggregate replay floor has safely advanced."""
+    if not isinstance(cursors, dict) or shared_floor_sec is None or isinstance(shared_floor_sec, bool):
+        return 0
+    lock_cm = (lambda: state_lock) if state_lock is not None else nullcontext
+    total_removed = 0
+    with lock_cm():
+        for entry in cursors.values():
+            if not isinstance(entry, dict):
+                continue
+            has_active = "start_time" in entry and "end_time" in entry
+            total_removed += _prune_catchup_dispositions(
+                entry, has_active_cursor=has_active, shared_floor_sec=float(shared_floor_sec),
+            )
+    if total_removed and callable(persist_fn):
+        persist_fn()
+    return total_removed
+
+
+def paginate_chat_messages(
+    chat_id: str,
+    since_sec: float,
+    *,
+    now_sec: float,
+    api_call,
+    on_item,
+    cursors: Optional[dict] = None,
+    page_size: int = CATCHUP_PAGE_SIZE,
+    max_pages: int = MAX_CATCHUP_PAGES,
+    log_fn=None,
+    state_lock=None,
+    persist_fn=None,
+    shared_floor_sec: Optional[float] = None,
+) -> CatchUpResult:
+    """Fetch ascending history for one chat across all pages with bounded page count, resumable cursor,
+    and replay-floor-bounded per-message disposition retention across overlaps, page caps, and restarts."""
+    lock_cm = (lambda: state_lock) if state_lock is not None else nullcontext
+    with lock_cm():
+        cur = cursors.get(chat_id) if isinstance(cursors, dict) else None
+        if isinstance(cur, dict) and "start_time" in cur and "end_time" in cur:
+            start_time = int(cur["start_time"])
+            end_time = int(cur["end_time"])
+            token = cur.get("page_token") or None
+            seen_tokens = set(cur.get("seen_tokens") or ())
+        else:
+            start_time = max(0, int(since_sec) - CATCHUP_LOOKBACK_S)
+            end_time = max(start_time + 1, int(now_sec) + 1)
+            token = None
+            seen_tokens = set()
+
+    def _commit_cursor(active: bool, cur_token, cur_seen_tokens, *, last_through: Optional[float] = None) -> None:
+        if isinstance(cursors, dict):
+            with lock_cm():
+                entry = _chat_catchup_entry(cursors, chat_id)
+                if active:
+                    entry["start_time"] = start_time
+                    entry["end_time"] = end_time
+                    entry["page_token"] = cur_token
+                    entry["seen_tokens"] = sorted(cur_seen_tokens)
+                else:
+                    for key in ("start_time", "end_time", "page_token", "seen_tokens"):
+                        entry.pop(key, None)
+                    if last_through is not None:
+                        prev = entry.get("last_through")
+                        if isinstance(prev, (int, float)) and not isinstance(prev, bool):
+                            entry["last_through"] = max(float(last_through), float(prev))
+                        else:
+                            entry["last_through"] = float(last_through)
+                _prune_catchup_dispositions(
+                    entry,
+                    has_active_cursor=active,
+                    shared_floor_sec=shared_floor_sec,
+                    current_since_sec=float(since_sec),
+                )
+        if callable(persist_fn):
+            persist_fn()
+
+    def _already_decided(mid: str) -> bool:
+        if not mid or not isinstance(cursors, dict):
+            return False
+        with lock_cm():
+            entry = cursors.get(chat_id)
+            disps = entry.get("dispositions") if isinstance(entry, dict) else None
+            if isinstance(disps, dict) and mid in disps:
+                return True
+            g_entry = cursors.get("_global")
+            g_disps = g_entry.get("dispositions") if isinstance(g_entry, dict) else None
+            return isinstance(g_disps, dict) and mid in g_disps
+
+    def _record_disp(mid: str, created_ms: int, disp: str, *, persist: bool = False) -> None:
+        if not mid or not isinstance(cursors, dict):
+            return
+        changed = False
+        with lock_cm():
+            entry = _chat_catchup_entry(cursors, chat_id)
+            disps = entry.get("dispositions")
+            if not isinstance(disps, dict):
+                disps = {}
+                entry["dispositions"] = disps
+            new_rec = {"at": int(created_ms), "d": str(disp)}
+            if disps.get(mid) != new_rec:
+                disps[mid] = new_rec
+                changed = True
+        if persist and changed and callable(persist_fn):
+            persist_fn()
+
+    count = 0
+    pages = 0
+    restarted_expired = False
+    eff_max = max(1, int(max_pages))
+    while pages < eff_max:
+        params = {
+            "container_id_type": "chat",
+            "container_id": chat_id,
+            "start_time": str(start_time),
+            "end_time": str(end_time),
+            "sort_type": "ByCreateTimeAsc",
+            "page_size": int(page_size),
+        }
+        if token:
+            params["page_token"] = token
+        ok, data, err = api_call(params)
+        if not ok or not isinstance(data, dict):
+            if token and not restarted_expired and _is_expired_page_token_error(err):
+                restarted_expired = True
+                if callable(log_fn):
+                    log_fn(f"catch-up {chat_id}: saved page_token rejected ({err}); restarting same interval")
+                token = None
+                seen_tokens = set()
+                continue
+            _commit_cursor(True, token, seen_tokens)
+            return CatchUpResult(count, complete=False, stopped=False, through_ms=None,
+                                 pages=pages, error=str(err or "invalid_response"))
+        pages += 1
+        items = data.get("items")
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            _commit_cursor(True, token, seen_tokens)
+            return CatchUpResult(count, complete=False, stopped=False, through_ms=None,
+                                 pages=pages, error="invalid_items")
+        for item in items:
+            mid = item.get("message_id") if isinstance(item, dict) else None
+            if isinstance(mid, str) and _already_decided(mid):
+                continue
+            try:
+                created_ms = int((item.get("create_time") if isinstance(item, dict) else None) or int(now_sec * 1000))
+            except (TypeError, ValueError):
+                created_ms = int(now_sec * 1000)
+
+            def _mark(disp: str, *, persist: bool = False, _mid=mid, _at=created_ms) -> None:
+                if isinstance(_mid, str) and _mid:
+                    _record_disp(_mid, _at, disp, persist=persist)
+
+            try:
+                outcome = on_item(item, _mark)
+            except TypeError:
+                outcome = on_item(item)
+            if outcome == "stop":
+                _commit_cursor(True, token, seen_tokens)
+                return CatchUpResult(count, complete=False, stopped=True, through_ms=None, pages=pages)
+            if outcome == "handled":
+                count += 1
+        has_more = bool(data.get("has_more"))
+        if not has_more:
+            through_sec = min(float(now_sec), float(end_time - 1))
+            _commit_cursor(False, None, (), last_through=through_sec)
+            return CatchUpResult(count, complete=True, stopped=False,
+                                 through_ms=max(0, int(through_sec * 1000)), pages=pages)
+        next_token = data.get("page_token")
+        if (not isinstance(next_token, str) or not next_token.strip()
+                or next_token == token or next_token in seen_tokens):
+            _commit_cursor(True, token, seen_tokens)
+            return CatchUpResult(count, complete=False, stopped=False, through_ms=None,
+                                 pages=pages, error="invalid_page_token")
+        seen_tokens.add(next_token)
+        token = next_token
+        _commit_cursor(True, token, seen_tokens)
+
+    # Reached page cap while has_more is still True: preserve cursor so next pass continues at next page.
+    _commit_cursor(True, token, seen_tokens)
+    return CatchUpResult(count, complete=False, stopped=False, through_ms=None,
+                         pages=pages, error="page_cap_reached")
+
+
+def merge_catchup_results(results, fallback_ms: int) -> CatchUpResult:
+    """Combine DM and group catch-up results into one completeness + minimum-watermark outcome."""
+    total_count = 0
+    total_pages = 0
+    all_complete = True
+    stopped = False
+    min_through = None
+    first_error = ""
+    for r in results:
+        if r is None:
+            continue
+        if isinstance(r, CatchUpResult):
+            total_count += r.count
+            total_pages += r.pages
+            if r.stopped:
+                stopped = True
+            if not r.complete:
+                all_complete = False
+                if not first_error:
+                    first_error = r.error
+            elif r.through_ms is not None:
+                min_through = r.through_ms if min_through is None else min(min_through, r.through_ms)
+        elif isinstance(r, int) and not isinstance(r, bool):
+            total_count += r
+    through = (min_through if min_through is not None else fallback_ms) if (all_complete and not stopped) else None
+    return CatchUpResult(total_count, complete=(all_complete and not stopped), stopped=stopped,
+                         through_ms=through, pages=total_pages, error=first_error)

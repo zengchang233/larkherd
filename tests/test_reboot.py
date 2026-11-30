@@ -6,6 +6,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,6 +16,7 @@ sys.path.insert(0, str(HERE))
 
 import groups  # noqa: E402
 from herdr_adapter import AdapterError  # noqa: E402
+import platforms  # noqa: E402
 import test_layer2 as L2  # noqa: E402  (module import: its TestCase classes are not collected twice)
 
 
@@ -306,8 +308,30 @@ class HerdrDownTests(ResumeBase):
         self.tick()
         told = [t for t in self.dms() if "没在运行" in t]
         self.assertEqual(len(told), 1)
-        self.assertIn("launchctl kickstart", told[0])
+        expected_hint = "launchctl kickstart" if platforms.current() == "mac" else "boot.sh"
+        self.assertIn(expected_hint, told[0])
         self.assertIn("主动停的", told[0])
+
+    def test_herdr_down_hint_on_simulated_linux(self):
+        with patch.object(platforms, "current", return_value="linux"):
+            self.prep()
+            self.gm.sync(force=True)
+            for _ in range(4):
+                self.tick()
+            told_linux = [t for t in self.dms() if "没在运行" in t]
+            self.assertEqual(len(told_linux), 1)
+            self.assertIn("boot.sh", told_linux[0])
+            self.assertNotIn("launchctl", told_linux[0])
+
+    def test_herdr_down_hint_on_simulated_mac(self):
+        with patch.object(platforms, "current", return_value="mac"):
+            self.prep()
+            self.gm.sync(force=True)
+            for _ in range(4):
+                self.tick()
+            told_mac = [t for t in self.dms() if "没在运行" in t]
+            self.assertEqual(len(told_mac), 1)
+            self.assertIn("launchctl kickstart", told_mac[0])
 
     def test_a_long_gap_with_one_failure_is_not_an_outage(self):
         self.prep()

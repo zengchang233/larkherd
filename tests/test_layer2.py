@@ -529,12 +529,14 @@ class FakeAdapter:
         self.prompts.append(text)
         return {}
 
-    def send_keys(self, b, keys, *, human):
+    def send_keys(self, b, keys, *, human, require_blocked=False, expected_menu=None):
         if human is not True:
             raise AdapterError("human_input_required")
+        self.last_expected_menu = expected_menu
         self.keys.append(list(keys))
 
-    def type_text(self, b, text, *, human):
+    def type_text(self, b, text, *, human, expected_menu=None):
+        self.last_expected_menu = expected_menu
         self.typed.append(text)
 
     def read(self, b, lines=45):

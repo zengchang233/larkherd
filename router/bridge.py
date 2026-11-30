@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -162,8 +163,10 @@ def is_api_net_error(reply: str) -> bool:
 class Runner:
     """One front desk turn at a time (claude or agy, frontdesk_engine.py); /status and /cancel act on the running one."""
 
-    def __init__(self, state: dict):
+    def __init__(self, state: dict, *, state_lock: threading.RLock = None, save_fn=None):
         self.state = state
+        self.state_lock = state_lock if state_lock is not None else threading.RLock()
+        self._save_locked_fn = save_fn
         self.lock = threading.Lock()
         self.proc = None
         self.started = None
@@ -183,6 +186,43 @@ class Runner:
         self._idle_ev.set()
         self._last_cleanup_ok = True
 
+    def _save_state_locked(self) -> None:
+        """Persist state while self.state_lock is already held (never called while holding self.lock)."""
+        if self._save_locked_fn is not None:
+            self._save_locked_fn()
+        else:
+            save_state(self.state)
+
+    def _session_gen_of_locked(self, kind: str) -> int:
+        gens = self.state.get("session_gen")
+        if isinstance(gens, dict):
+            try:
+                return int(gens.get(kind) or 0)
+            except (TypeError, ValueError):
+                return 0
+        return 0
+
+    def _fresh_gen_locked(self) -> int:
+        try:
+            return int(self.state.get("fresh_gen") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def new_session(self) -> str:
+        """Reset the current engine's session and advance its session generation so in-flight turns cannot clobber it."""
+        with self.state_lock:
+            kind = fde.current_kind(self.state, FRONTDESK_KIND)
+            self.state[fde.STATE_KEY[kind]] = None
+            self.state["fresh_next"] = True
+            gens = self.state.get("session_gen")
+            if not isinstance(gens, dict):
+                gens = {}
+                self.state["session_gen"] = gens
+            gens[kind] = self._session_gen_of_locked(kind) + 1
+            self.state["fresh_gen"] = self._fresh_gen_locked() + 1
+            self._save_state_locked()
+            return kind
+
     def _is_gen_cancelled_locked(self, gen: int) -> bool:
         return self._closed or (gen in self._cancelled_gens) or (self._active_gen != gen)
 
@@ -199,7 +239,8 @@ class Runner:
         return self.turn.last_tool if self.turn else ""
 
     def current_kind(self) -> str:
-        return fde.current_kind(self.state, FRONTDESK_KIND)
+        with self.state_lock:
+            return fde.current_kind(self.state, FRONTDESK_KIND)
 
     def engine(self, kind: str = None):
         memory = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(WORKDIR)) / "memory"
@@ -213,16 +254,22 @@ class Runner:
 
     def status(self, queued: int) -> str:
         with self.lock:
-            if not self.proc and not self._launching:
-                kind = self.current_kind()
-                sid = fde.session_of(self.state, kind)
-                return f"空闲。排队 {queued} 条。前台：{fde.LABEL[kind]}。会话：{sid or '（下一条开新会话）'}"
-            mins = (time.time() - (self.started or time.time())) / 60
-            cur_kind = self.kind or self.current_kind()
-            nxt = self.current_kind()
-            switch = f"（这一轮做完后换成 {fde.LABEL[nxt]}）" if nxt != cur_kind else ""
-            return (f"正在处理（{mins:.0f} 分钟，{fde.LABEL[cur_kind]}{switch}）：{common.redact(self.prompt_preview)}\n"
-                    f"最近动作：{common.redact(self.last_tool) or '—'}\n最近说的：{common.redact(self.last_text)[-300:] or '—'}\n排队 {queued} 条。")
+            busy = bool(self.proc or self._launching)
+            started = self.started
+            cur_kind = self.kind
+            preview = self.prompt_preview
+            last_tool = self.last_tool
+            last_text = self.last_text
+        with self.state_lock:
+            nxt = fde.current_kind(self.state, FRONTDESK_KIND)
+            sid = fde.session_of(self.state, nxt)
+        if not busy:
+            return f"空闲。排队 {queued} 条。前台：{fde.LABEL[nxt]}。会话：{sid or '（下一条开新会话）'}"
+        mins = (time.time() - (started or time.time())) / 60
+        cur_kind = cur_kind or nxt
+        switch = f"（这一轮做完后换成 {fde.LABEL[nxt]}）" if nxt != cur_kind else ""
+        return (f"正在处理（{mins:.0f} 分钟，{fde.LABEL[cur_kind]}{switch}）：{common.redact(preview)}\n"
+                f"最近动作：{common.redact(last_tool) or '—'}\n最近说的：{common.redact(last_text)[-300:] or '—'}\n排队 {queued} 条。")
 
     def cancel(self) -> bool:
         with self.lock:
@@ -258,10 +305,16 @@ class Runner:
         return True
 
     def request(self, text: str) -> dict:
-        return self.engine().build_request(text, self.state)
+        with self.state_lock:
+            kind = fde.current_kind(self.state, FRONTDESK_KIND)
+            snap = dict(self.state)
+        return self.engine(kind).build_request(text, snap)
 
     def command(self, text: str) -> list:
-        return self.engine().command(text, self.state)
+        with self.state_lock:
+            kind = fde.current_kind(self.state, FRONTDESK_KIND)
+            snap = dict(self.state)
+        return self.engine(kind).command(text, snap)
 
     @classmethod
     def _drain_stderr(cls, stream, errlog: Path, tail_box: list, *, line_max: int = 16384, overlap: int = 2048,
@@ -272,6 +325,11 @@ class Runner:
         return Path(HERE) / "server_frontdesk_exec.py"
 
     def run(self, text: str, _retried: bool = False) -> str:
+        with self.state_lock:
+            kind = fde.current_kind(self.state, FRONTDESK_KIND)  # frozen for this entire turn (including one agy retry)
+            state_snap = dict(self.state)
+            start_sgen = self._session_gen_of_locked(kind)
+            start_fgen = self._fresh_gen_locked()
         with self.lock:
             if self._closed:
                 self.cancelled = True
@@ -284,8 +342,6 @@ class Runner:
             self.prompt_preview = common.redact(text)[:80]
             self.started = time.time()
             self._idle_ev.clear()
-            kind = self.current_kind()  # frozen for this entire turn (including one agy retry)
-            state_snap = dict(self.state)
             self.kind = kind
 
         try:
@@ -354,14 +410,23 @@ class Runner:
                             continue
                         saw_engine_event = True
                         if was_fresh and not fresh_cleared:
-                            self.state["fresh_next"] = False
+                            with self.state_lock:
+                                if self._fresh_gen_locked() == start_fgen and self.state.get("fresh_next"):
+                                    self.state["fresh_next"] = False
+                                    self._save_state_locked()
                             fresh_cleared = True
                         with self.lock:
                             eng.on_event(ev, turn)
-                        if turn.session_id and turn.session_id != self.state.get(key):
-                            self.state[key] = turn.session_id
-                            save_state(self.state)
-                            log(f"{kind} session -> {turn.session_id}")
+                        if turn.session_id:
+                            updated_sid = False
+                            with self.state_lock:
+                                if (self._session_gen_of_locked(kind) == start_sgen
+                                        and turn.session_id != self.state.get(key)):
+                                    self.state[key] = turn.session_id
+                                    self._save_state_locked()
+                                    updated_sid = True
+                            if updated_sid:
+                                log(f"{kind} session -> {turn.session_id}")
                     if not self._is_gen_cancelled(gen):
                         proc.wait()
                         normal_exit = True
@@ -398,7 +463,11 @@ class Runner:
                     not saw_engine_event and (proc.returncode == 125 or bool(write_err_box))
                 )
                 if was_fresh and not fresh_cleared and not rejected_before_launch:
-                    self.state["fresh_next"] = False
+                    with self.state_lock:
+                        if self._fresh_gen_locked() == start_fgen and self.state.get("fresh_next"):
+                            self.state["fresh_next"] = False
+                            self._save_state_locked()
+                    fresh_cleared = True
                 if not bad and write_err_box:
                     bad = write_err_box[0]
                 err_tail = f"（{bad}）" if bad else (err_tail_box[-1] if (turn.result is None and err_tail_box) else "")
@@ -437,8 +506,13 @@ def poll_injected(enabled_flag, accept_fn, put_fn, log_fn=log, pending_fn=None) 
         return 0
     queued = 0
     for ev in (pending_fn or inject.pending)():
-        if accept_fn(ev.get("message_id")):
-            log_fn(f"injected test event {ev.get('message_id')} ({ev.get('message_type')}) into {ev.get('chat_id')}")
+        mid = ev.get("message_id")
+        try:
+            ok = accept_fn(mid, chat_id=ev.get("chat_id"), create_ms=common.event_create_ms(ev))
+        except TypeError:
+            ok = accept_fn(mid)
+        if ok:
+            log_fn(f"injected test event {mid} ({ev.get('message_type')}) into {ev.get('chat_id')}")
             put_fn(ev)
             queued += 1
     return queued
@@ -470,9 +544,230 @@ def build_groups(stop: threading.Event):
     return gm
 
 
+def _run_consumer_cycle(cmd, env, err_log_path: Path, stop_ev: threading.Event, on_line, *,
+                        popen_fn=subprocess.Popen, consumer_lock: threading.Lock = None,
+                        consumer_box: dict = None, on_started=None):
+    """Run one consumer process cycle and guarantee both stderr log and stdout pipe FDs are closed on every exit."""
+    proc = None
+    with common.open_private_append(err_log_path) as err_fh:
+        proc = popen_fn(
+            cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=err_fh, text=True, start_new_session=True,
+        )
+    if consumer_box is not None:
+        if consumer_lock is not None:
+            with consumer_lock:
+                consumer_box["proc"] = proc
+                already_stopped = stop_ev.is_set()
+        else:
+            consumer_box["proc"] = proc
+            already_stopped = stop_ev.is_set()
+        if already_stopped and proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+    if callable(on_started):
+        on_started(proc)
+    rc = None
+    try:
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
+            for line in stdout:
+                if stop_ev.is_set():
+                    break
+                if on_line(line) is False:
+                    break
+        if not stop_ev.is_set():
+            rc = proc.wait()
+        elif proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                rc = proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    rc = proc.wait(timeout=2)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+    finally:
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None and hasattr(stream, "close"):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        if consumer_box is not None:
+            if consumer_lock is not None:
+                with consumer_lock:
+                    if consumer_box.get("proc") is proc:
+                        consumer_box["proc"] = None
+            elif consumer_box.get("proc") is proc:
+                consumer_box["proc"] = None
+    return rc
+
+
+def _render_dm_item(item) -> str:
+    try:
+        c = json.loads((item.get("body") or {}).get("content") or "{}")
+    except ValueError:
+        return ""
+    if item.get("msg_type") == "text":
+        return c.get("text") or ""
+    if item.get("msg_type") == "post":
+        parts = [c.get("title") or ""] + [e.get("text") or "" for para in c.get("content") or [] for e in para or []]
+        return "\n".join(x for x in parts if x)
+    return ""
+
+
+def admit_live_message(
+    state: dict,
+    chat_id: Optional[str],
+    mid: Optional[str],
+    *,
+    create_ms: Optional[int] = None,
+    state_lock=None,
+    save_fn=None,
+    now_sec: Optional[float] = None,
+) -> bool:
+    """Admit a live or caught-up message into the shared durable disposition ledger before any side effect."""
+    lock_cm = (lambda: state_lock) if state_lock is not None else common.nullcontext
+    with lock_cm():
+        if not isinstance(state.get("catchup"), dict):
+            state["catchup"] = {}
+        seen = state.get("seen")
+        if not isinstance(seen, list):
+            seen = []
+            state["seen"] = seen
+        return common.claim_message_disposition(
+            state["catchup"],
+            chat_id,
+            mid,
+            create_ms=create_ms,
+            disposition="uncertain",
+            state_lock=None,
+            persist_fn=save_fn,
+            seen=seen,
+            now_sec=now_sec,
+            state_dict=state,
+        )
+
+
+def finish_live_message(
+    state: dict,
+    chat_id: Optional[str],
+    mid: Optional[str],
+    *,
+    create_ms: Optional[int] = None,
+    state_lock=None,
+    save_fn=None,
+    now_sec: Optional[float] = None,
+) -> None:
+    """Mark a live message `'done'` in the shared durable disposition ledger after dispatch."""
+    lock_cm = (lambda: state_lock) if state_lock is not None else common.nullcontext
+    with lock_cm():
+        if not isinstance(state.get("catchup"), dict):
+            state["catchup"] = {}
+        common.finish_message_disposition(
+            state["catchup"],
+            chat_id,
+            mid,
+            create_ms=create_ms,
+            disposition="done",
+            state_lock=None,
+            persist_fn=save_fn,
+            now_sec=now_sec,
+        )
+
+
+def _catch_up_dm_chat(chat_id: str, since, *, owner: str, accept_fn, handle_fn, cursors: dict,
+                      api_fn=None, clock=time.time, log_fn=log,
+                      max_pages: int = common.MAX_CATCHUP_PAGES,
+                      state_lock=None, persist_fn=None,
+                      shared_floor_sec: Optional[float] = None) -> common.CatchUpResult:
+    """Paginated DM catch-up for one chat; preserves cursors and dispositions on error, cap, or overlap."""
+    if not chat_id or not since:
+        now_ms = int(clock() * 1000)
+        return common.CatchUpResult(0, complete=True, stopped=False, through_ms=now_ms, pages=0)
+    api = api_fn or common.api
+    sweep_start = float(clock())
+    now_ms = int(sweep_start * 1000)
+
+    def _on_item(item, mark=None):
+        mid = item.get("message_id")
+        if (item.get("sender") or {}).get("id") != owner or item.get("deleted") or not mid:
+            return "skipped"
+        created = int(item.get("create_time") or now_ms)
+        if now_ms - created > 24 * 3600 * 1000:
+            log_fn(f"caught up {mid} but older than 24h: not executed")
+            return "skipped"
+        try:
+            accepted = accept_fn(mid, chat_id=chat_id, create_ms=created)
+        except TypeError:
+            accepted = accept_fn(mid)
+        if not accepted:
+            if callable(mark):
+                mark("seen")
+            return "skipped"
+        if callable(mark):
+            mark("uncertain", persist=True)
+        log_fn(f"caught up {mid}")
+        stamp = time.strftime("%H:%M", time.localtime(created / 1000))
+        keep_running = handle_fn(
+            mid,
+            item.get("msg_type"),
+            _render_dm_item(item),
+            prefix=f"补收：你 {stamp} 发的这条。",
+            parent=item.get("parent_id"),
+            caught_up=True,
+        )
+        if callable(mark):
+            mark("done")
+        if keep_running is False:
+            return "stop"
+        return "handled"
+
+    res = common.paginate_chat_messages(
+        chat_id,
+        float(since),
+        now_sec=sweep_start,
+        api_call=lambda p: api("GET", "/open-apis/im/v1/messages", params=p, timeout=60),
+        on_item=_on_item,
+        cursors=cursors,
+        max_pages=max_pages,
+        log_fn=log_fn,
+        state_lock=state_lock,
+        persist_fn=persist_fn,
+        shared_floor_sec=shared_floor_sec,
+    )
+    if not res.complete and not res.stopped:
+        log_fn(f"catch-up incomplete ({res.error})")
+    return res
+
+
 def main() -> None:
     state = load_state()
-    runner = Runner(state)
+    state_lock = threading.RLock()
+
+    def _save_state_locked() -> None:
+        save_state(state)
+
+    runner = Runner(state, state_lock=state_lock, save_fn=_save_state_locked)
     work: "queue.Queue[dict]" = queue.Queue()
     group_work: "queue.Queue[dict]" = queue.Queue()
     stop = threading.Event()
@@ -526,34 +821,44 @@ def main() -> None:
         bus_was_running = any(a.get("app_id") == APP_ID and a.get("running") for a in json.loads(status.stdout).get("apps", []))
     except ValueError:
         bus_was_running = True  # unknown: never stop a bus we may not own
-    seen = list(state.get("seen") or [])
-    seen_lock = threading.Lock()
+    with state_lock:
+        seen = list(state.get("seen") or [])
     backoff = 10
-    consumer = None
+    consumer_lock = threading.Lock()
+    consumer_box = {"proc": None}
 
     def stop_consumer():
         """lark-cli is an npm wrapper (node run.js -> lark-cli binary): signal the whole process group, or the
         binary survives the wrapper, keeps our stdout pipe open and the main loop never returns."""
-        if consumer and consumer.poll() is None:
+        with consumer_lock:
+            proc = consumer_box.get("proc")
+        if proc and proc.poll() is None:
             try:
-                os.killpg(consumer.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                consumer.terminate()
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
 
     def shutdown(*_):
         stop.set()
         stop_consumer()
     signal.signal(signal.SIGTERM, shutdown)
 
-    def accept(mid):
+    def accept(mid, *, chat_id=None, create_ms=None):
         nonlocal seen
-        with seen_lock:
-            if not mid or mid in seen:
-                return False
-            seen = (seen + [mid])[-2000:]
-            state["seen"] = seen
-            save_state(state)
-            return True
+        with state_lock:
+            ok = admit_live_message(
+                state,
+                chat_id,
+                mid,
+                create_ms=create_ms,
+                state_lock=state_lock,
+                save_fn=_save_state_locked,
+            )
+            seen = list(state.get("seen") or [])
+            return ok
 
     def enqueue(text, mid, prefix=""):
         pending = work.qsize() + (1 if runner.proc else 0)
@@ -578,7 +883,7 @@ def main() -> None:
                                      send, log=log)
     dm_quotes = quoted.DmQuotes(send, log=log)
 
-    def handle(mid, mtype, text, prefix="", parent=None):
+    def handle(mid, mtype, text, prefix="", parent=None, *, caught_up=False):
         """One accepted private message from the user (live, or caught up). False after /stop. `parent` is the message
         it quotes (a reply): it goes to the front desk with the text (quoted.py)."""
         log(f"message {mid} ({mtype}): {common.redact(text)[:60]!r}")
@@ -590,6 +895,11 @@ def main() -> None:
             log(f"menu {raw!r} -> {menu[0]} {menu[1]}".rstrip())
             head, arg = menu
             cmd = head if not arg else cmd
+        if caught_up and mtype in (None, "text", "post"):
+            refusal = rules.dm_catchup_refusal(head, arg, raw)
+            if refusal:
+                send(prefix + refusal)
+                return True
         if mtype == "audio":
             threading.Thread(target=handle_voice, args=(mid, prefix), daemon=True).start()
         elif mtype == "image":
@@ -610,17 +920,17 @@ def main() -> None:
         elif cmd == "/cancel":
             send(prefix + ("正在取消当前任务。" if runner.cancel() else "现在没有在跑的任务。"))
         elif cmd == "/new":
-            kind = runner.current_kind()
-            state[fde.STATE_KEY[kind]] = None
-            state["fresh_next"] = True
-            save_state(state)
+            kind = runner.new_session()
             send_fd(prefix + f"好，下一条消息开一个新的 {fde.LABEL[kind]} 会话（不带之前的上下文；另一个引擎的会话不动）。",
                     kind)
         elif head.lower() == "/frontdesk":
-            reply, new = fde.switch_text(state, arg, busy=bool(runner.proc) or not work.empty(), default=FRONTDESK_KIND)
+            busy = bool(runner.proc) or not work.empty()
+            with state_lock:
+                reply, new = fde.switch_text(state, arg, busy=busy, default=FRONTDESK_KIND)
+                if new:
+                    state["frontdesk_kind"] = new
+                    _save_state_locked()
             if new:
-                state["frontdesk_kind"] = new
-                save_state(state)
                 log(f"front desk engine -> {new} (from the user)")
             send_fd(prefix + reply, new or runner.current_kind(), note="前台已切换" if new else "当前前台")
         elif cmd == "/groups":
@@ -651,59 +961,71 @@ def main() -> None:
             enqueue(dm_quotes.context(body, parent), mid, prefix=prefix)
         return True
 
-    def render(item):
-        try:
-            c = json.loads((item.get("body") or {}).get("content") or "{}")
-        except ValueError:
-            return ""
-        if item.get("msg_type") == "text":
-            return c.get("text") or ""
-        if item.get("msg_type") == "post":
-            parts = [c.get("title") or ""] + [e.get("text") or "" for para in c.get("content") or [] for e in para or []]
-            return "\n".join(x for x in parts if x)
-        return ""
+    with state_lock:
+        if not isinstance(state.get("catchup"), dict):
+            state["catchup"] = {}
+        dm_catchup_cursors = state["catchup"]
 
-    def catch_up_dm(since):
+    def _persist_catchup() -> None:
+        with state_lock:
+            _save_state_locked()
+
+    if gm and hasattr(gm, "set_catchup_state"):
+        gm.set_catchup_state(dm_catchup_cursors, state_lock=state_lock, persist_fn=_persist_catchup)
+
+    def _shared_catchup_floor(since) -> Optional[float]:
+        with state_lock:
+            cands = []
+            if since is not None:
+                cands.append(float(since))
+            if state.get("catchup_pending_since") is not None:
+                cands.append(float(state["catchup_pending_since"]))
+            if state.get("catchup_floor") is not None:
+                cands.append(float(state["catchup_floor"]))
+            return min(cands) if cands else None
+
+    def catch_up_dm(since, *, shared_floor: Optional[float] = None) -> common.CatchUpResult:
         """Private messages sent while the bridge was down or asleep; looks 30 minutes further back."""
-        chat = state.get("p2p_chat_id")
-        if not chat or not since:
-            return True
-        params = {"container_id_type": "chat", "container_id": chat, "start_time": str(int(since) - 30 * 60),
-                  "sort_type": "ByCreateTimeAsc", "page_size": 50}
-        ok, data, err = common.api("GET", "/open-apis/im/v1/messages", params=params, timeout=60)
-        if not ok:
-            log(f"catch-up failed: {err}")
-            return True
-        now_ms = int(time.time() * 1000)
-        for item in (data or {}).get("items") or []:
-            mid = item.get("message_id")
-            if (item.get("sender") or {}).get("id") != USER_OPEN_ID or item.get("deleted") or not accept(mid):
-                continue
-            created = int(item.get("create_time") or now_ms)
-            if now_ms - created > 24 * 3600 * 1000:
-                log(f"caught up {mid} but older than 24h: not executed")
-                continue
-            log(f"caught up {mid}")
-            stamp = time.strftime("%H:%M", time.localtime(created / 1000))
-            if not handle(mid, item.get("msg_type"), render(item), prefix=f"补收：你 {stamp} 发的这条。",
-                          parent=item.get("parent_id")):
-                return False
-        return True
+        with state_lock:
+            chat = state.get("p2p_chat_id")
+        eff_floor = shared_floor if shared_floor is not None else _shared_catchup_floor(since)
+        return _catch_up_dm_chat(chat, since, owner=USER_OPEN_ID, accept_fn=accept, handle_fn=handle,
+                                 cursors=dm_catchup_cursors, log_fn=log,
+                                 state_lock=state_lock, persist_fn=_persist_catchup,
+                                 shared_floor_sec=eff_floor)
 
-    def catch_up_all(since):
-        if not catch_up_dm(since):
+    def catch_up_all(since) -> common.CatchUpResult:
+        sweep_ms = int(time.time() * 1000)
+        eff_floor = _shared_catchup_floor(since)
+        dm_res = catch_up_dm(since, shared_floor=eff_floor)
+        if dm_res.stopped:
             stop.set()
-            return
-        if gm:
+            return dm_res
+        results = [dm_res]
+        if gm and since:
             try:
-                gm.catch_up(int(since * 1000), accept)
+                results.append(gm.catch_up(int(since * 1000), accept, shared_floor_sec=eff_floor))
             except Exception as exc:
                 log(f"group catch-up error: {exc!r}")
+                results.append(common.CatchUpResult(0, complete=False, error=type(exc).__name__))
+        return common.merge_catchup_results(results, sweep_ms)
 
-    def maintenance():
+    def _commit_catchup_complete(new_floor_sec: float) -> None:
+        with state_lock:
+            state.pop("catchup_pending_since", None)
+            prev_floor = state.get("catchup_floor")
+            eff = float(new_floor_sec)
+            if isinstance(prev_floor, (int, float)) and not isinstance(prev_floor, bool):
+                eff = max(eff, float(prev_floor))
+            state["catchup_floor"] = eff
+            common.prune_catchup_store(dm_catchup_cursors, shared_floor_sec=eff, state_lock=None, persist_fn=None)
+            _save_state_locked()
+
+    def maintenance(initial_last_catch=None, initial_pending=False):
         """Outbox resend, periodic catch-up, wake-from-sleep detection."""
         last_wall, last_mono = time.time(), time.monotonic()
-        last_catch = time.time()
+        last_catch = time.time() if initial_last_catch is None else float(initial_last_catch)
+        has_pending = bool(initial_pending)
         while not stop.wait(15):
             wall, mono = time.time(), time.monotonic()
             slept = (wall - last_wall) - (mono - last_mono) > 120
@@ -713,11 +1035,19 @@ def main() -> None:
                     n = common.flush_outbox()
                     if n:
                         log(f"outbox: resent {n}")
-                if slept or wall - last_catch >= CATCHUP_EVERY:
+                if slept or has_pending or wall - last_catch >= CATCHUP_EVERY:
                     if slept:
                         log("woke from sleep: catching up")
-                    catch_up_all(last_catch)
-                    last_catch = wall
+                    cres = catch_up_all(last_catch)
+                    if cres is None or cres.complete:
+                        last_catch = (cres.through_ms / 1000.0) if (cres is not None and cres.through_ms is not None) else wall
+                        has_pending = False
+                        _commit_catchup_complete(last_catch)
+                    else:
+                        has_pending = True
+                        with state_lock:
+                            state["catchup_pending_since"] = float(last_catch)
+                            _save_state_locked()
             except Exception as exc:
                 log(f"maintenance error: {exc!r}")
 
@@ -743,6 +1073,13 @@ def main() -> None:
             try:
                 if not gm.handle(ev):
                     log(f"ignored group event in unknown chat (sender_type={ev.get('sender_type')})")
+                mid = ev.get("message_id") or ev.get("id")
+                if mid:
+                    finish_live_message(
+                        state, ev.get("chat_id"), mid,
+                        create_ms=common.event_create_ms(ev),
+                        state_lock=state_lock, save_fn=_save_state_locked,
+                    )
             except Exception as exc:
                 log(f"group handle error: {exc!r}")
 
@@ -754,51 +1091,89 @@ def main() -> None:
             gm.sync(force=True)  # bind live sessions first, or caught-up group messages find no terminal
         except Exception as exc:
             log(f"initial group sync error: {exc!r}")
-    catch_up_all(state.get("last_down"))
-    threading.Thread(target=maintenance, daemon=True).start()
+    with state_lock:
+        last_down = state.get("last_down")
+        pending_prev = state.get("catchup_pending_since")
+    if last_down and pending_prev:
+        startup_since = min(float(last_down), float(pending_prev))
+    else:
+        startup_since = pending_prev if pending_prev is not None else last_down
+    startup_res = catch_up_all(startup_since)
+    startup_pending = bool(startup_since and startup_res is not None and not startup_res.complete)
+    if startup_pending:
+        initial_last_catch = float(startup_since)
+        with state_lock:
+            state["catchup_pending_since"] = initial_last_catch
+            _save_state_locked()
+    else:
+        if startup_res is not None and startup_res.through_ms is not None:
+            initial_last_catch = startup_res.through_ms / 1000.0
+        else:
+            initial_last_catch = time.time()
+        _commit_catchup_complete(initial_last_catch)
+    threading.Thread(target=maintenance, args=(initial_last_catch, startup_pending), daemon=True).start()
     if gm:
         threading.Thread(target=group_loop, daemon=True).start()
         threading.Thread(target=group_worker, daemon=True).start()
-    while not stop.is_set():
-        # An unbounded consume exits on stdin EOF; a bounded one (--timeout) does not, and the loop restarts it.
-        with common.open_private_append(HERE / "consumer_stderr.log") as err_fh:
-            consumer = subprocess.Popen([CLI, "--profile", PROFILE, "event", "consume", "im.message.receive_v1", "--as", "bot",
-                                         "--quiet", "--timeout", "6h"], env=lark_env(), stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=err_fh, text=True,
-                                        start_new_session=True)
+
+    def _on_consumer_started(proc):
         try:
-            service.record_group(CONSUMER_RECORD, consumer.pid)
+            service.record_group(CONSUMER_RECORD, proc.pid)
         except Exception as exc:
             log(f"consumer record failed: {exc!r}")
-        log(f"consumer started (pid {consumer.pid})")
+        log(f"consumer started (pid {proc.pid})")
+
+    def _on_consumer_line(line):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return True
+        if stop.is_set():  # shutting down: leave the rest to the next start's catch-up
+            return False
+        mid = ev.get("message_id") or ev.get("id")
+        ev_ms = common.event_create_ms(ev)
+        if ev.get("chat_type") == "group":
+            if gm and accept(mid, chat_id=ev.get("chat_id"), create_ms=ev_ms):
+                group_work.put(ev)
+            elif not gm:
+                log("ignored group event: groups disabled")
+            return True
+        if ev.get("chat_type") != "p2p" or ev.get("sender_id") != USER_OPEN_ID:
+            log(f"ignored event: chat_type={ev.get('chat_type')} sender_type={ev.get('sender_type')}")
+            return True
+        ev_chat = ev.get("chat_id")
+        if ev_chat:
+            with state_lock:
+                if state.get("p2p_chat_id") != ev_chat:
+                    state["p2p_chat_id"] = ev_chat
+                    _save_state_locked()
+        else:
+            with state_lock:
+                ev_chat = state.get("p2p_chat_id")
+        if not accept(mid, chat_id=ev_chat, create_ms=ev_ms):
+            return True
+        keep = handle(mid, ev.get("message_type"), (ev.get("content") or "").strip(), parent=ev.get("reply_to"))
+        finish_live_message(state, ev_chat, mid, create_ms=ev_ms, state_lock=state_lock, save_fn=_save_state_locked)
+        if not keep:
+            return False
+        return True
+
+    while not stop.is_set():
+        # An unbounded consume exits on stdin EOF; a bounded one (--timeout) does not, and the loop restarts it.
         started = time.time()
-        for line in consumer.stdout:
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            if stop.is_set():  # shutting down: leave the rest to the next start's catch-up
-                break
-            mid = ev.get("message_id") or ev.get("id")
-            if ev.get("chat_type") == "group":
-                if gm and accept(mid):
-                    group_work.put(ev)
-                elif not gm:
-                    log("ignored group event: groups disabled")
-                continue
-            if ev.get("chat_type") != "p2p" or ev.get("sender_id") != USER_OPEN_ID:
-                log(f"ignored event: chat_type={ev.get('chat_type')} sender_type={ev.get('sender_type')}")
-                continue
-            if ev.get("chat_id") and state.get("p2p_chat_id") != ev.get("chat_id"):
-                state["p2p_chat_id"] = ev["chat_id"]
-                save_state(state)
-            if not accept(mid):
-                continue
-            if not handle(mid, ev.get("message_type"), (ev.get("content") or "").strip(), parent=ev.get("reply_to")):
-                break
+        rc = _run_consumer_cycle(
+            [CLI, "--profile", PROFILE, "event", "consume", "im.message.receive_v1", "--as", "bot",
+             "--quiet", "--timeout", "6h"],
+            lark_env(),
+            HERE / "consumer_stderr.log",
+            stop,
+            _on_consumer_line,
+            consumer_lock=consumer_lock,
+            consumer_box=consumer_box,
+            on_started=_on_consumer_started,
+        )
         if stop.is_set():
             break
-        rc = consumer.wait()
         alive = time.time() - started
         backoff = 10 if alive > 600 else min(backoff * 2, 300)  # quick crash loops would hit the tenant-token 429
         log(f"consumer exited (code {rc}) after {alive:.0f}s; restarting in {backoff}s")
@@ -811,8 +1186,9 @@ def main() -> None:
     if not bus_was_running:
         subprocess.run([CLI, "--profile", PROFILE, "event", "stop", "--app-id", APP_ID, "--json"], env=lark_env(),
                        capture_output=True, text=True, timeout=30)
-    state["last_down"] = int(time.time())
-    save_state(state)
+    with state_lock:
+        state["last_down"] = int(time.time())
+        _save_state_locked()
     if gm:
         gm.save()
     log("bridge down")

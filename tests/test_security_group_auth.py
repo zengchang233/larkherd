@@ -138,8 +138,8 @@ class GroupAuthMatrixTests(unittest.TestCase):
         self.adapter.screen_text = "──────────\nAllow?\n❯ 1. Yes\n  2. Type something\n"
         orig_send_keys = self.adapter.send_keys
 
-        def flip_to_idle(b, keys, *, human):
-            orig_send_keys(b, keys, human=human)
+        def flip_to_idle(b, keys, *, human, **kw):
+            orig_send_keys(b, keys, human=human, **kw)
             self.adapter.status_value = "idle"
         self.adapter.send_keys = flip_to_idle
         self.gm.handle(L2.gev("/type custom", mid="om_race"))

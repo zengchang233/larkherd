@@ -26,7 +26,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -107,37 +107,94 @@ def claude(run=subprocess.run, binary=None) -> dict:
 # ---------------------------------------------------------------------------------------------------- codex
 def codex_from_rpc(popen=subprocess.Popen, binary="codex", timeout=TIMEOUT):
     p = popen([binary, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-              text=True, bufsize=1, env=_env(), cwd=tempfile.gettempdir())
+              bufsize=0, env=_env(), cwd=tempfile.gettempdir())
     try:
         def send(o):
-            p.stdin.write(json.dumps(o) + "\n")
-            p.stdin.flush()
-        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "quota", "title": "quota",
-                                                                        "version": "1"}}})
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            ready, _, _ = select.select([p.stdout], [], [], 1)
-            if not ready:
-                continue
-            line = p.stdout.readline()
-            if not line:
-                return None
+            payload = (json.dumps(o) + "\n").encode("utf-8")
             try:
-                m = json.loads(line)
+                p.stdin.write(payload)
+            except TypeError:
+                p.stdin.write(payload.decode("utf-8"))
+            p.stdin.flush()
+
+        def handle_line(raw_line):
+            text = raw_line.decode("utf-8", "replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)
+            try:
+                m = json.loads(text)
             except ValueError:
-                continue
+                return False, None
+            if not isinstance(m, dict):
+                return False, None
             if m.get("id") == 1:
                 send({"method": "initialized"})
                 send({"id": 2, "method": "account/rateLimits/read"})
             elif m.get("id") == 2:
-                return m.get("result")
-        return None
+                return True, m.get("result")
+            return False, None
+
+        send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "quota", "title": "quota",
+                                                                        "version": "1"}}})
+        deadline = time.monotonic() + timeout
+        stdout = p.stdout
+        fd = None
+        try:
+            cand = stdout.fileno()
+            if isinstance(cand, int) and cand >= 0:
+                fd = cand
+        except Exception:
+            fd = None
+
+        if fd is not None:
+            buf = bytearray()
+            while True:
+                # Drain any already-buffered complete lines BEFORE select() so multi-line chunks never stall.
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    line = bytes(buf[:nl])
+                    del buf[:nl + 1]
+                    done, res = handle_line(line)
+                    if done:
+                        return res
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                ready, _, _ = select.select([fd], [], [], min(1.0, rem))
+                if not ready:
+                    continue
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    if buf:
+                        done, res = handle_line(bytes(buf))
+                        if done:
+                            return res
+                    return None
+                buf.extend(chunk)
+        else:
+            while time.monotonic() < deadline:
+                line = stdout.readline()
+                if not line:
+                    return None
+                done, res = handle_line(line)
+                if done:
+                    return res
+            return None
     finally:
+        for stream in (getattr(p, "stdin", None), getattr(p, "stdout", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
         try:
             p.terminate()
             p.wait(timeout=5)
         except Exception:
-            p.kill()
+            try:
+                p.kill()
+            except Exception:
+                pass
 
 
 def codex_from_log(root: Path = None):

@@ -18,6 +18,7 @@ Both shared Relay and local Transport (Transport.run, deferred Transport.popen, 
 and local frontdesk launch) share one pure authorization validator before starting any child process.
 """
 import collections
+import contextlib
 import copy
 import datetime
 import errno
@@ -181,14 +182,9 @@ def read_json(path: Path):
 
 
 def touch(path: Path):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-            raise PermissionError("unsafe_touch_target")
-        os.fchmod(fd, 0o600)
-    finally:
-        os.close(fd)
+    """Atomically publish a zero-byte 0600 marker file so concurrent readers never observe an
+    in-place `fchmod` ctime change as a read race."""
+    write_atomic(path, b"")
 
 
 # ------------------------------------------------------------------ secure leader & heartbeat readers
@@ -329,18 +325,37 @@ class Gate:
             return out
 
     def state(self) -> dict:
-        st, cur, _ = sfx.secure_read_json(self.path, max_bytes=SECURITY_FILE_MAX_BYTES, check_parent_private=True)
+        try:
+            st, cur, _ = sfx.secure_read_json(self.path, max_bytes=SECURITY_FILE_MAX_BYTES, check_parent_private=True)
+        except OSError:
+            return {}
         return cur if st == "ok" and isinstance(cur, dict) else {}
 
     def paused(self):
-        return self.state().get("paused")
+        try:
+            st, cur, _ = sfx.secure_read_json(self.path, max_bytes=SECURITY_FILE_MAX_BYTES, check_parent_private=True)
+        except OSError:
+            return "gate_unreadable"
+        if st == "missing":
+            return None
+        if st != "ok" or not isinstance(cur, dict):
+            return "gate_unreadable"
+        return cur.get("paused")
 
-    def pause(self, kind, line) -> bool:
+    def pause_status(self, kind, line, *, started_at: float = None) -> str:
+        """Try to pause this gateway. Returns 'paused' | 'already_paused' | 'stale'."""
         def fn(cur):
+            cleared = cur.get("cleared")
+            if (started_at is not None and isinstance(cleared, (int, float))
+                    and not isinstance(cleared, bool) and float(started_at) <= float(cleared)):
+                return cur, "stale"
             if cur.get("paused"):
-                return cur, False
-            return dict(cur, paused=kind, line=str(line or "")[:600], noticed=False, since=time.time()), True
+                return cur, "already_paused"
+            return dict(cur, paused=kind, line=str(line or "")[:600], noticed=False, since=time.time()), "paused"
         return self._update(fn)
+
+    def pause(self, kind, line, *, started_at: float = None) -> bool:
+        return self.pause_status(kind, line, started_at=started_at) == "paused"
 
     def take_notice(self):
         def fn(cur):
@@ -352,9 +367,12 @@ class Gate:
 
     def clear(self) -> bool:
         def fn(cur):
-            if not cur.get("paused"):
-                return cur, False
-            return {"paused": None, "cleared": time.time(), "last": cur.get("paused")}, True
+            was_paused = bool(cur.get("paused"))
+            now = time.time()
+            prev = cur.get("cleared")
+            cleared = max(now, float(prev)) if isinstance(prev, (int, float)) and not isinstance(prev, bool) else now
+            last = cur.get("paused") if was_paused else cur.get("last")
+            return {"paused": None, "cleared": cleared, "last": last}, was_paused
         return self._update(fn)
 
 
@@ -363,14 +381,35 @@ def gate_for(root: Path, gateways: dict, target: str):
     return Gate(root, node) if node else None
 
 
-def gate_check(root: Path, gateways: dict, target: str, rc: int, stderr) -> None:
+def gate_check(root: Path, gateways: dict, target: str, rc: int, stderr, *, started_at: float = None) -> None:
     gate = gate_for(root, gateways, target)
     if gate is None:
         return
     err = stderr.decode("utf-8", "replace") if isinstance(stderr, (bytes, bytearray)) else str(stderr or "")
     kind, line = remote.classify(rc, err)
     if kind in remote.STOP_RETRYING:
-        gate.pause(kind, line)
+        gate.pause(kind, line, started_at=started_at)
+
+
+def _gate_check_err_file(root: Path, gateways: dict, target: str, rc: int, err_path: Path,
+                         *, started_at: float = None) -> None:
+    """Bounded chunk scan of a relay err file for access-gate refusals (handles files > 1 MiB)."""
+    gate = gate_for(root, gateways, target)
+    if gate is None or rc == 0:
+        return
+    collector = remote._StderrCollector()
+    try:
+        with open(err_path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                collector.feed(chunk)
+    except OSError:
+        return
+    kind, line = collector.finish(rc)
+    if kind in remote.STOP_RETRYING:
+        gate.pause(kind, line, started_at=started_at)
 
 
 class GatePaused(OSError):
@@ -1051,13 +1090,15 @@ def _validate_agent_hello(hello_obj, *, body_len: int, has_eof: bool, has_valid_
                 if not isinstance(fn, str) or "\x00" in fn or not 0 <= _utf8_len(fn) <= 4096:
                     return False, None, None, 0, "bad_files_note"
         elif action == "type":
-            if extra_keys != {"text"}:
+            if "text" not in extra_keys or not extra_keys.issubset({"text", "expected_menu"}):
                 return False, None, None, 0, "bad_type_keys"
             text = hello_obj["text"]
             if not isinstance(text, str) or not 1 <= _utf8_len(text) <= 4096 or _has_ctrl(text):
                 return False, None, None, 0, "bad_type_text"
+            if "expected_menu" in hello_obj and not remote_agent.validate_expected_menu_spec(hello_obj["expected_menu"]):
+                return False, None, None, 0, "bad_expected_menu"
         elif action == "keys":
-            if "keys" not in extra_keys or not extra_keys.issubset({"keys", "require_blocked"}):
+            if "keys" not in extra_keys or not extra_keys.issubset({"keys", "require_blocked", "expected_menu"}):
                 return False, None, None, 0, "bad_keys_fields"
             keys = hello_obj["keys"]
             if (not isinstance(keys, list) or not 1 <= len(keys) <= 16
@@ -1065,6 +1106,8 @@ def _validate_agent_hello(hello_obj, *, body_len: int, has_eof: bool, has_valid_
                 return False, None, None, 0, "bad_keys_values"
             if "require_blocked" in hello_obj and not isinstance(hello_obj["require_blocked"], bool):
                 return False, None, None, 0, "bad_require_blocked"
+            if "expected_menu" in hello_obj and not remote_agent.validate_expected_menu_spec(hello_obj["expected_menu"]):
+                return False, None, None, 0, "bad_expected_menu"
         elif action == "clear_draft":
             if extra_keys:
                 return False, None, None, 0, "bad_clear_draft_keys"
@@ -1667,6 +1710,22 @@ class _Err:
             self.proc.cleanup()
         return data
 
+    def feed_diagnostics(self, feed_fn, *, chunk_bytes: int = 65536) -> None:
+        """Stream err file in bounded chunks (past 1 MiB) into feed_fn without calling proc.cleanup()."""
+        path = self.proc.dir / "err"
+        try:
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(chunk_bytes)
+                    if not chunk:
+                        break
+                    feed_fn(chunk)
+        except OSError:
+            pass
+        note = getattr(self.proc, "note", "")
+        if note:
+            feed_fn(note.encode("utf-8", "replace"))
+
 
 class FsProcess:
     """One connection to the agent/frontdesk/ssh/gate on another node, shaped like subprocess.Popen."""
@@ -1674,7 +1733,7 @@ class FsProcess:
     def __init__(self, root: Path, node: str, *, poll_every=POLL, clock=time.time, sleep=time.sleep,
                  claim_wait=CLAIM_WAIT, stale=STALE, initial: bytes = b"", eof: bool = False, spec: dict = None,
                  known: dict = None, epoch: str = None, owner_node: str = None,
-                 on_unconfirmed=None, on_confirmed=None):
+                 on_unconfirmed=None, on_confirmed=None, publish_guard=None):
         self.root, self.node, self.clock, self.sleep = Path(root), node, clock, sleep
         self.known = known if known is not None else known_payloads()
         raw_spec = dict(spec or {"kind": "agent"})
@@ -1712,7 +1771,15 @@ class FsProcess:
         if eof:
             touch(tmp / "in.eof")
             self.stdin_closed = True
-        os.rename(tmp, conns / cid)
+        try:
+            if callable(publish_guard):
+                with publish_guard():
+                    os.rename(tmp, conns / cid)
+            else:
+                os.rename(tmp, conns / cid)
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
         self.dir, self.cid, self.started = conns / cid, cid, clock()
         self.stdin, self.stdout, self.stderr = _In(self), _Out(self, "out"), _Err(self)
 
@@ -1908,6 +1975,9 @@ class _ProxyPipe:
 
     def __init__(self, r_fd: int):
         self._f = os.fdopen(r_fd, "rb", buffering=0)
+
+    def fileno(self) -> int:
+        return self._f.fileno()
 
     def readline(self, size: int = -1) -> bytes:
         return self._f.readline(size)
@@ -3358,14 +3428,22 @@ class Transport:
         )
 
     def _run_supervised_local(self, argv: list, *, env: dict, initial_bytes: bytes, body_spool,
-                              admitted_owner: dict, has_epoch: bool, deadline_s, cmd_for_exc):
+                              admitted_owner: dict, has_epoch: bool, deadline_s, cmd_for_exc,
+                              write_guard=None):
         """Run a local one-shot child under unified PGID supervision, non-blocking async stdin,
         monotonic timeout enforcement, and 3-state owner liveness monitoring."""
         try:
-            proc = self.local_popen(
-                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=env, cwd=str(Path.home()), start_new_session=True,
-            )
+            if callable(write_guard):
+                with write_guard():
+                    proc = self.local_popen(
+                        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        env=env, cwd=str(Path.home()), start_new_session=True,
+                    )
+            else:
+                proc = self.local_popen(
+                    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=env, cwd=str(Path.home()), start_new_session=True,
+                )
         except Exception:
             if body_spool is not None:
                 try:
@@ -3581,13 +3659,17 @@ class Transport:
         self._track_remote_proc(proc)
         return proc
 
-    def run(self, cmd, input=None, capture_output=True, timeout=None, start_new_session=False, **_):
-        """subprocess.run-shaped. Enforces full authorization before launching any local child."""
+    def run(self, cmd, input=None, capture_output=True, timeout=None, start_new_session=False,
+            write_guard=None, **_):
+        """subprocess.run-shaped. Keeps gate, framing, authorization, and payload preparation off-lock;
+        invokes `write_guard` (when provided) strictly at actual child admission or relay connection publication."""
+        started_at = time.time()
         kind, node, target = route(cmd, self.nodes, self.gateways)
         try:
             self._check_gate(target)
         except GatePaused as exc:
             return subprocess.CompletedProcess(cmd, 125, b"", f"relay: {exc}\n".encode())
+        guard = write_guard if callable(write_guard) else contextlib.nullcontext
         if node == self.me:
             raw_in = b"" if input is None else bytes(input)
             framer = InputFramer(kind, self.known)
@@ -3638,27 +3720,36 @@ class Transport:
                 res = self._run_supervised_local(
                     argv, env=env, initial_bytes=prefix + hello_line, body_spool=body_spool,
                     admitted_owner=admitted_owner, has_epoch=has_epoch,
-                    deadline_s=eff_timeout, cmd_for_exc=cmd,
+                    deadline_s=eff_timeout, cmd_for_exc=cmd, write_guard=write_guard,
                 )
             elif kind == "agent":
-                res = self.local_run(
-                    agent_argv(), input=hello_line + body, capture_output=True,
-                    timeout=eff_timeout, env=self.env(), cwd=str(Path.home()), start_new_session=True,
-                )
+                argv, env = agent_argv(), self.env()
+                payload_in = hello_line + body
+                cwd_home = str(Path.home())
+                with guard():
+                    res = self.local_run(
+                        argv, input=payload_in, capture_output=True,
+                        timeout=eff_timeout, env=env, cwd=cwd_home, start_new_session=True,
+                    )
             else:
                 deployed_boot = remote.payload((HERE / ENTRYPOINTS["agent"]).read_bytes())
-                res = self.local_run(
-                    list(cmd), input=deployed_boot + hello_line + body, capture_output=True,
-                    timeout=eff_timeout, env=ssh_env(), cwd=str(Path.home()), start_new_session=True,
-                )
+                argv, env = list(cmd), ssh_env()
+                payload_in = deployed_boot + hello_line + body
+                cwd_home = str(Path.home())
+                with guard():
+                    res = self.local_run(
+                        argv, input=payload_in, capture_output=True,
+                        timeout=eff_timeout, env=env, cwd=cwd_home, start_new_session=True,
+                    )
         else:
             res = self._remote_run(
                 cmd, node, input, timeout,
                 {"version": SPEC_VERSION, "kind": "ssh", "target": target} if target
                 else {"version": SPEC_VERSION, "kind": "agent"},
+                write_guard=write_guard,
             )
         if target:
-            gate_check(self.root, self.gateways, target, res.returncode, res.stderr)
+            gate_check(self.root, self.gateways, target, res.returncode, res.stderr, started_at=started_at)
         return res
 
     def gate_command(self, op, timeout=90):
@@ -3693,13 +3784,14 @@ class Transport:
             )
         return self._remote_run(cmd, gw_nodes[0], b"", eff_timeout, {"version": SPEC_VERSION, "kind": "gate", "op": op})
 
-    def _remote_run(self, cmd, node, input, timeout, spec):
+    def _remote_run(self, cmd, node, input, timeout, spec, write_guard=None):
         proc = FsProcess(
             self.root, node, poll_every=self.poll_every, clock=self.clock, sleep=self.sleep,
             claim_wait=self.claim_wait, initial=input or b"", eof=True, spec=spec, known=self.known,
             epoch=self.epoch, owner_node=self.me,
             on_unconfirmed=self._record_unconfirmed_remote,
             on_confirmed=self._clear_confirmed_remote,
+            publish_guard=write_guard,
         )
         self._track_remote_proc(proc)
         try:
@@ -4589,6 +4681,7 @@ class Relay:
                 _write_exit({"rc": 125, "why": early_refuse, "cleaned": True})
                 return
 
+            started_wall = self.clock()
             ok_a, decision, framer, in_offset, a_why = self._wait_and_authorize(
                 d, dir_fd, spec, eff_nodes, eff_gateways, eff_owned, eff_fd,
                 cancel_ev=cancel_ev, wake_ev=wake_ev,
@@ -4829,8 +4922,8 @@ class Relay:
                         rc_final = 255
                     if kind == "ssh" and spec is not None:
                         try:
-                            gate_check(self.root, {spec["target"]: self.me}, spec["target"], rc_final,
-                                       read_bytes(d / "err")[-4000:])
+                            _gate_check_err_file(self.root, {spec["target"]: self.me}, spec["target"], rc_final,
+                                                 d / "err", started_at=started_wall)
                         except Exception as exc:
                             self.log(f"relay {self.me}: gate_check error on {entry}: {exc!r}")
                     exit_obj = {"rc": rc_final, "cleaned": True}

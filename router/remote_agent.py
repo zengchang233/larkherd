@@ -682,7 +682,10 @@ def project(entry):
                 elif t == "tool_use":
                     blocks.append({"type": "tool_use"})  # presence matters (narration before it is dropped)
                 elif t == "tool_result":
-                    blocks.append({"type": "tool_result"})  # presence matters (not a user prompt)
+                    blk = {"type": "tool_result"}  # presence matters (not a user prompt)
+                    if str(c.get("content") or "").strip().startswith("[Request interrupted by user"):
+                        blk["interrupted"] = True
+                    blocks.append(blk)
             msg["content"] = blocks
         out["message"] = msg
     return out
@@ -768,7 +771,11 @@ class FileTail:
             return events
         self.offset = start + end + 1
         items = []
+        item_ends = []
+        pos = start
         for line in data[:end].split(b"\n"):
+            line_end = pos + len(line) + 1
+            pos = line_end
             try:
                 value = json.loads(line)
             except ValueError:
@@ -779,7 +786,11 @@ class FileTail:
             if self.floor and not (isinstance(p.get("timestamp"), str) and p["timestamp"][:19] >= self.floor):
                 continue  # older than the group (or of unknown age): stays on the host
             items.append(p)
-        events.append({"ev": "entries", "fgen": fgen, "start": start, "end": self.offset, "items": items})
+            item_ends.append(line_end)
+        events.append({
+            "ev": "entries", "fgen": fgen, "start": start, "end": self.offset,
+            "items": items, "item_ends": item_ends,
+        })
         return events
 
 
@@ -3046,6 +3057,487 @@ def trust_answer(screen, folder, home=None):
     return None
 
 
+_MENU_TICKING_RE = (
+    re.compile(r"\b\d{1,2}(?::\d{2}){1,2}\b"),
+    re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|m|h|secs?|mins?|seconds?|minutes?)\b", re.I),
+    re.compile(r"\b\d+(?:\.\d+)?k?\s?tokens?\b", re.I),
+    re.compile(r"[⠀-⣿✻✽✶✳✢◐◓◑◒]"),
+)
+_MENU_NUMBERED_RE = re.compile(r"^\s*(?:[❯›>]\s*)?(\d+)[.)]\s+(.+?)\s*$")
+_MENU_CURSOR_RE = re.compile(r"^\s*[❯›>]\s+\S")
+_MENU_BARE_CURSOR_RE = re.compile(r"^\s*[❯›>]\s*$")
+_MENU_TYPE_OPT_RE = re.compile(r"(\d)[.)]\s*Type something")
+_MENU_FOOTER_RE = re.compile(
+    r"Enter to confirm|Esc to cancel|enter Confirm|↑/↓ Navigate|Type to filter|Tab to", re.I
+)
+_MENU_BOX_ONLY_RE = re.compile(r"^[─━═\-╭╰┌└╮╯┐┘│┃║\s]+$")
+_EXPECTED_MENU_KEYS = frozenset({
+    "mode", "semantic_sha", "question_sha", "labels", "cursor_before", "cursor_target",
+    "target_label", "digit", "type_digit", "trust_folder", "trust_remote", "trust_home",
+})
+_EXPECTED_MENU_SHA_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def menu_extract(screen):
+    """Extract the visible menu block (question header, options, footer) with ANSI stripped."""
+    if not isinstance(screen, str) or not screen:
+        return ""
+    clean = strip_ansi(screen).replace("\r\n", "\n").replace("\r", "\n")
+    lines = clean.rstrip().split("\n")
+    first = None
+    for i, line in enumerate(lines):
+        if re.match(r"^\s*(?:[❯>›]\s*)?1[.)]\s", line):
+            first = i
+    if first is None:
+        return "\n".join(lines[-15:])
+    start = max(0, first - 12)
+    for j in range(first, -1, -1):
+        if re.match(r"^\s*[─━═\-╭╰┌└]{6,}", lines[j]):
+            start = j
+            break
+    return "\n".join(lines[start:])
+
+
+def menu_options_info(screen):
+    """Parse option layout from `screen` -> {'numbered': bool, 'cursor': int|None, 'labels': [str]} or None."""
+    if not isinstance(screen, str) or not screen:
+        return None
+    clean = strip_ansi(screen).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [l for l in clean.rstrip().split("\n") if l.strip()]
+    cursors = [i for i, l in enumerate(lines) if _MENU_CURSOR_RE.match(l)]
+    if not cursors:
+        # Also detect numbered lists without an explicit cursor marker.
+        block_lines = menu_extract(screen).split("\n")
+        labels = []
+        for line in block_lines:
+            m = _MENU_NUMBERED_RE.match(line)
+            if m and int(m.group(1)) == len(labels) + 1:
+                labels.append(m.group(2))
+        if labels:
+            return {"numbered": True, "cursor": None, "labels": labels}
+        return None
+    c = cursors[-1]
+    indent = len(lines[c]) - len(lines[c].lstrip())
+    if re.match(r"^\s*[❯›>]\s+\d+[.)]\s", lines[c]):
+        labels = []
+        cur_idx = None
+        for line in menu_extract(screen).split("\n"):
+            m = _MENU_NUMBERED_RE.match(line)
+            if m and int(m.group(1)) == len(labels) + 1:
+                if _MENU_CURSOR_RE.match(line):
+                    cur_idx = len(labels)
+                labels.append(m.group(2))
+        return {"numbered": True, "cursor": cur_idx, "labels": labels}
+    start = c
+    while (start > 0 and re.match(r"^\s{%d,}\S" % (indent + 1), lines[start - 1])
+           and not re.match(r"^\s*[─━═]", lines[start - 1])):
+        start -= 1
+    end = c
+    while (end + 1 < len(lines) and re.match(r"^\s{%d,}\S" % (indent + 1), lines[end + 1])
+           and not re.search(r"Enter to confirm|Esc to cancel|enter Confirm|↑/↓ Navigate", lines[end + 1])):
+        end += 1
+    labels = [re.sub(r"^\s*[❯›>]?\s*", "", l).strip() for l in lines[start:end + 1]]
+    return {"numbered": False, "cursor": c - start, "labels": labels}
+
+
+_MENU_CURSOR_LINE_RE = re.compile(r"^\s*[❯›>](?:\s+(.*)|\s*)$")
+_MENU_PASTED_PLACEHOLDER_RE = re.compile(r"^\[Pasted text #\d+[^\]]*\]$")
+
+
+def _matches_typed_input_body(body, norm_typed):
+    """True when text inside a structurally recognized input row is blank, 'Type something',
+    a paste placeholder, or a valid value/prefix of `norm_typed`."""
+    flat = " ".join(str(body or "").split())
+    if not flat or re.match(r"^Type something\.{0,3}$", flat, re.I):
+        return True
+    if _MENU_PASTED_PLACEHOLDER_RE.fullmatch(flat):
+        return True
+    if norm_typed and (flat == norm_typed or norm_typed.startswith(flat)):
+        return True
+    return False
+
+
+def _consume_wrapped_input_continuations(raw_lines, start_idx, first_body, norm_typed):
+    """Collect immediately following wrapped continuation lines of a recognized input row only."""
+    idxs = {start_idx}
+    if not norm_typed:
+        return idxs
+    acc = " ".join(str(first_body or "").split())
+    if _MENU_PASTED_PLACEHOLDER_RE.fullmatch(acc) or acc == norm_typed:
+        return idxs
+    if acc and not norm_typed.startswith(acc):
+        return idxs
+    for j in range(start_idx + 1, len(raw_lines)):
+        line = raw_lines[j]
+        stripped = line.strip()
+        if (not stripped or _MENU_BOX_ONLY_RE.match(stripped) or _MENU_FOOTER_RE.search(stripped)
+                or _MENU_NUMBERED_RE.match(line) or _MENU_CURSOR_LINE_RE.match(line)):
+            break
+        flat_j = " ".join(stripped.split())
+        cand_sp = (acc + " " + flat_j).strip() if acc else flat_j
+        cand_cat = (acc + flat_j) if acc else flat_j
+        if norm_typed.startswith(cand_sp) or cand_sp == norm_typed:
+            idxs.add(j)
+            acc = cand_sp
+            if acc == norm_typed:
+                break
+        elif norm_typed.startswith(cand_cat) or cand_cat == norm_typed:
+            idxs.add(j)
+            acc = cand_cat
+            if acc == norm_typed:
+                break
+        else:
+            break
+    return idxs
+
+
+def _unnumbered_option_indices(raw_lines):
+    """Return index set of an unnumbered option block in `raw_lines` matching `menu_options_info()`, or empty set."""
+    nonempty = [(i, l) for i, l in enumerate(raw_lines) if l.strip()]
+    cursors = [pos for pos, (_, l) in enumerate(nonempty) if re.match(r"^\s*[❯›>]\s+\S", l)]
+    if not cursors:
+        return set()
+    c = cursors[-1]
+    _, cline = nonempty[c]
+    if re.match(r"^\s*[❯›>]\s+\d+[.)]\s", cline):
+        return set()
+    indent = len(cline) - len(cline.lstrip())
+    start = c
+    while (start > 0 and re.match(r"^\s{%d,}\S" % (indent + 1), nonempty[start - 1][1])
+           and not re.match(r"^\s*[─━═]", nonempty[start - 1][1])
+           and not _MENU_NUMBERED_RE.match(nonempty[start - 1][1])):
+        start -= 1
+    end = c
+    while (end + 1 < len(nonempty) and re.match(r"^\s{%d,}\S" % (indent + 1), nonempty[end + 1][1])
+           and not _MENU_FOOTER_RE.search(nonempty[end + 1][1])
+           and not _MENU_NUMBERED_RE.match(nonempty[end + 1][1])):
+        end += 1
+    return {nonempty[p][0] for p in range(start, end + 1)}
+
+
+def _identify_type_input_lines(raw_lines, *, type_digit=None, typed_text=None, info=None):
+    """Return `(primary_idx_or_None, input_line_indices)` for ONLY the structurally recognized
+    custom-input row and its wrapped continuation lines. Question/context and non-input options
+    are never included, even if they contain `typed_text` or paste-like substrings."""
+    norm_typed = " ".join(typed_text.split()) if isinstance(typed_text, str) and typed_text.strip() else None
+    if type_digit:
+        pat = re.compile(r"^\s*(?:[❯›>]\s+)?%s[.)](?:\s+(.*)|\s*)$" % re.escape(str(type_digit)))
+        matches = [(i, m.group(1) or "") for i, l in enumerate(raw_lines) for m in (pat.match(l),) if m]
+        if len(matches) == 1:
+            idx, body = matches[0]
+            if _matches_typed_input_body(body, norm_typed):
+                return idx, _consume_wrapped_input_continuations(raw_lines, idx, body, norm_typed)
+        elif len(matches) > 1:
+            return None, set()
+    if info is not None and info.get("numbered"):
+        return None, set()
+    cursor_matches = [(i, m.group(1) or "") for i, l in enumerate(raw_lines)
+                      for m in (_MENU_CURSOR_LINE_RE.match(l),) if m]
+    if not cursor_matches:
+        return None, set()
+    c_idx, body = cursor_matches[-1]
+    if not _matches_typed_input_body(body, norm_typed):
+        return None, set()
+    consumed = _consume_wrapped_input_continuations(raw_lines, c_idx, body, norm_typed)
+    opt_idxs = _unnumbered_option_indices(raw_lines)
+    if opt_idxs and not opt_idxs.issubset(consumed):
+        return None, set()
+    return c_idx, consumed
+
+
+def _is_free_text_input_screen(screen, *, typed_text=None):
+    """True when `screen` has transitioned to a free-text input prompt with no option list remaining."""
+    block = menu_extract(screen)
+    if not block:
+        return False
+    info = menu_options_info(screen)
+    if info is None:
+        return True
+    if info.get("numbered"):
+        return False
+    raw_lines = block.split("\n")
+    primary, _ = _identify_type_input_lines(raw_lines, type_digit=None, typed_text=typed_text, info=info)
+    return primary is not None
+
+
+def menu_question_fingerprint(screen, *, type_digit=None, typed_text=None):
+    """SHA-256 prefix digest of the question/header context lines (excluding option rows, recognized
+    input rows, boxes, and navigation footers). Never strips question lines containing `typed_text`."""
+    block = menu_extract(screen)
+    if not block:
+        return None
+    for pattern in _MENU_TICKING_RE:
+        block = pattern.sub("#", block)
+    raw_lines = block.split("\n")
+    info = menu_options_info(screen)
+    _, input_idxs = _identify_type_input_lines(raw_lines, type_digit=type_digit, typed_text=typed_text, info=info)
+    opt_idxs = _unnumbered_option_indices(raw_lines) if (isinstance(info, dict) and not info.get("numbered")) else set()
+    q_lines = []
+    for idx, raw_line in enumerate(raw_lines):
+        if idx in input_idxs or idx in opt_idxs:
+            continue
+        if _MENU_BARE_CURSOR_RE.match(raw_line):
+            continue
+        stripped_raw = raw_line.strip()
+        if not stripped_raw or _MENU_BOX_ONLY_RE.match(stripped_raw) or _MENU_FOOTER_RE.search(stripped_raw):
+            continue
+        if _MENU_NUMBERED_RE.match(raw_line):
+            continue
+        stripped = re.sub(r"^(\s*)[❯›>]\s+", r"\1", raw_line).strip()
+        if not stripped:
+            continue
+        if type_digit and re.match(r"^%s[.)]\s*" % re.escape(str(type_digit)), stripped):
+            continue
+        q_lines.append(stripped)
+    if not q_lines:
+        return None
+    return hashlib.sha256("\n".join(q_lines).encode("utf-8")).hexdigest()[:16]
+
+
+def menu_semantic_fingerprint(screen, *, type_digit=None, typed_text=None, type_mode=False):
+    """Cursor-independent SHA-256 prefix digest of the visible menu question, options, and footer,
+    normalizing only the structurally recognized custom-input region."""
+    block = menu_extract(screen)
+    for pattern in _MENU_TICKING_RE:
+        block = pattern.sub("#", block)
+    raw_lines = block.split("\n")
+    info = menu_options_info(screen) if type_mode else None
+    primary_idx, input_idxs = (
+        _identify_type_input_lines(raw_lines, type_digit=type_digit, typed_text=typed_text, info=info)
+        if (type_mode or type_digit) else (None, set())
+    )
+    out = []
+    for idx, raw_line in enumerate(raw_lines):
+        if idx in input_idxs:
+            if idx == primary_idx:
+                out.append("<type_input>" if type_mode else ("%s.<type_input>" % type_digit))
+            continue
+        if _MENU_BARE_CURSOR_RE.match(raw_line):
+            out.append("<type_input>")
+            continue
+        stripped = re.sub(r"^(\s*)[❯›>]\s+", r"\1", raw_line).strip()
+        if not stripped:
+            continue
+        out.append(stripped)
+    return hashlib.sha256("\n".join(out).encode("utf-8")).hexdigest()[:16]
+
+
+def build_expected_menu(mode, screen, *, digit=None, keys=None, type_digit=None,
+                        trust_folder=None, trust_remote=False, trust_home=None):
+    """Build a compact JSON-serializable expected-menu contract carried through adapters to final confirmation."""
+    if mode not in ("choose", "type", "trust"):
+        raise ValueError("invalid_expected_menu_mode")
+    eff_type_digit = str(type_digit) if type_digit else None
+    if mode == "type" and eff_type_digit is None and isinstance(screen, str):
+        m = _MENU_TYPE_OPT_RE.search(strip_ansi(screen))
+        if m:
+            eff_type_digit = m.group(1)
+    info = menu_options_info(screen) or {}
+    spec = {
+        "mode": mode,
+        "semantic_sha": menu_semantic_fingerprint(screen, type_digit=eff_type_digit, type_mode=(mode == "type")),
+    }
+    q_sha = menu_question_fingerprint(screen, type_digit=eff_type_digit)
+    if q_sha:
+        spec["question_sha"] = q_sha
+    labels = info.get("labels")
+    if isinstance(labels, list) and labels:
+        spec["labels"] = [str(x)[:256] for x in labels[:20]]
+    cur = info.get("cursor")
+    if isinstance(cur, int) and not isinstance(cur, bool) and 0 <= cur < 20:
+        spec["cursor_before"] = cur
+    if mode == "choose" and digit is not None:
+        spec["digit"] = str(digit)
+        try:
+            target = int(digit) - 1
+        except (TypeError, ValueError):
+            target = None
+        if target is not None and 0 <= target < 20:
+            spec["cursor_target"] = target
+            if isinstance(labels, list) and target < len(labels):
+                spec["target_label"] = str(labels[target])[:256]
+    elif mode == "trust":
+        if trust_folder:
+            spec["trust_folder"] = str(trust_folder)
+        spec["trust_remote"] = bool(trust_remote)
+        if trust_home and not trust_remote:
+            spec["trust_home"] = str(trust_home)
+        if isinstance(cur, int) and not isinstance(cur, bool) and isinstance(labels, list):
+            if keys:
+                delta = sum(1 if str(k).lower() == "down" else -1 if str(k).lower() == "up" else 0 for k in keys)
+                target = cur + delta
+            else:
+                target = cur
+            if 0 <= target < len(labels) and target < 20:
+                spec["cursor_target"] = target
+                spec["target_label"] = str(labels[target])[:256]
+    elif mode == "type":
+        if eff_type_digit:
+            spec["type_digit"] = eff_type_digit
+    return spec
+
+
+def validate_expected_menu_spec(spec):
+    """Strict schema check for `expected_menu` wire/adapter payloads."""
+    if not isinstance(spec, dict) or not set(spec.keys()).issubset(_EXPECTED_MENU_KEYS):
+        return False
+    if spec.get("mode") not in ("choose", "type", "trust"):
+        return False
+    sha = spec.get("semantic_sha")
+    if not isinstance(sha, str) or not _EXPECTED_MENU_SHA_RE.match(sha):
+        return False
+    if "question_sha" in spec:
+        qsha = spec["question_sha"]
+        if not isinstance(qsha, str) or not _EXPECTED_MENU_SHA_RE.match(qsha):
+            return False
+    if "labels" in spec:
+        labels = spec["labels"]
+        if (not isinstance(labels, list) or not 1 <= len(labels) <= 20
+                or not all(isinstance(x, str) and 0 <= _utf8_len(x) <= 256 and not _has_any_ctrl(x) for x in labels)):
+            return False
+    for key in ("cursor_before", "cursor_target"):
+        if key in spec:
+            v = spec[key]
+            if not _is_strict_int(v) or not 0 <= v < 20:
+                return False
+    if "target_label" in spec:
+        tl = spec["target_label"]
+        if not isinstance(tl, str) or not 0 <= _utf8_len(tl) <= 256 or _has_any_ctrl(tl):
+            return False
+    for key in ("digit", "type_digit"):
+        if key in spec:
+            dv = spec[key]
+            if not isinstance(dv, str) or not re.match(r"^[1-9]$", dv):
+                return False
+    for key in ("trust_folder", "trust_home"):
+        if key in spec:
+            tv = spec[key]
+            if not isinstance(tv, str) or not 1 <= _utf8_len(tv) <= 4096 or _has_any_ctrl(tv):
+                return False
+    if "trust_remote" in spec and not isinstance(spec["trust_remote"], bool):
+        return False
+    if spec.get("mode") == "trust" and not spec.get("trust_folder"):
+        return False
+    return True
+
+
+def _trust_answer_for_spec(screen, spec, *, agent_home=None):
+    folder = spec.get("trust_folder")
+    if not folder:
+        return None
+    if spec.get("trust_remote"):
+        return trust_answer(screen, folder, home=None)
+    eff_home = spec.get("trust_home") or agent_home
+    for cand in dict.fromkeys((folder, os.path.realpath(folder))):
+        keys = trust_answer(screen, cand, home=eff_home)
+        if keys is not None:
+            return keys
+    return None
+
+
+def verify_expected_menu(screen, spec, *, phase, keys=None, step_index=0, typed_text=None, agent_home=None):
+    """Verify live `screen` satisfies `spec` at `phase` ('before', 'after_step', 'before_enter').
+    Returns (ok: bool, reason: str|None)."""
+    if not validate_expected_menu_spec(spec):
+        return False, "bad_expected_menu"
+    if not isinstance(screen, str) or not screen:
+        return False, "capture_failed"
+    mode = spec["mode"]
+    type_digit = spec.get("type_digit")
+
+    if mode == "trust":
+        live_keys = _trust_answer_for_spec(screen, spec, agent_home=agent_home)
+        if not live_keys:
+            return False, "menu_changed"
+        if menu_semantic_fingerprint(screen) != spec["semantic_sha"]:
+            return False, "menu_changed"
+        if phase == "before" and keys is not None and list(live_keys) != [str(k).lower() for k in keys]:
+            return False, "menu_cursor_changed"
+        if phase == "before_enter" and live_keys != ["enter"]:
+            return False, "menu_cursor_mismatch"
+        return True, None
+
+    if mode == "choose":
+        if menu_semantic_fingerprint(screen) != spec["semantic_sha"]:
+            return False, "menu_changed"
+        info = menu_options_info(screen)
+        if spec.get("labels") is not None:
+            if not info or info.get("labels") != spec["labels"]:
+                return False, "menu_changed"
+        if spec.get("target_label") is not None and spec.get("cursor_target") is not None:
+            ct = spec["cursor_target"]
+            if not info or not (0 <= ct < len(info["labels"])) or info["labels"][ct] != spec["target_label"]:
+                return False, "menu_changed"
+        norm_keys = [str(k).lower() for k in (keys or ())]
+        has_nav = any(k in ("up", "down") for k in norm_keys)
+        is_confirm_now = (
+            phase == "before_enter"
+            or (phase == "before" and len(norm_keys) == 1 and norm_keys[0] == "enter")
+        )
+        if is_confirm_now:
+            if not info or info.get("cursor") is None:
+                return False, "menu_cursor_missing"
+            if spec.get("cursor_target") is None:
+                return False, "menu_cursor_missing"
+            if info["cursor"] != spec["cursor_target"]:
+                return False, "menu_cursor_changed" if phase == "before" else "menu_cursor_mismatch"
+        elif phase == "before":
+            if has_nav:
+                if spec.get("cursor_before") is None or not info or info.get("cursor") is None:
+                    return False, "menu_cursor_missing"
+                if info["cursor"] != spec["cursor_before"]:
+                    return False, "menu_cursor_changed"
+        elif phase == "after_step":
+            if has_nav:
+                if spec.get("cursor_before") is None or not info or info.get("cursor") is None:
+                    return False, "menu_cursor_mismatch"
+                delta = sum(1 if k == "down" else -1 if k == "up" else 0 for k in norm_keys[:step_index])
+                if info["cursor"] != spec["cursor_before"] + delta:
+                    return False, "menu_cursor_mismatch"
+        return True, None
+
+    # mode == "type"
+    is_select_key = (phase == "before" and bool(keys))
+    info = menu_options_info(screen)
+    if is_select_key:
+        # Selecting the custom-input option (e.g. pressing type_digit) requires the exact original
+        # numbered option labels and exact original "Type something" row without duplicate digits.
+        if not type_digit or not info or not info.get("numbered"):
+            return False, "menu_changed"
+        norm_keys = [str(k).lower() for k in (keys or ())]
+        if norm_keys != [str(type_digit).lower()]:
+            return False, "menu_changed"
+        if spec.get("labels") is not None and info.get("labels") != spec["labels"]:
+            return False, "menu_changed"
+        block_lines = menu_extract(screen).split("\n")
+        digit_pat = re.compile(r"^\s*(?:[❯›>]\s+)?%s[.)](?:\s+(.*)|\s*)$" % re.escape(str(type_digit)))
+        digit_matches = [m.group(1) or "" for l in block_lines for m in (digit_pat.match(l),) if m]
+        if (len(digit_matches) != 1
+                or not re.match(r"^Type something\.{0,3}$", " ".join(digit_matches[0].split()), re.I)):
+            return False, "menu_changed"
+        if menu_semantic_fingerprint(screen, type_digit=type_digit, typed_text=None, type_mode=True) != spec["semantic_sha"]:
+            return False, "menu_changed"
+        return True, None
+    eff_typed = typed_text if phase == "before_enter" else None
+    norm_eff = " ".join(eff_typed.split()) if isinstance(eff_typed, str) and eff_typed.strip() else None
+    live_sha = menu_semantic_fingerprint(screen, type_digit=type_digit, typed_text=eff_typed, type_mode=True)
+    if live_sha == spec["semantic_sha"]:
+        if type_digit:
+            block_lines = menu_extract(screen).split("\n")
+            digit_pat = re.compile(r"^\s*(?:[❯›>]\s+)?%s[.)](?:\s+(.*)|\s*)$" % re.escape(str(type_digit)))
+            digit_matches = [m.group(1) or "" for l in block_lines for m in (digit_pat.match(l),) if m]
+            if len(digit_matches) != 1 or not _matches_typed_input_body(digit_matches[0], norm_eff):
+                return False, "menu_changed"
+        return True, None
+    if type_digit:
+        # Allowed post-selection transition: option list hidden into a free-text prompt preserving the SAME question.
+        if _is_free_text_input_screen(screen, typed_text=eff_typed) and spec.get("question_sha"):
+            live_q = menu_question_fingerprint(screen, type_digit=type_digit, typed_text=eff_typed)
+            if live_q is not None and live_q == spec["question_sha"]:
+                return True, None
+    return False, "menu_changed"
+
+
 def _has_any_ctrl(text):
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
 
@@ -4930,10 +5422,12 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
                 return False, "session_changed"
         return True, None
 
-    def fresh_menu_ok():
-        """Freshly re-verify process identity, full pane/foreground binding, and explicit live blocked state."""
+    def fresh_menu_ok(expected_menu=None, *, phase="before", keys=None, step_index=0, typed_text=None):
+        """Freshly re-verify process identity, full pane/foreground binding, explicit live blocked state,
+        and (when provided) exact expected menu identity and cursor/text transition."""
         if not still_ours():
             return False, "identity_changed"
+        cap = None
         if herdr:
             listing = _herdr(["agent", "list"], run)
             if not isinstance(listing, dict) or not isinstance(listing.get("agents"), list):
@@ -4969,6 +5463,17 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
                 st_now = herdr_status(reported, scr_st)
             if st_now != "blocked":
                 return False, "left_menu_before_enter" if st_now in ("idle", "working") else "menu_state_unknown"
+            if expected_menu is not None:
+                if cap is None:
+                    cap = _capture_escaped(pane, run)
+                    if cap is None:
+                        return False, "capture_failed"
+                ok_spec, why_spec = verify_expected_menu(
+                    cap, expected_menu, phase=phase, keys=keys, step_index=step_index,
+                    typed_text=typed_text, agent_home=agent.home,
+                )
+                if not ok_spec:
+                    return False, why_spec
             return True, "blocked"
         live_panes = tmux_panes(run)
         lp = live_panes.get(pane)
@@ -4991,6 +5496,13 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
         st_now, _ = classify_screen(_ANSI.sub("", cap))
         if st_now != "blocked":
             return False, "left_menu_before_enter" if st_now in ("idle", "working") else "menu_state_unknown"
+        if expected_menu is not None:
+            ok_spec, why_spec = verify_expected_menu(
+                cap, expected_menu, phase=phase, keys=keys, step_index=step_index,
+                typed_text=typed_text, agent_home=agent.home,
+            )
+            if not ok_spec:
+                return False, why_spec
         return True, "blocked"
 
     def pre_menu_identity_ok():
@@ -5032,15 +5544,25 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
         keys = req.get("keys")
         if not isinstance(keys, list) or not keys or any(k not in TMUX_KEYS for k in keys):
             return {"stage": "not_sent", "reason": "key_not_allowed"}
-        if req.get("require_blocked"):
+        expected_menu = req.get("expected_menu")
+        if expected_menu is not None and not validate_expected_menu_spec(expected_menu):
+            return {"stage": "not_sent", "reason": "bad_expected_menu"}
+        require_blocked = bool(req.get("require_blocked") or expected_menu is not None)
+        if require_blocked:
             ok_pre, why_pre = pre_menu_identity_ok()
             if not ok_pre:
                 return {"stage": "not_sent", "reason": why_pre}
             if status != "blocked":
                 return {"stage": "not_sent", "reason": "not_ready:" + status}
         for i, k in enumerate(keys):
-            if req.get("require_blocked"):
-                ok_menu, why_menu = fresh_menu_ok()
+            if require_blocked:
+                if i == 0:
+                    phase = "before"
+                elif i == len(keys) - 1 and k == "enter":
+                    phase = "before_enter"
+                else:
+                    phase = "after_step"
+                ok_menu, why_menu = fresh_menu_ok(expected_menu, phase=phase, keys=keys, step_index=i)
                 if not ok_menu:
                     return {"stage": "not_sent" if i == 0 else "unknown", "reason": why_menu}
             elif not still_ours():
@@ -5053,6 +5575,9 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
 
     if action not in ("prompt", "type"):
         return {"stage": "not_sent", "reason": "unknown_action"}
+    expected_menu = req.get("expected_menu") if action == "type" else None
+    if expected_menu is not None and not validate_expected_menu_spec(expected_menu):
+        return {"stage": "not_sent", "reason": "bad_expected_menu"}
     try:
         text = sanitize_terminal_text(req.get("text"), action=action)
     except ValueError as exc:
@@ -5098,7 +5623,7 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
         start = 0
     buf = "lark-%s" % re.sub(r"[^A-Za-z0-9]", "", str(req.get("req") or "x"))[:24]
     if action == "type":
-        ok_menu, why_menu = fresh_menu_ok()
+        ok_menu, why_menu = fresh_menu_ok(expected_menu, phase="before")
         if not ok_menu:
             return {"stage": "not_sent", "reason": why_menu}
     elif not still_ours():
@@ -5110,7 +5635,7 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
             if _herdr(["pane", "send-text", hid, text], run) is None:
                 return {"stage": "unknown", "reason": "herdr_send_failed"}
             sleep(SUBMIT_PAUSE)
-            ok_menu, why_menu = fresh_menu_ok()
+            ok_menu, why_menu = fresh_menu_ok(expected_menu, phase="before_enter", typed_text=text)
             if not ok_menu:
                 return {"stage": "unknown", "reason": why_menu}
             ok = _herdr(["pane", "send-keys", hid, "enter"], run) is not None
@@ -5153,7 +5678,7 @@ def send(agent, req, sleep=time.sleep, clock=time.monotonic):
     else:
         return {"stage": "unknown", "reason": "text_not_seen_in_input_box"}
     if action == "type":
-        ok_menu, why_menu = fresh_menu_ok()
+        ok_menu, why_menu = fresh_menu_ok(expected_menu, phase="before_enter", typed_text=text)
         if not ok_menu:
             return {"stage": "unknown", "reason": why_menu}
     if not _tmux(["send-keys", "-t", pane, "Enter"], run):
@@ -5286,6 +5811,7 @@ class Agent:
         self.uid = os.getuid()
         self.domain = host_domain(proc)
         self.lock = threading.Lock()
+        self.emit_lock = threading.Lock()
         self.last_ping = clock()
         self.tails = {}   # sid -> FileTail
         self.stop = threading.Event()
@@ -5301,9 +5827,11 @@ class Agent:
         self.empty_sent = {}     # sid -> when the last batch was sent
 
     def emit(self, obj):
+        line = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
         try:
-            self.out.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
-            self.out.flush()
+            with self.emit_lock:
+                self.out.write(line)
+                self.out.flush()
         except (OSError, ValueError):
             self.stop.set()  # nobody is reading: leave
 

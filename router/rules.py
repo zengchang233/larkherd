@@ -9,6 +9,7 @@
 - All bridge commands, terminal controls, menu approvals and attachments are owner-only.
 """
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -16,7 +17,7 @@ from typing import Dict, List, Optional
 import remote_agent
 
 OWNER_ONLY = {"exit", "bots", "input", "discard", "model", "effort", "move-herdr", "status", "screen", "help",
-              "passthrough:/clear"}
+              "uncertain", "passthrough:/clear"}
 # Claude Code's own /model and /effort also save the choice as the default for every new session: never passed
 # through; the group's /model and /effort relaunch just this session (groups.GroupManager._switch).
 NO_PASSTHROUGH = {"model", "effort"}
@@ -111,7 +112,7 @@ def catchup_refusal(d: Decision, *, remote: bool) -> Optional[str]:
     """Reason to refuse replaying a historical message during catch-up, or None when replay is permitted."""
     if d.kind in ("ignore", "reject"):
         return None
-    if d.kind == "command" and (d.command in READ_ONLY_COMMANDS or (d.command in ("model", "effort") and not d.arg)):
+    if d.kind == "command" and (d.command in READ_ONLY_COMMANDS or (d.command in ("model", "effort", "uncertain") and not d.arg)):
         return None
     if remote:
         if d.kind == "command" and d.command == "move-herdr":
@@ -121,6 +122,27 @@ def catchup_refusal(d: Decision, *, remote: bool) -> Optional[str]:
         return "这条是断线或重启期间发的按键/菜单操作，不自动补执行。请先发 /status 确认当前状态后重新操作。"
     if d.kind == "command":
         return "这条是断线或重启期间发的控制命令，不自动补执行。请先发 /status 确认当前状态后重新发送。"
+    return None
+
+
+DM_CONTROL_COMMANDS = frozenset({"/new", "/cancel", "/stop", "/group", "/ungroup", "/approved"})
+
+
+def dm_catchup_refusal(head: str, arg: str, raw: str = "", *,
+                       renew_words=(), approved_words=(), has_approval_wait: bool = False) -> Optional[str]:
+    """Reason to refuse replaying a historical DM control or approval command during catch-up, or None."""
+    h = (head or "").strip().lower()
+    a = (arg or "").strip()
+    r = (raw or "").strip()
+    rl = r.lower()
+    if h in DM_CONTROL_COMMANDS:
+        return f"这条是断线或重启期间发的控制命令（{h}），不自动补执行。如需执行请重新发送。"
+    if h == "/frontdesk" and a:
+        return "这条是断线或重启期间发的前台切换命令（/frontdesk），不自动补执行。如需切换请重新发送。"
+    if rl and renew_words and rl in {str(w).strip().lower() for w in renew_words if w}:
+        return "这条是断线或重启期间发的重新认证命令，不自动补执行。如需发起认证请重新发送。"
+    if has_approval_wait and r and approved_words and r in approved_words:
+        return "这条是断线或重启期间发的批准确认，不自动补执行。请确认当前状态后重新发送。"
     return None
 
 
@@ -208,6 +230,8 @@ def parse_command(text: str) -> Decision:
         return Decision("command", command="move-herdr")
     if head in ("model", "effort"):
         return Decision("command", command=head, arg=arg)
+    if head == "uncertain":
+        return Decision("command", command="uncertain", arg=arg)
     if head == "input":
         if arg.lower() not in ("on", "off"):
             return Decision("reject", reason="用法：/input on 或 /input off")
@@ -304,34 +328,39 @@ class BotLimiter:
 
     def __init__(self, limit=8, window=600, pause=1800, clock=time.time):
         self.limit, self.window, self.pause, self.clock = limit, window, pause, clock
+        self._lock = threading.Lock()
         self.hits: Dict[str, List[float]] = {}
         self.paused_until: Dict[str, float] = {}
         self.disabled: Dict[str, bool] = {}
 
     def check(self, chat_id: str) -> str:
         """'ok' | 'paused_now' (just tripped: tell the owner) | 'paused' | 'disabled'"""
-        now = self.clock()
-        if self.disabled.get(chat_id):
-            return "disabled"
-        if self.paused_until.get(chat_id, 0) > now:
-            return "paused"
-        hits = [t for t in self.hits.get(chat_id, []) if now - t < self.window] + [now]
-        self.hits[chat_id] = hits
-        if len(hits) > self.limit:
-            self.paused_until[chat_id] = now + self.pause
-            self.hits[chat_id] = []
-            return "paused_now"
-        return "ok"
+        with self._lock:
+            now = self.clock()
+            if self.disabled.get(chat_id):
+                return "disabled"
+            if self.paused_until.get(chat_id, 0) > now:
+                return "paused"
+            hits = [t for t in self.hits.get(chat_id, []) if now - t < self.window] + [now]
+            self.hits[chat_id] = hits
+            if len(hits) > self.limit:
+                self.paused_until[chat_id] = now + self.pause
+                self.hits[chat_id] = []
+                return "paused_now"
+            return "ok"
 
     def set(self, chat_id: str, on: bool) -> None:
-        self.disabled[chat_id] = not on
-        if on:
-            self.paused_until.pop(chat_id, None)
-            self.hits.pop(chat_id, None)
+        with self._lock:
+            self.disabled[chat_id] = not on
+            if on:
+                self.paused_until.pop(chat_id, None)
+                self.hits.pop(chat_id, None)
 
     def state(self):
-        return {"paused_until": self.paused_until, "disabled": self.disabled}
+        with self._lock:
+            return {"paused_until": dict(self.paused_until), "disabled": dict(self.disabled)}
 
     def load(self, state):
-        self.paused_until = dict((state or {}).get("paused_until") or {})
-        self.disabled = dict((state or {}).get("disabled") or {})
+        with self._lock:
+            self.paused_until = dict((state or {}).get("paused_until") or {})
+            self.disabled = dict((state or {}).get("disabled") or {})

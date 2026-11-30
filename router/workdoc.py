@@ -16,12 +16,14 @@ Doc structure is fixed: a callout (出发点 / 当前目标 / 摘要), then ✅ 
 Writes are checked: outer ok:true is not enough, data.result must be success.
 """
 import argparse
+from contextlib import contextmanager
 import csv
 import html
 import io
 import json
 import re
 import sys
+import threading
 import time
 from html.parser import HTMLParser
 from pathlib import Path
@@ -224,17 +226,58 @@ def media_insert(doc_id: str, path: Path, kind: str, after_text: str = None):
 
 
 # ---------------------------------------------------------------- state
+_LOCK_GUARD = threading.Lock()
+_PATH_LOCKS = {}  # resolved path str -> threading.RLock
+_THREAD_DEPTH = threading.local()
+
+
 def state_path(session: str) -> Path:
     return STATE_DIR / (re.sub(r"[^\w.-]", "_", session) + ".json")
 
 
+@contextmanager
+def state_lock(session: str):
+    """Thread-reentrant + cross-process lock for one session's workdoc state file."""
+    common.ensure_managed_dir(STATE_DIR)
+    path = state_path(session)
+    key = str(path.resolve())
+    with _LOCK_GUARD:
+        rlock = _PATH_LOCKS.get(key)
+        if rlock is None:
+            rlock = threading.RLock()
+            _PATH_LOCKS[key] = rlock
+    depths = getattr(_THREAD_DEPTH, "depths", None)
+    if depths is None:
+        depths = {}
+        _THREAD_DEPTH.depths = depths
+    with rlock:
+        depth = depths.get(key, 0)
+        depths[key] = depth + 1
+        try:
+            if depth == 0:
+                with common.file_lock(path):
+                    yield path
+            else:
+                yield path
+        finally:
+            if depth == 0:
+                depths.pop(key, None)
+            else:
+                depths[key] = depth
+
+
 def load_state(session: str) -> dict:
-    return common.read_json(state_path(session), {})
+    path = state_path(session)
+    if not path.exists():
+        return {}
+    with state_lock(session):
+        data = common.read_json(path, {})
+        return dict(data) if isinstance(data, dict) else {}
 
 
 def save_state(session: str, st: dict) -> None:
-    common.ensure_managed_dir(STATE_DIR)
-    common.write_json(state_path(session), st)
+    with state_lock(session) as path:
+        common.write_json(path, st)
 
 
 def group_for(session: str) -> dict:
@@ -281,83 +324,92 @@ def retry_shares(st: dict, now=None) -> list:
     return notes
 
 
-def refresh(session: str, st: dict, blocks=None) -> list:
-    """Recount subtasks from the doc, publish the card in place (or resend + pin), rename the group."""
-    notes = []
-    if st.get("doc_id"):
-        if blocks is None:
-            blocks = fetch(st["doc_id"])
-        tasks = tasks_of(blocks or [])
-        done = sum(1 for t in tasks if is_done(t))
-    else:  # no doc (e.g. docx:document not granted): the card counts the local task list
-        tasks = st.get("tasks") or []
-        done = sum(1 for t in tasks if t.get("done"))
-    chat = st.get("chat_id") or group_for(session).get("chat_id")
-    if not chat:
-        notes.append("这个会话还没有群，卡片没有发")
+def refresh(session: str, st: dict = None, blocks=None) -> list:
+    """Recount subtasks from the doc, publish the card in place (or resend + pin), rename the group.
+    Reloads authoritative on-disk state under state_lock so a stale snapshot never overwrites newer updates."""
+    with state_lock(session):
+        disk = load_state(session)
+        cur = dict(disk) if disk else (dict(st) if isinstance(st, dict) else {})
+        notes = []
+        if cur.get("doc_id"):
+            if blocks is None:
+                blocks = fetch(cur["doc_id"])
+            tasks = tasks_of(blocks or [])
+            done = sum(1 for t in tasks if is_done(t))
+        else:  # no doc (e.g. docx:document not granted): the card counts the local task list
+            tasks = cur.get("tasks") or []
+            done = sum(1 for t in tasks if t.get("done"))
+        chat = cur.get("chat_id") or group_for(session).get("chat_id")
+        if not chat:
+            notes.append("这个会话还没有群，卡片没有发")
+            return notes
+        cur["chat_id"] = chat
+        notes += retry_shares(cur)
+        card = cards.build(session=session, title=cur.get("title") or session, goal=cur.get("goal", ""),
+                           summary=cur.get("summary", ""), status=cur.get("status", "进行中"), done=done,
+                           total=len(tasks), doc_url=cur.get("doc_url", ""), maintainer=session)
+        mid, card_notes = cards.publish(chat, card, cur.get("card_message_id"))
+        notes += card_notes
+        if mid:
+            cur["card_message_id"] = mid
+        want = common.redact(f"{session} · {cur.get('title') or session}")[:60]
+        if cur.get("group_name") != want:
+            ok, _, err = common.api("PUT", f"/open-apis/im/v1/chats/{chat}", data={"name": want})
+            if ok:
+                cur["group_name"] = want
+            else:
+                notes.append(f"群名没改成（{common.redact(str(err))}）")
+        cur["updated"] = int(time.time())
+        save_state(session, cur)
+        if isinstance(st, dict):
+            st.clear()
+            st.update(cur)
         return notes
-    st["chat_id"] = chat
-    notes += retry_shares(st)
-    card = cards.build(session=session, title=st.get("title") or session, goal=st.get("goal", ""),
-                       summary=st.get("summary", ""), status=st.get("status", "进行中"), done=done,
-                       total=len(tasks), doc_url=st.get("doc_url", ""), maintainer=session)
-    mid, card_notes = cards.publish(chat, card, st.get("card_message_id"))
-    notes += card_notes
-    if mid:
-        st["card_message_id"] = mid
-    want = common.redact(f"{session} · {st.get('title') or session}")[:60]
-    if st.get("group_name") != want:
-        ok, _, err = common.api("PUT", f"/open-apis/im/v1/chats/{chat}", data={"name": want})
-        if ok:
-            st["group_name"] = want
-        else:
-            notes.append(f"群名没改成（{common.redact(str(err))}）")
-    st["updated"] = int(time.time())
-    save_state(session, st)
-    return notes
 
 
 def cmd_init(session: str, spec: dict) -> dict:
-    st = load_state(session)
-    if st.get("doc_id"):
-        raise WorkdocError(f"已经有工作文档：{st.get('doc_url')}；改内容用 card/task 等命令")
-    spec = dict(spec, session=session)
-    if not spec.get("title"):
-        raise WorkdocError("spec.json 需要 title")
-    args = ["docs", "+create", "--as", "bot", "--content", skeleton(spec)]
-    folder = common.setting("WORKDOC_FOLDER_TOKEN")
-    if folder:
-        args += ["--parent-token", folder]
-    ok, payload, err = common.lark(args)
-    doc = (((payload or {}).get("data") or {}).get("document") or {}) if ok else {}
-    st.update(doc_id=doc.get("document_id"), doc_url=doc.get("url"), title=common.redact(str(spec["title"])),
-              goal=common.redact(str(spec.get("goal", ""))), summary=common.redact(str(spec.get("summary", ""))),
-              origin=common.redact(str(spec.get("origin", ""))), status=spec.get("status", "进行中"),
-              created=int(time.time()))
-    notes = []
-    if not st["doc_id"]:
-        # Card-only mode: keep subtasks locally so the pinned card still shows progress.
-        st["doc_error"] = common.redact(str(err or "no document_id in response"))
-        st["tasks"] = [{"text": common.redact(str(t)), "done": False} for t in spec.get("tasks") or []]
-        notes.append(f"工作文档没建成，先只维护卡片（{st['doc_error']}；需要应用权限 docx:document 或 "
-                     "docx:document:create）")
+    with state_lock(session):
+        st = load_state(session)
+        if st.get("doc_id"):
+            raise WorkdocError(f"已经有工作文档：{st.get('doc_url')}；改内容用 card/task 等命令")
+        spec = dict(spec, session=session)
+        if not spec.get("title"):
+            raise WorkdocError("spec.json 需要 title")
+        args = ["docs", "+create", "--as", "bot", "--content", skeleton(spec)]
+        folder = common.setting("WORKDOC_FOLDER_TOKEN")
+        if folder:
+            args += ["--parent-token", folder]
+        ok, payload, err = common.lark(args)
+        doc = (((payload or {}).get("data") or {}).get("document") or {}) if ok else {}
+        st.update(doc_id=doc.get("document_id"), doc_url=doc.get("url"), title=common.redact(str(spec["title"])),
+                  goal=common.redact(str(spec.get("goal", ""))), summary=common.redact(str(spec.get("summary", ""))),
+                  origin=common.redact(str(spec.get("origin", ""))), status=spec.get("status", "进行中"),
+                  created=int(time.time()))
+        notes = []
+        if not st["doc_id"]:
+            # Card-only mode: keep subtasks locally so the pinned card still shows progress.
+            st["doc_error"] = common.redact(str(err or "no document_id in response"))
+            st["tasks"] = [{"text": common.redact(str(t)), "done": False} for t in spec.get("tasks") or []]
+            notes.append(f"工作文档没建成，先只维护卡片（{st['doc_error']}；需要应用权限 docx:document 或 "
+                         "docx:document:create）")
+            save_state(session, st)
+            notes += refresh(session, st)
+            return {"doc_url": None, "card_message_id": st.get("card_message_id"), "notes": notes}
+        save_state(session, st)
+        group = group_for(session)
+        owner = common.load_server_owner(sync=True)
+        for member_type, member_id, perm in (("openid", owner, "full_access"),
+                                             ("openchat", group.get("chat_id"), "view")):
+            if not member_id:
+                continue
+            ok, err = share(st["doc_id"], member_type, member_id, perm)
+            st.setdefault("shares", {})[member_type] = "granted" if ok else f"failed: {err}"
+            if not ok:
+                notes.append(f"文档授权（{member_type} {perm}）失败：{err}")
+        st["share_tried"] = int(time.time())
         save_state(session, st)
         notes += refresh(session, st)
-        return {"doc_url": None, "card_message_id": st.get("card_message_id"), "notes": notes}
-    save_state(session, st)
-    group = group_for(session)
-    owner = common.load_server_owner(sync=True)
-    for member_type, member_id, perm in (("openid", owner, "full_access"),
-                                         ("openchat", group.get("chat_id"), "view")):
-        if not member_id:
-            continue
-        ok, err = share(st["doc_id"], member_type, member_id, perm)
-        st.setdefault("shares", {})[member_type] = "granted" if ok else f"failed: {err}"
-        if not ok:
-            notes.append(f"文档授权（{member_type} {perm}）失败：{err}")
-    st["share_tried"] = int(time.time())
-    notes += refresh(session, st)
-    return {"doc_url": st.get("doc_url"), "card_message_id": st.get("card_message_id"), "notes": notes}
+        return {"doc_url": st.get("doc_url"), "card_message_id": st.get("card_message_id"), "notes": notes}
 
 
 def need_state(session: str) -> dict:
@@ -376,35 +428,36 @@ def need_doc(session: str) -> dict:
 
 
 def cmd_card(session: str, **fields) -> list:
-    st = need_state(session)
-    if fields.get("status") is not None and fields["status"] not in cards.STATUSES:
-        raise WorkdocError(f"--status 只能是：{'、'.join(cards.STATUSES)}")
-    safe_fields = {k: (common.redact(str(v)) if k in ("goal", "summary", "origin", "title") else v)
-                   for k, v in fields.items() if v is not None}
-    if not st.get("doc_id"):
+    with state_lock(session):
+        st = need_state(session)
+        if fields.get("status") is not None and fields["status"] not in cards.STATUSES:
+            raise WorkdocError(f"--status 只能是：{'、'.join(cards.STATUSES)}")
+        safe_fields = {k: (common.redact(str(v)) if k in ("goal", "summary", "origin", "title") else v)
+                       for k, v in fields.items() if v is not None}
+        if not st.get("doc_id"):
+            st.update(safe_fields)
+            save_state(session, st)
+            return refresh(session, st)
+        changed_callout = any(safe_fields.get(k) is not None for k in ("goal", "summary", "origin"))
+        old_title = st.get("title")
         st.update(safe_fields)
+        if safe_fields.get("status") is not None and safe_fields["status"] not in cards.STATUSES:
+            raise WorkdocError(f"--status 只能是：{'、'.join(cards.STATUSES)}")
+        blocks = fetch(st["doc_id"])
+        if changed_callout:
+            box = next((b for b in blocks if b["tag"] == "callout"), None)
+            if box and box.get("id"):
+                update(st["doc_id"], "block_replace", block_id=box["id"], content=callout(st))
+            else:
+                first = next((b for b in blocks if b["tag"] != "title" and b.get("id")), None)
+                update(st["doc_id"], "block_insert_after", block_id="-1" if not first else first["id"],
+                       content=callout(st))
+        if safe_fields.get("title") and safe_fields["title"] != old_title:
+            title = next((b for b in blocks if b["tag"] == "title"), None)
+            if title and title.get("text"):
+                update(st["doc_id"], "str_replace", pattern=title["text"], content=esc(f"{session} · {safe_fields['title']}"))
         save_state(session, st)
         return refresh(session, st)
-    changed_callout = any(safe_fields.get(k) is not None for k in ("goal", "summary", "origin"))
-    old_title = st.get("title")
-    st.update(safe_fields)
-    if safe_fields.get("status") is not None and safe_fields["status"] not in cards.STATUSES:
-        raise WorkdocError(f"--status 只能是：{'、'.join(cards.STATUSES)}")
-    blocks = fetch(st["doc_id"])
-    if changed_callout:
-        box = next((b for b in blocks if b["tag"] == "callout"), None)
-        if box and box.get("id"):
-            update(st["doc_id"], "block_replace", block_id=box["id"], content=callout(st))
-        else:
-            first = next((b for b in blocks if b["tag"] != "title" and b.get("id")), None)
-            update(st["doc_id"], "block_insert_after", block_id="-1" if not first else first["id"],
-                   content=callout(st))
-    if safe_fields.get("title") and safe_fields["title"] != old_title:
-        title = next((b for b in blocks if b["tag"] == "title"), None)
-        if title and title.get("text"):
-            update(st["doc_id"], "str_replace", pattern=title["text"], content=esc(f"{session} · {safe_fields['title']}"))
-    save_state(session, st)
-    return refresh(session, st)
 
 
 def _section_anchor(blocks, title):
@@ -426,43 +479,44 @@ def _insert(st, title, content):
 
 
 def cmd_task(session: str, action: str, value: str) -> list:
-    st = need_state(session)
-    if not st.get("doc_id"):
-        tasks = st.setdefault("tasks", [])
+    with state_lock(session):
+        st = need_state(session)
+        if not st.get("doc_id"):
+            tasks = st.setdefault("tasks", [])
+            if action == "add":
+                tasks.append({"text": common.redact(str(value)), "done": False})
+            else:
+                try:
+                    idx = int(value) - 1
+                    if idx < 0:
+                        raise IndexError
+                    tasks[idx]
+                except (ValueError, IndexError):
+                    raise WorkdocError(f"没有第 {value} 条子任务（共 {len(tasks)} 条）")
+                if action == "rm":
+                    tasks.pop(idx)
+                else:
+                    tasks[idx]["done"] = action == "done"
+            save_state(session, st)
+            return refresh(session, st)
         if action == "add":
-            tasks.append({"text": common.redact(str(value)), "done": False})
+            _insert(st, SECTIONS[0], f'<checkbox done="false">{esc(value)}</checkbox>')
         else:
+            tasks = tasks_of(fetch(st["doc_id"]))
             try:
                 idx = int(value) - 1
+                target = tasks[idx]
                 if idx < 0:
                     raise IndexError
-                tasks[idx]
             except (ValueError, IndexError):
                 raise WorkdocError(f"没有第 {value} 条子任务（共 {len(tasks)} 条）")
             if action == "rm":
-                tasks.pop(idx)
+                update(st["doc_id"], "block_delete", block_id=target["id"])
             else:
-                tasks[idx]["done"] = action == "done"
-        save_state(session, st)
+                done = "true" if action == "done" else "false"
+                update(st["doc_id"], "block_replace", block_id=target["id"],
+                       content=f'<checkbox done="{done}">{esc(target["text"])}</checkbox>')
         return refresh(session, st)
-    if action == "add":
-        _insert(st, SECTIONS[0], f'<checkbox done="false">{esc(value)}</checkbox>')
-    else:
-        tasks = tasks_of(fetch(st["doc_id"]))
-        try:
-            idx = int(value) - 1
-            target = tasks[idx]
-            if idx < 0:
-                raise IndexError
-        except (ValueError, IndexError):
-            raise WorkdocError(f"没有第 {value} 条子任务（共 {len(tasks)} 条）")
-        if action == "rm":
-            update(st["doc_id"], "block_delete", block_id=target["id"])
-        else:
-            done = "true" if action == "done" else "false"
-            update(st["doc_id"], "block_replace", block_id=target["id"],
-                   content=f'<checkbox done="{done}">{esc(target["text"])}</checkbox>')
-    return refresh(session, st)
 
 
 def _named(st, name, content):
@@ -485,16 +539,89 @@ def _named(st, name, content):
     _insert(st, SECTIONS[1], f"<h3>{esc(name)}</h3>{content}")
 
 
+def cmd_quote(session: str, text: str, source: str = "") -> list:
+    with state_lock(session):
+        st = need_doc(session)
+        src = f"<p>— {esc(source)}</p>" if source else ""
+        _insert(st, SECTIONS[2], f"<blockquote><p>{esc(text)}</p>{src}</blockquote>")
+        return refresh(session, st)
+
+
+def cmd_link(session: str, title: str, url: str) -> list:
+    with state_lock(session):
+        st = need_doc(session)
+        _insert(st, SECTIONS[3], f'<p><a href="{esc(url)}">{esc(title)}</a></p>')
+        return refresh(session, st)
+
+
+def cmd_ref(session: str, text: str) -> list:
+    with state_lock(session):
+        st = need_doc(session)
+        _insert(st, SECTIONS[3], f"<p>{esc(text)}</p>")
+        return refresh(session, st)
+
+
+def cmd_table(session: str, name: str, file_path: Path) -> list:
+    with state_lock(session):
+        st = need_doc(session)
+        _named(st, name, table_xml(read_table(Path(file_path))))
+        return refresh(session, st)
+
+
+def cmd_chart(session: str, name: str, mermaid_path: Path) -> list:
+    with state_lock(session):
+        st = need_doc(session)
+        src = Path(mermaid_path).read_text(encoding="utf-8")
+        try:
+            _named(st, name, f'<whiteboard type="mermaid">{esc(src)}</whiteboard>')
+            note = []
+        except WorkdocError as exc:  # no whiteboard permission: keep the source readable instead
+            _named(st, name, f'<pre lang="mermaid"><code>{esc(src)}</code></pre>')
+            note = [f"画板没建成，先放了 Mermaid 源码（{exc}）"]
+        return note + refresh(session, st)
+
+
+def cmd_attach(session: str, file_path: Path) -> list:
+    with state_lock(session):
+        st = need_doc(session)
+        blocks = fetch(st["doc_id"])
+        _, placeholder = _section_anchor(blocks, SECTIONS[3])
+        media_insert(st["doc_id"], Path(file_path), "file", SECTIONS[3])
+        if placeholder:
+            update(st["doc_id"], "block_delete", block_id=",".join(b["id"] for b in placeholder))
+        return refresh(session, st)
+
+
+def cmd_image(session: str, name: str, file_path: Path) -> list:
+    with state_lock(session):
+        st = need_doc(session)
+        sec, _ = sections(fetch(st["doc_id"]))
+        body = sec.get(SECTIONS[1], [])
+        old = []
+        for i, b in enumerate(body):
+            if b["tag"] == "h3" and b["text"] == name:
+                if i + 1 < len(body) and body[i + 1]["tag"] not in ("h2", "h3") and body[i + 1].get("id"):
+                    old = [body[i + 1]["id"]]
+                break
+        else:
+            _insert(st, SECTIONS[1], f"<h3>{esc(name)}</h3>")
+        media_insert(st["doc_id"], Path(file_path), "image", name)
+        if old:  # replace: the new image now sits right after the heading, drop the previous one
+            update(st["doc_id"], "block_delete", block_id=",".join(old))
+        return refresh(session, st)
+
+
 def cmd_drop(session: str, name: str) -> list:
-    st = need_doc(session)
-    sec, _ = sections(fetch(st["doc_id"]))
-    body = sec.get(SECTIONS[1], [])
-    for i, b in enumerate(body):
-        if b["tag"] == "h3" and b["text"] == name:
-            ids = [b["id"]] + ([body[i + 1]["id"]] if i + 1 < len(body) and body[i + 1]["tag"] != "h3" else [])
-            update(st["doc_id"], "block_delete", block_id=",".join(x for x in ids if x))
-            return refresh(session, st)
-    raise WorkdocError(f"「{SECTIONS[1]}」里没有名为 {name} 的一项")
+    with state_lock(session):
+        st = need_doc(session)
+        sec, _ = sections(fetch(st["doc_id"]))
+        body = sec.get(SECTIONS[1], [])
+        for i, b in enumerate(body):
+            if b["tag"] == "h3" and b["text"] == name:
+                ids = [b["id"]] + ([body[i + 1]["id"]] if i + 1 < len(body) and body[i + 1]["tag"] != "h3" else [])
+                update(st["doc_id"], "block_delete", block_id=",".join(x for x in ids if x))
+                return refresh(session, st)
+        raise WorkdocError(f"「{SECTIONS[1]}」里没有名为 {name} 的一项")
 
 
 def cmd_show(session: str) -> dict:
@@ -543,54 +670,19 @@ def main(argv=None) -> int:
         elif a.cmd == "task":
             out = {"notes": cmd_task(a.session, a.action, a.value)}
         elif a.cmd == "quote":
-            st = need_doc(a.session)
-            src = f"<p>— {esc(a.source)}</p>" if a.source else ""
-            _insert(st, SECTIONS[2], f"<blockquote><p>{esc(a.text)}</p>{src}</blockquote>")
-            out = {"notes": refresh(a.session, st)}
-        elif a.cmd in ("link", "ref"):
-            st = need_doc(a.session)
-            content = (f'<p><a href="{esc(a.url)}">{esc(a.title)}</a></p>' if a.cmd == "link"
-                       else f"<p>{esc(a.text)}</p>")
-            _insert(st, SECTIONS[3], content)
-            out = {"notes": refresh(a.session, st)}
+            out = {"notes": cmd_quote(a.session, a.text, a.source)}
+        elif a.cmd == "link":
+            out = {"notes": cmd_link(a.session, a.title, a.url)}
+        elif a.cmd == "ref":
+            out = {"notes": cmd_ref(a.session, a.text)}
         elif a.cmd == "table":
-            st = need_doc(a.session)
-            _named(st, a.name, table_xml(read_table(Path(a.file))))
-            out = {"notes": refresh(a.session, st)}
+            out = {"notes": cmd_table(a.session, a.name, Path(a.file))}
         elif a.cmd == "chart":
-            st = need_doc(a.session)
-            src = Path(a.mermaid).read_text(encoding="utf-8")
-            try:
-                _named(st, a.name, f'<whiteboard type="mermaid">{esc(src)}</whiteboard>')
-                note = []
-            except WorkdocError as exc:  # no whiteboard permission: keep the source readable instead
-                _named(st, a.name, f'<pre lang="mermaid"><code>{esc(src)}</code></pre>')
-                note = [f"画板没建成，先放了 Mermaid 源码（{exc}）"]
-            out = {"notes": note + refresh(a.session, st)}
+            out = {"notes": cmd_chart(a.session, a.name, Path(a.mermaid))}
         elif a.cmd == "attach":
-            st = need_doc(a.session)
-            blocks = fetch(st["doc_id"])
-            _, placeholder = _section_anchor(blocks, SECTIONS[3])
-            media_insert(st["doc_id"], Path(a.file), "file", SECTIONS[3])
-            if placeholder:
-                update(st["doc_id"], "block_delete", block_id=",".join(b["id"] for b in placeholder))
-            out = {"notes": refresh(a.session, st)}
+            out = {"notes": cmd_attach(a.session, Path(a.file))}
         elif a.cmd == "image":
-            st = need_doc(a.session)
-            sec, _ = sections(fetch(st["doc_id"]))
-            body = sec.get(SECTIONS[1], [])
-            old = []
-            for i, b in enumerate(body):
-                if b["tag"] == "h3" and b["text"] == a.name:
-                    if i + 1 < len(body) and body[i + 1]["tag"] not in ("h2", "h3") and body[i + 1].get("id"):
-                        old = [body[i + 1]["id"]]
-                    break
-            else:
-                _insert(st, SECTIONS[1], f"<h3>{esc(a.name)}</h3>")
-            media_insert(st["doc_id"], Path(a.file), "image", a.name)
-            if old:  # replace: the new image now sits right after the heading, drop the previous one
-                update(st["doc_id"], "block_delete", block_id=",".join(old))
-            out = {"notes": refresh(a.session, st)}
+            out = {"notes": cmd_image(a.session, a.name, Path(a.file))}
         elif a.cmd == "drop":
             out = {"notes": cmd_drop(a.session, a.name)}
         else:

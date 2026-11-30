@@ -89,12 +89,49 @@ def tags_for(g) -> list:
     return [KIND_TAG[kind_of(g)], place_tag(g)]
 
 
+def _merge_style_state(disk: dict, snap: dict) -> dict:
+    """Merge cross-process updates to group_style.json without losing concurrent avatar_keys, tags, or created entries."""
+    out = json.loads(json.dumps(disk)) if isinstance(disk, dict) else {}
+    if not isinstance(snap, dict):
+        return out
+    for k, v in snap.items():
+        if k == "avatar_keys" and isinstance(v, dict):
+            dst_profiles = out.setdefault("avatar_keys", {})
+            if not isinstance(dst_profiles, dict):
+                dst_profiles = {}
+                out["avatar_keys"] = dst_profiles
+            for prof, kinds in v.items():
+                if not isinstance(kinds, dict):
+                    continue
+                dst_kinds = dst_profiles.setdefault(prof, {})
+                if not isinstance(dst_kinds, dict):
+                    dst_kinds = {}
+                    dst_profiles[prof] = dst_kinds
+                dst_kinds.update(kinds)
+        elif k == "tags" and isinstance(v, dict):
+            dst_tags = out.setdefault("tags", {})
+            if not isinstance(dst_tags, dict):
+                dst_tags = {}
+                out["tags"] = dst_tags
+            dst_tags.update(v)
+        elif k == "created" and isinstance(v, list):
+            dst_created = list(out.get("created") or []) if isinstance(out.get("created"), list) else []
+            for item in v:
+                if item not in dst_created:
+                    dst_created.append(item)
+            out["created"] = dst_created
+        else:
+            out[k] = v
+    return out
+
+
 class Style:
     def __init__(self, lark=common.lark, api=common.api, state_path: Path = STATE, log=common.log, sleep=time.sleep,
                  commit_writer=None, initial_state=None):
         self.lark, self.api, self.state_path, self.log, self.sleep = lark, api, Path(state_path), log, sleep
         self._commit_writer = commit_writer
         self.lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self._bg_lock = threading.Lock()
         self._closed = False
         self._threads = []
@@ -105,22 +142,37 @@ class Style:
         with self.lock:
             self.state = dict(data) if isinstance(data, dict) else {}
 
-    def save(self):
-        snap = json.loads(json.dumps(self.state))
+    def save(self, snap: dict = None):
+        """Persist state without holding self.lock across fence or cross-process file lock I/O."""
+        if snap is None:
+            with self.lock:
+                snap = json.loads(json.dumps(self.state))
         if self._commit_writer is not None:
             self._commit_writer(self.state_path, snap)
-        else:
-            common.write_json(self.state_path, snap)
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        with common.file_lock(self.state_path):
+            disk = common.read_json(self.state_path, {})
+            merged = _merge_style_state(disk if isinstance(disk, dict) else {}, snap)
+            common.write_json(self.state_path, merged)
+        with self.lock:
+            self.state = _merge_style_state(merged, self.state)
 
     # ------------------------------------------------------------------ avatars (bot identity)
     def avatar_key(self, kind: str) -> str:
+        path = avatar_path(kind)
+        st = path.stat()
+        stamp = f"{st.st_size}:{int(st.st_mtime)}"
+        prof = str(common.PROFILE)
         with self.lock:
-            path = avatar_path(kind)
-            st = path.stat()
-            stamp = f"{st.st_size}:{int(st.st_mtime)}"
-            keys = self.state.setdefault("avatar_keys", {}).setdefault(str(common.PROFILE), {})
+            keys = (self.state.get("avatar_keys") or {}).get(prof) or {}
             if keys.get(kind, {}).get("stamp") == stamp:
                 return keys[kind]["key"]
+        with self._io_lock:
+            with self.lock:
+                keys = (self.state.get("avatar_keys") or {}).get(prof) or {}
+                if keys.get(kind, {}).get("stamp") == stamp:
+                    return keys[kind]["key"]
             for attempt in range(4):  # a tenant-token 429 never reached the endpoint: waiting it out is safe
                 ok, payload, err = self.lark(["im", "images", "create", "--as", "bot", "--data",
                                               '{"image_type":"avatar"}', "--file", f"image={path.name}"],
@@ -131,8 +183,10 @@ class Style:
             key = ((payload or {}).get("data") or {}).get("image_key") if ok else None
             if not key:
                 raise RuntimeError(f"avatar upload failed: {str(err)[:160]}")
-            keys[kind] = {"key": key, "stamp": stamp}
-            self.save()
+            with self.lock:
+                self.state.setdefault("avatar_keys", {}).setdefault(prof, {})[kind] = {"key": key, "stamp": stamp}
+                snap = json.loads(json.dumps(self.state))
+            self.save(snap)
             return key
 
     def set_avatar(self, g):
@@ -172,25 +226,37 @@ class Style:
         return out
 
     def tag_id(self, name: str, fresh: bool = False) -> str:
-        with self.lock:
-            cached = self.state.setdefault("tags", {})
-            if cached.get(name) and not fresh:
-                return cached[name]
+        if not fresh:
+            with self.lock:
+                cached = self.state.get("tags") or {}
+                if cached.get(name):
+                    return cached[name]
+        with self._io_lock:
+            if not fresh:
+                with self.lock:
+                    cached = self.state.get("tags") or {}
+                    if cached.get(name):
+                        return cached[name]
             known = self.user_tags()
+            created_here = False
             if name in known:  # the user's tag, or ours from before: reuse it, never make a second one
-                cached[name] = known[name]
+                gid = known[name]
             else:
                 ok, data, err = self._user("POST", "/open-apis/im/v1/groups",
                                            data={"feed_group_creator": {"name": name, "type": "normal"}})
                 gid = (data or {}).get("group_id") if ok else None
                 if not gid:
                     raise RuntimeError(f"tag create failed ({name}): {str(err)[:160]}")
-                cached[name] = gid
-                self.state.setdefault("created", [])
-                if name not in self.state["created"]:
-                    self.state["created"].append(name)
-            self.save()
-            return cached[name]
+                created_here = True
+            with self.lock:
+                self.state.setdefault("tags", {})[name] = gid
+                if created_here:
+                    self.state.setdefault("created", [])
+                    if name not in self.state["created"]:
+                        self.state["created"].append(name)
+                snap = json.loads(json.dumps(self.state))
+            self.save(snap)
+            return gid
 
     def _items(self, gid, chat_id, add: bool):
         verb = "batch_add_item" if add else "batch_remove_item"

@@ -33,9 +33,13 @@ def process_signature(pid):
     """Hash start time and full command; never expose command arguments."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         raise ServiceError("invalid_pid")
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    env.pop("LC_TIME", None)
     result = subprocess.run(
         ["/bin/ps", "-ww", "-p", str(pid), "-o", "stat=", "-o", "lstart=", "-o", "command="],
-        capture_output=True, text=True, timeout=5,
+        capture_output=True, text=True, timeout=5, env=env,
     )
     if result.returncode not in (0, 1):
         raise ServiceError("process_inspection_failed")

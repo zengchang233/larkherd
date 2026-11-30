@@ -3,6 +3,8 @@
 A session gets a group only if its herdr workspace is allowlisted AND it is registered here. The name may
 be written as `workspace_id/name` to disambiguate equal names in different workspaces.
 """
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import List, Optional
@@ -41,12 +43,32 @@ def find(name: str, workspace_id: str = "", path: Path = None) -> Optional[dict]
     return None
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path = Path(path)
+    if path.is_symlink():
+        raise PermissionError(f"unsafe_registry_symlink:{path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def upsert(name: str, directory: str = "", doing: str = "", path: Path = None) -> None:
-    path = path or PATH
+    path = Path(path or PATH)
     stamp = time.strftime("%m-%d %H:%M")
-    with file_lock(Path(path)):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(path):
         try:
-            lines = Path(path).read_text(encoding="utf-8").splitlines()
+            lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
             lines = []
         out, done = [], False
@@ -60,7 +82,7 @@ def upsert(name: str, directory: str = "", doing: str = "", path: Path = None) -
                 out.append(line)
         if not done:
             out.append(" | ".join([name, directory, doing, stamp]))
-        Path(path).write_text("\n".join(out) + "\n", encoding="utf-8")
+        _atomic_write_text(path, "\n".join(out) + "\n")
 
 
 EXIT_NOTES = ("已退出，群已解散", "已退出（群未能解散）")

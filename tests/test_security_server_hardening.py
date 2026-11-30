@@ -6786,6 +6786,7 @@ time.sleep(60)
             gc_file = tmp_p / "gc_term.pid"
             child_code = f"""
 import os, signal, subprocess, sys
+sys.stdin.buffer.readline()
 devnull = open(os.devnull, 'r+b')
 subprocess.Popen([
     sys.executable, "-c",
@@ -7970,7 +7971,9 @@ time.sleep(60)
             tr_ok = sr.Transport(
                 root, "n1", ["n1"], owned_hosts={"n1": "n1"}, frontdesk_node="n1",
                 epoch="ep-locpump",
-                local_popen=lambda argv, **kw: real_popen([sys.executable, "-c", "print('ok', flush=True)"], **kw),
+                local_popen=lambda argv, **kw: real_popen(
+                    [sys.executable, "-c", "import sys; sys.stdin.buffer.readline(); print('ok', flush=True)"], **kw
+                ),
                 poll_every=0.01, kill_grace_s=0.15,
             )
             p_ok = tr_ok.popen(remote.command("n1"))

@@ -39,6 +39,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -692,6 +693,8 @@ class Leader:
         self.dm_files = None
         self.dm_quotes = None
         self.frontdesk_factory = frontdesk
+        self._catchup_cursors = self.state.setdefault("catchup", {})
+        self._catchup_pending_since = self.state.get("catchup_pending_since")
 
         # Dormant initialization: securely reload owner under the separate pairing lock (outside state locks).
         self._reload_owner_dormant()
@@ -784,18 +787,48 @@ class Leader:
         with self.lock:
             self._save_locked()
 
-    def accept(self, mid) -> bool:
+    def accept(self, mid, *, chat_id: Optional[str] = None, create_ms: Optional[int] = None) -> bool:
         with self.lock:
-            if self._closing or not mid or mid in self.seen:
+            if self._closing or not mid:
                 return False
-            self.seen.append(mid)
+            if not isinstance(self.state.get("catchup"), dict):
+                self.state["catchup"] = {}
+            self._catchup_cursors = self.state["catchup"]
             try:
-                self._save_locked()
+                return common.claim_message_disposition(
+                    self._catchup_cursors,
+                    chat_id,
+                    mid,
+                    create_ms=create_ms,
+                    disposition="uncertain",
+                    state_lock=None,
+                    persist_fn=self._save_locked,
+                    seen=self.seen,
+                    state_dict=self.state,
+                )
             except LeadershipLost:
-                self.seen.pop()
                 self.stop.set()
                 return False
-            return True
+
+    def finish_message(self, chat_id: Optional[str], mid: Optional[str], *, create_ms: Optional[int] = None) -> None:
+        with self.lock:
+            if self._closing or not mid or not self._claimed or not self.epoch:
+                return
+            if not isinstance(self.state.get("catchup"), dict):
+                self.state["catchup"] = {}
+            self._catchup_cursors = self.state["catchup"]
+            try:
+                common.finish_message_disposition(
+                    self._catchup_cursors,
+                    chat_id,
+                    mid,
+                    create_ms=create_ms,
+                    disposition="done",
+                    state_lock=None,
+                    persist_fn=self._save_locked,
+                )
+            except LeadershipLost:
+                self.stop.set()
 
     def claim(self) -> str:
         """Claim a fresh unique epoch under Leader.lock -> (GroupManager.lock) -> LEADERSHIP_FENCE_LOCK, write active
@@ -822,7 +855,8 @@ class Leader:
                         if st_s not in ("ok", "missing"):
                             raise StateLoadError(f"server_state:{st_s}:{why_s}")
                         if ("seen" in state_snap and not isinstance(state_snap["seen"], list)
-                                or "queued" in state_snap and not isinstance(state_snap["queued"], list)):
+                                or "queued" in state_snap and not isinstance(state_snap["queued"], list)
+                                or "catchup" in state_snap and not isinstance(state_snap["catchup"], dict)):
                             raise StateLoadError("server_state:invalid_fields")
 
                         st_g, groups_snap, why_g = _read_authoritative_snapshot(self._resolve_groups_store())
@@ -851,10 +885,17 @@ class Leader:
 
                     self.state = state_snap
                     self.seen = list(state_snap.get("seen") or [])
+                    if not isinstance(self.state.get("catchup"), dict):
+                        self.state["catchup"] = {}
+                    self._catchup_cursors = self.state["catchup"]
+                    self._catchup_pending_since = self.state.get("catchup_pending_since")
                     self._groups_snapshot = groups_snap
                     self._remote_state_snapshot = remote_snap
                     self._style_state_snapshot = style_snap
                     if self.gm is not None:
+                        if hasattr(self.gm, "set_catchup_state"):
+                            self.gm.set_catchup_state(self._catchup_cursors, state_lock=self.lock,
+                                                      persist_fn=self._persist_catchup)
                         if hasattr(self.gm, "load_snapshot"):
                             self.gm.load_snapshot(groups_snap)
                         backend = getattr(getattr(getattr(self.gm, "adapter", None), "remote", None), "backend", None)
@@ -879,26 +920,32 @@ class Leader:
         if self._closing or self.stop.is_set():
             return "closing"
         mid = ev.get("message_id") or ev.get("id")
+        ev_ms = common.event_create_ms(ev)
         if ev.get("chat_type") == "group":
-            if self.gm and self.accept(mid):
+            if self.gm and self.accept(mid, chat_id=ev.get("chat_id"), create_ms=ev_ms):
                 self.work.put(ev)
             return "group"
         if ev.get("chat_type") != "p2p":
             return "ignored"
         sender = ev.get("sender_id")
         if not self.owner:
-            if ev.get("message_type") not in (None, "text") or not self.accept(mid):
+            if ev.get("message_type") not in (None, "text") or not self.accept(
+                mid, chat_id=ev.get("chat_id"), create_ms=ev_ms
+            ):
                 return "not_owner"
-            return self.try_pairing(sender, ev.get("chat_id"), (ev.get("content") or "").strip())
+            res = self.try_pairing(sender, ev.get("chat_id"), (ev.get("content") or "").strip())
+            self.finish_message(ev.get("chat_id"), mid, create_ms=ev_ms)
+            return res
         if sender != self.owner:
             return "not_owner"
-        if ev.get("chat_id"):
+        ev_chat = ev.get("chat_id")
+        if ev_chat:
             with self.lock:
                 if self._closing:
                     return "closing"
                 old_chat = self.state.get("p2p_chat_id")
-                if old_chat != ev["chat_id"]:
-                    self.state["p2p_chat_id"] = ev["chat_id"]
+                if old_chat != ev_chat:
+                    self.state["p2p_chat_id"] = ev_chat
                     try:
                         self._save_locked()
                     except LeadershipLost:
@@ -908,9 +955,13 @@ class Leader:
                             self.state["p2p_chat_id"] = old_chat
                         self.stop.set()
                         return "lost_leadership"
-        if not self.accept(mid):
+        else:
+            with self.lock:
+                ev_chat = self.state.get("p2p_chat_id")
+        if not self.accept(mid, chat_id=ev_chat, create_ms=ev_ms):
             return "seen"
         self.handle_dm(mid, ev.get("message_type"), (ev.get("content") or "").strip(), parent=ev.get("reply_to"))
+        self.finish_message(ev_chat, mid, create_ms=ev_ms)
         return "dm"
 
     def try_pairing(self, sender, chat_id, text):
@@ -988,7 +1039,7 @@ class Leader:
             self.log(f"server: quota card refused ({common.redact(str(err))[:240]}); sent as text")
             self.say("【每周剩余额度】\n" + body)
 
-    def handle_dm(self, mid, mtype, text, prefix="", parent=None):
+    def handle_dm(self, mid, mtype, text, prefix="", parent=None, *, caught_up=False):
         """One private message from the owner (live or caught up): bridge.py's commands, for the server. `parent` is the
         message it quotes (a reply): it goes to the front desk with the text (quoted.py)."""
         import attachments
@@ -1000,6 +1051,17 @@ class Leader:
             raw = f"{menu[0]} {menu[1]}".strip()
         head, _, arg = raw.partition(" ")
         cmd = head.lower()
+        if caught_up and mtype in (None, "text", "post"):
+            has_wait = bool(self.refused_hosts() or paused_gateways(self.root))
+            refusal = rules.dm_catchup_refusal(
+                head, arg, raw,
+                renew_words=access_gate.renew_words(),
+                approved_words=APPROVED_WORDS,
+                has_approval_wait=has_wait,
+            )
+            if refusal:
+                self.say(prefix + refusal)
+                return
         if mtype == "audio":
             self.say(prefix + "服务器机器人暂不支持语音，请发文字。")
         elif mtype == "image":
@@ -1174,6 +1236,10 @@ class Leader:
                 gm.load_snapshot(self._groups_snapshot)
             if hasattr(gm, "set_owner"):
                 gm.set_owner(self.owner)
+            if hasattr(gm, "set_leader_check"):
+                gm.set_leader_check(self.still_leading, LeadershipLost)
+            if hasattr(gm, "set_catchup_state"):
+                gm.set_catchup_state(self._catchup_cursors, state_lock=self.lock, persist_fn=self._persist_catchup)
             backend = getattr(getattr(getattr(gm, "adapter", None), "remote", None), "backend", None)
             if backend is not None:
                 if hasattr(backend, "reload_state") and self._remote_state_snapshot:
@@ -1202,7 +1268,7 @@ class Leader:
             node = common.setting("FRONTDESK_NODE") or self.me
             make = self.frontdesk_factory or (lambda: server_frontdesk.FrontDesk(
                 self.state, self.save, server_frontdesk.spawner(self.transport, node, self.root), node=node,
-                log=self.log))
+                log=self.log, state_lock=self.lock, save_locked=self._save_locked))
             self.desk = make()
             self.dm_files = attachments.DmImages(attachments.images_of,
                                                  lambda text, mid, prefix="": self.enqueue(text, mid, prefix),
@@ -1228,28 +1294,95 @@ class Leader:
             for q in left:
                 self.turns.put(q)
 
-    def catch_up_dm(self, since):
+    def _persist_catchup(self) -> None:
+        with self.lock:
+            if not self._claimed or not self.epoch or self._closing:
+                return
+            try:
+                self._save_locked()
+            except LeadershipLost:
+                self.stop.set()
+                raise
+
+    def _shared_catchup_floor(self, since) -> Optional[float]:
+        with self.lock:
+            cands = []
+            if since is not None:
+                cands.append(float(since))
+            if self._catchup_pending_since is not None:
+                cands.append(float(self._catchup_pending_since))
+            if self.state.get("catchup_pending_since") is not None:
+                cands.append(float(self.state["catchup_pending_since"]))
+            if self.state.get("catchup_floor") is not None:
+                cands.append(float(self.state["catchup_floor"]))
+            return min(cands) if cands else None
+
+    def _commit_catchup_complete(self, new_floor_sec: float) -> None:
+        self._catchup_pending_since = None
+        with self.lock:
+            self.state.pop("catchup_pending_since", None)
+            prev_floor = self.state.get("catchup_floor")
+            eff = float(new_floor_sec)
+            if isinstance(prev_floor, (int, float)) and not isinstance(prev_floor, bool):
+                eff = max(eff, float(prev_floor))
+            self.state["catchup_floor"] = eff
+            if not isinstance(self.state.get("catchup"), dict):
+                self.state["catchup"] = {}
+            self._catchup_cursors = self.state["catchup"]
+            common.prune_catchup_store(self._catchup_cursors, shared_floor_sec=eff, state_lock=None, persist_fn=None)
+            self._save_locked()
+
+    def catch_up_dm(self, since, *, max_pages: int = common.MAX_CATCHUP_PAGES,
+                    shared_floor_sec: Optional[float] = None) -> common.CatchUpResult:
         """Private messages that arrived while no leader was connected (leader change, restart)."""
-        chat = self.state.get("p2p_chat_id")
-        if not chat or not since or not self.owner:
-            return
-        params = {"container_id_type": "chat", "container_id": chat, "start_time": str(int(since) - 30 * 60),
-                  "sort_type": "ByCreateTimeAsc", "page_size": 50}
-        ok, data, err = common.api("GET", "/open-apis/im/v1/messages", params=params, timeout=60)
-        if not ok:
-            self.log(f"server: DM catch-up failed: {err}")
-            return
-        now_ms = int(time.time() * 1000)
-        for item in (data or {}).get("items") or []:
+        sweep_start = time.time()
+        now_ms = int(sweep_start * 1000)
+        with self.lock:
+            chat = self.state.get("p2p_chat_id")
+            owner = self.owner
+            if not isinstance(self.state.get("catchup"), dict):
+                self.state["catchup"] = {}
+            self._catchup_cursors = self.state["catchup"]
+        if not chat or not since or not owner:
+            return common.CatchUpResult(0, complete=True, stopped=False, through_ms=now_ms, pages=0)
+        eff_floor = shared_floor_sec if shared_floor_sec is not None else self._shared_catchup_floor(since)
+
+        def _on_item(item, mark=None):
             mid = item.get("message_id")
-            if (item.get("sender") or {}).get("id") != self.owner or item.get("deleted") or not self.accept(mid):
-                continue
+            if (item.get("sender") or {}).get("id") != owner or item.get("deleted") or not mid:
+                return "skipped"
             created = int(item.get("create_time") or now_ms)
             if now_ms - created > 24 * 3600 * 1000:
-                continue
+                return "skipped"
+            if not self.accept(mid, chat_id=chat, create_ms=created):
+                if callable(mark):
+                    mark("seen")
+                return "skipped"
+            if callable(mark):
+                mark("uncertain", persist=True)
             stamp = time.strftime("%H:%M", time.localtime(created / 1000))
             self.handle_dm(mid, item.get("msg_type"), _render(item), prefix=f"补收：你 {stamp} 发的这条。",
-                           parent=item.get("parent_id"))
+                           parent=item.get("parent_id"), caught_up=True)
+            if callable(mark):
+                mark("done")
+            return "handled"
+
+        res = common.paginate_chat_messages(
+            chat,
+            float(since),
+            now_sec=sweep_start,
+            api_call=lambda p: common.api("GET", "/open-apis/im/v1/messages", params=p, timeout=60),
+            on_item=_on_item,
+            cursors=self._catchup_cursors,
+            max_pages=max_pages,
+            log_fn=self.log,
+            state_lock=self.lock,
+            persist_fn=self._persist_catchup,
+            shared_floor_sec=eff_floor,
+        )
+        if not res.complete:
+            self.log(f"server: DM catch-up incomplete: {res.error}")
+        return res
 
     def group_worker(self):
         while not self.stop.is_set():
@@ -1260,6 +1393,9 @@ class Leader:
             try:
                 if not self.gm.handle(ev):
                     self.log(f"server: ignored group event in unknown chat (sender_type={ev.get('sender_type')})")
+                mid = ev.get("message_id") or ev.get("id")
+                if mid:
+                    self.finish_message(ev.get("chat_id"), mid, create_ms=common.event_create_ms(ev))
             except LeadershipLost:
                 self.log("server: group handle stopped after leadership loss")
                 self.stop.set()
@@ -1302,16 +1438,25 @@ class Leader:
                 self.log(f"server: gateway {node} paused ({got['kind']}): told the owner")
                 self.say(gate_notice_text(node, got["kind"], got["line"]))
 
-    def catch_up(self, since):
+    def catch_up(self, since) -> common.CatchUpResult:
+        sweep_ms = int(time.time() * 1000)
+        eff_floor = self._shared_catchup_floor(since)
+        results = []
         try:
-            self.catch_up_dm(since)
+            results.append(self.catch_up_dm(since, shared_floor_sec=eff_floor))
         except Exception as exc:
             self.log(f"server: DM catch-up error: {exc!r}")
+            results.append(common.CatchUpResult(0, complete=False, error=type(exc).__name__))
         if self.gm and since:
             try:
-                self.gm.catch_up(int(since * 1000), self.accept)
+                try:
+                    results.append(self.gm.catch_up(int(since * 1000), self.accept, shared_floor_sec=eff_floor))
+                except TypeError:
+                    results.append(self.gm.catch_up(int(since * 1000), self.accept))
             except Exception as exc:
                 self.log(f"server: group catch-up error: {exc!r}")
+                results.append(common.CatchUpResult(0, complete=False, error=type(exc).__name__))
+        return common.merge_catchup_results(results, sweep_ms)
 
     def write_sessions(self):
         """The sessions the leader sees, for the front desk (it cannot ask the leader directly)."""
@@ -1319,9 +1464,16 @@ class Leader:
             return
         import groups
         rows = []
+        if hasattr(self.gm, "groups_snapshot"):
+            groups_snap = self.gm.groups_snapshot()
+        else:
+            gm_lock = getattr(self.gm, "lock", None)
+            with (gm_lock if gm_lock is not None else contextlib.nullcontext()):
+                groups_snap = {k: dict(v) for k, v in (getattr(self.gm, "groups", None) or {}).items()
+                               if isinstance(v, dict)}
         for a in self.gm.adapter.list_agents():
             key = f"{a.get('workspace_id')}/{a.get('name')}"
-            g = self.gm.groups.get(key) or {}
+            g = groups_snap.get(key) or {}
             rows.append({"key": key, "node": a.get("workspace_id"), "kind": a.get("agent"),
                          "sid": (a.get("session_info") or {}).get("sessionId") or None, "cwd":
                          (a.get("session_info") or {}).get("cwd"), "status": a.get("agent_status"),
@@ -1332,7 +1484,13 @@ class Leader:
         self._commit_fenced(self._resolve_sessions_path(), raw)
 
     def maintenance(self):
-        last_catch, fs_bad_since = time.time(), None
+        if self._catchup_pending_since is not None:
+            last_catch = float(self._catchup_pending_since)
+            has_pending = True
+        else:
+            last_catch = time.time()
+            has_pending = False
+        fs_bad_since = None
         while not self.stop.wait(15):
             try:
                 if not self.still_leading():
@@ -1346,9 +1504,20 @@ class Leader:
                 if common.outbox_size():
                     common.flush_outbox()
                 self.write_sessions()
-                if time.time() - last_catch >= CATCHUP_EVERY:
-                    self.catch_up(last_catch)
-                    last_catch = time.time()
+                now_wall = time.time()
+                if has_pending or now_wall - last_catch >= CATCHUP_EVERY:
+                    cres = self.catch_up(last_catch)
+                    if cres is None or getattr(cres, "complete", True):
+                        through_ms = getattr(cres, "through_ms", None)
+                        last_catch = (through_ms / 1000.0) if through_ms is not None else now_wall
+                        has_pending = False
+                        self._commit_catchup_complete(last_catch)
+                    else:
+                        has_pending = True
+                        self._catchup_pending_since = float(last_catch)
+                        with self.lock:
+                            self.state["catchup_pending_since"] = float(last_catch)
+                            self._save_locked()
             except LeadershipLost:
                 self.log("server: leadership lost during maintenance save: stepping down")
                 self.stop.set()
@@ -1828,7 +1997,23 @@ class Leader:
                 self.start_owner_side()
             else:
                 self.log("server: no owner paired yet: groups stay off, only pairing codes are read")
-            self.catch_up(self.state.get("alive_at"))
+            with self.lock:
+                alive_at = self.state.get("alive_at")
+                pending_prev = self.state.get("catchup_pending_since")
+            if alive_at and pending_prev:
+                startup_since = min(float(alive_at), float(pending_prev))
+            else:
+                startup_since = pending_prev if pending_prev is not None else alive_at
+            startup_res = self.catch_up(startup_since)
+            if startup_since and startup_res is not None and not getattr(startup_res, "complete", True):
+                self._catchup_pending_since = float(startup_since)
+                with self.lock:
+                    self.state["catchup_pending_since"] = float(startup_since)
+                    self._save_locked()
+            else:
+                through_ms = getattr(startup_res, "through_ms", None)
+                done_floor = (through_ms / 1000.0) if through_ms is not None else time.time()
+                self._commit_catchup_complete(done_floor)
             self._workers.spawn(self.maintenance, name="maintenance")
             # stepping down or shutting down must not wait for the next event: end the consumer at once
             self._workers.spawn(lambda: (self.stop.wait(), self.stop_consumer()), name="stop-consumer")

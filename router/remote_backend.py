@@ -9,6 +9,7 @@ checks are enforced again.
   RemoteAdapter   the HerdrAdapter-shaped view groups.py uses for remote sessions (pane ids "host-a:%0")
   CompositeAdapter  herdr first, remote second; routes by pane id
 """
+import contextlib
 import itertools
 import json
 import os
@@ -75,50 +76,437 @@ NOTICES = {
 }
 
 
+_UNSET = object()
+
+
 class RemoteTail:
     """transcript.Tail-shaped view of one remote transcript; offset only advances when read() hands entries over."""
+
+    _RESET_SEQ = itertools.count(1)
 
     def __init__(self, backend, label, sid, path, fgen=None, offset=None, since=None, kind="claude"):
         self.backend, self.label, self.sid, self.path = backend, label, sid, path
         self.fgen, self.offset, self.since = fgen, offset, since
         self.kind = kind or "claude"
-        self.queue: List[tuple] = []     # (fgen, end, items)
+        self.queue: List[tuple] = []     # (fgen, start, end, items, is_skipped)
         self.lock = threading.Lock()
         self.notes: List[str] = []
+        self._committed_watermarks: Dict[str, int] = {}
+        self._skip_prefix: Optional[tuple] = None  # (fgen, next_start, target_end, remaining_items)
+        self._reset_seen = False
+        self._reset_epoch = 0
+        self._reset_seq = 0
+        self._reset_offset: Optional[int] = None
+        self._reset_fgen: Optional[str] = fgen
+        self._reset_id: Optional[str] = None
+        self._reset_observer = None
+        self._last_read_envelope: Optional[dict] = None
+
+    def set_reset_observer(self, fn) -> None:
+        """Attach an off-lock callback invoked after both `RemoteBackend.lock` and `RemoteTail.lock`
+        are released (never holds state locks across disk/fence/network I/O)."""
+        with self.lock:
+            self._reset_observer = fn
+
+    def reconcile_reset(self, offset: Optional[int], fgen: Optional[str],
+                        reset_id: Optional[str] = None, *,
+                        expected_epoch=_UNSET,
+                        expected_reset_id=_UNSET,
+                        expected_reset_seq=_UNSET,
+                        ledger_reset_seq: Optional[int] = None,
+                        same_writer_instance: bool = False) -> tuple:
+        """Atomically compare-and-apply an authoritative ledger reset boundary under `self.lock`.
+        Rejects stale snapshots when a newer live reset arrived since capture or when this reader
+        already holds a strictly newer reset sequence from the same writer instance. Invalidates
+        any superseded read envelope and returns `(applied, resend_req, fence_state_tuple)`."""
+        with self.lock:
+            if expected_epoch is not _UNSET and self._reset_epoch != expected_epoch:
+                return (False, None, self._fence_state_locked())
+            if expected_reset_id is not _UNSET and self._reset_id != expected_reset_id:
+                return (False, None, self._fence_state_locked())
+            if expected_reset_seq is not _UNSET and self._reset_seq != expected_reset_seq:
+                return (False, None, self._fence_state_locked())
+            rid_str = str(reset_id) if reset_id else None
+            if same_writer_instance:
+                if (ledger_reset_seq is not None and isinstance(ledger_reset_seq, int)
+                        and not isinstance(ledger_reset_seq, bool) and self._reset_seq > ledger_reset_seq):
+                    return (False, None, self._fence_state_locked())
+                if (ledger_reset_seq is None and self._reset_epoch > 0
+                        and rid_str and self._reset_id and self._reset_id != rid_str):
+                    return (False, None, self._fence_state_locked())
+            changed = bool(
+                self.queue
+                or self._skip_prefix is not None
+                or self._committed_watermarks
+                or self._last_read_envelope is not None
+                or (offset is not None and self.offset != offset)
+                or (fgen and self.fgen != fgen)
+                or (rid_str and self._reset_id != rid_str)
+            )
+            self.queue.clear()
+            self._skip_prefix = None
+            self._committed_watermarks.clear()
+            self._last_read_envelope = None
+            if offset is not None:
+                self.offset = offset
+                self._reset_offset = offset
+            if fgen:
+                self.fgen = fgen
+                self._reset_fgen = fgen
+            if rid_str:
+                self._reset_id = rid_str
+            if changed:
+                self._reset_epoch += 1
+            self._reset_seen = False
+            req = None
+            if self.backend is not None:
+                req = {"op": "tail", "sid": self.sid, "path": self.path, "fgen": self.fgen,
+                       "offset": self.offset, "since": self.since, "kind": self.kind}
+            return (True, req, self._fence_state_locked())
+
+    @property
+    def reset_epoch(self) -> int:
+        with self.lock:
+            return self._reset_epoch
+
+    def cursor_state(self) -> tuple:
+        """Atomically return `(reset_epoch, offset, fgen)` under `self.lock`."""
+        with self.lock:
+            return (self._reset_epoch, self.offset, self.fgen)
+
+    def _fence_state_locked(self) -> tuple:
+        return (
+            self._reset_epoch,
+            self._reset_offset,
+            self._reset_fgen if self._reset_epoch > 0 else self.fgen,
+            self._reset_seen,
+            self._reset_id,
+            self.fgen,
+            self._reset_seq,
+        )
+
+    def fence_state(self) -> tuple:
+        """Atomically return `(reset_epoch, reset_offset, reset_fgen, reset_seen, reset_id,
+        live_fgen, reset_seq)` under `self.lock`. `reset_offset` preserves the reset event's safe
+        boundary independently of provisional read advances in `self.offset`."""
+        with self.lock:
+            return self._fence_state_locked()
 
     def request(self):
-        return {"op": "tail", "sid": self.sid, "path": self.path, "fgen": self.fgen, "offset": self.offset,
-                "since": self.since, "kind": self.kind}
+        with self.lock:
+            return {"op": "tail", "sid": self.sid, "path": self.path, "fgen": self.fgen, "offset": self.offset,
+                    "since": self.since, "kind": self.kind}
 
-    def on_event(self, ev):
+    def _reconcile_chunk_locked(self, ev_fgen, ev_start: Optional[int], ev_end, items: list, *,
+                                is_skipped: bool = False):
+        """Reconcile one replay/live event against `_committed_watermarks` and contiguous `_skip_prefix`.
+        Returns `(keep, eff_start, eff_items, failed_closed_wm)`."""
+        if not ev_fgen or ev_fgen not in self._committed_watermarks or not isinstance(ev_end, int):
+            return True, ev_start, items, None
+        wm = self._committed_watermarks[ev_fgen]
+        if ev_end <= wm:
+            if self._skip_prefix is not None and self._skip_prefix[0] == ev_fgen:
+                sf, next_start, target_end, rem = self._skip_prefix
+                if ev_end >= target_end:
+                    self._skip_prefix = None
+                elif next_start is not None and rem >= 0:
+                    if ev_start is None or ev_start == next_start:
+                        new_rem = rem - len(items)
+                        if new_rem >= 0:
+                            self._skip_prefix = (sf, ev_end, target_end, new_rem)
+                        else:
+                            self._skip_prefix = (sf, None, target_end, -1)
+                    elif ev_end <= next_start:
+                        pass  # stale duplicate of already-consumed bytes
+                    else:
+                        self._skip_prefix = (sf, None, target_end, -1)
+            return False, ev_start, [], None
+        # ev_end > wm
+        if ev_start is not None and ev_start >= wm:
+            if self._skip_prefix is not None and self._skip_prefix[0] == ev_fgen:
+                self._skip_prefix = None
+            return True, ev_start, items, None
+        if ev_start is not None and ev_start < wm:
+            sp = self._skip_prefix
+            if sp is not None and sp[0] == ev_fgen:
+                self._skip_prefix = None
+                _, next_start, target_end, rem = sp
+                if (not is_skipped and target_end == wm and next_start is not None
+                        and ev_start == next_start and 0 <= rem <= len(items)):
+                    return True, target_end, list(items[rem:]), None
+            return False, ev_start, [], wm
+        # ev_start is None and ev_end > wm (legacy event without start offset)
+        if self._skip_prefix is not None and self._skip_prefix[0] == ev_fgen:
+            _, next_start, target_end, rem = self._skip_prefix
+            self._skip_prefix = None
+            if (not is_skipped and target_end == wm and next_start is not None
+                    and 0 <= rem <= len(items)):
+                return True, target_end, list(items[rem:]), None
+            return False, ev_start, [], wm
+        return True, ev_start, items, None
+
+    def _advance_checkpoint_locked(self, offset: Optional[int], fgen: Optional[str] = None, *,
+                                   start_offset: Optional[int] = None, entry_count: Optional[int] = None) -> Optional[dict]:
+        if offset is None:
+            return None
+        resend_req = None
+        cur_fgen = self.fgen
+        eff_fgen = fgen if fgen is not None else cur_fgen
+        prev_offset = self.offset
+        prev_wm = self._committed_watermarks.get(eff_fgen) if eff_fgen else None
+        if eff_fgen and prev_wm is not None and offset < prev_wm:
+            return None
+        if eff_fgen and (prev_wm is None or offset > prev_wm):
+            self._committed_watermarks[eff_fgen] = offset
+        if (eff_fgen and start_offset is not None and isinstance(entry_count, int) and entry_count >= 0
+                and prev_offset == start_offset and offset > start_offset
+                and (prev_wm is None or offset > prev_wm)):
+            self._skip_prefix = (eff_fgen, start_offset, offset, entry_count)
+        elif prev_wm is None or offset > prev_wm:
+            self._skip_prefix = None
+        kept = []
+        need_refresh_wm = False
+        for batch in self.queue:
+            if len(batch) >= 6:
+                b_fgen, b_start, b_end, b_items, b_skipped, b_ends = batch[:6]
+            elif len(batch) >= 5:
+                b_fgen, b_start, b_end, b_items, b_skipped = batch[:5]
+                b_ends = [None] * len(b_items)
+            else:
+                b_fgen, b_start, b_end, b_items = batch[:4]
+                b_skipped = False
+                b_ends = [None] * len(b_items)
+            keep, eff_start, eff_items, failed_wm = self._reconcile_chunk_locked(
+                b_fgen, b_start, b_end, b_items, is_skipped=b_skipped,
+            )
+            if failed_wm is not None:
+                need_refresh_wm = True
+            if keep:
+                trim = len(b_items) - len(eff_items)
+                eff_ends = b_ends[trim:] if trim > 0 else b_ends
+                kept.append((b_fgen, eff_start, b_end, eff_items, b_skipped, eff_ends))
+        self.queue = kept
+        if (not cur_fgen or not eff_fgen or cur_fgen == eff_fgen) and (
+                self.offset is None or self.offset < offset or need_refresh_wm):
+            if self.offset is None or self.offset < offset:
+                self.offset = offset
+            if eff_fgen:
+                self.fgen = eff_fgen
+            resend_req = {"op": "tail", "sid": self.sid, "path": self.path, "fgen": self.fgen,
+                          "offset": self.offset, "since": self.since, "kind": self.kind}
+        return resend_req
+
+    def commit_advance_checkpoint(self, offset: Optional[int], fgen: Optional[str] = None, *,
+                                  start_offset: Optional[int] = None, entry_count: Optional[int] = None,
+                                  expected_reset_epoch: Optional[int] = None) -> tuple:
+        """Atomically verify `expected_reset_epoch` and `fgen` under `self.lock` before reconciling
+        committed watermarks and queued replay batches.
+        Returns `(committed, resend_req, fence_state_tuple)` without network I/O."""
+        with self.lock:
+            if expected_reset_epoch is not None and self._reset_epoch != expected_reset_epoch:
+                return (False, None, self._fence_state_locked())
+            if fgen and self.fgen and self.fgen != fgen:
+                return (False, None, self._fence_state_locked())
+            resend_req = self._advance_checkpoint_locked(
+                offset, fgen=fgen, start_offset=start_offset, entry_count=entry_count,
+            )
+            return (True, resend_req, self._fence_state_locked())
+
+    def advance_checkpoint(self, offset: Optional[int], fgen: Optional[str] = None, *,
+                           start_offset: Optional[int] = None, entry_count: Optional[int] = None,
+                           notify: bool = True, expected_reset_epoch: Optional[int] = None) -> Optional[dict]:
+        """Atomically reconcile subscription offset and queued replay batches with an already-committed
+        `(fgen, offset)` checkpoint: drop replayed batches for the same `fgen` with `end <= offset`,
+        trim a contiguous segmented or coalesced replay crossing `offset`, fail closed on discontinuous
+        overlaps, preserve all later batches and different-`fgen` resets, and refresh the remote watch cursor."""
+        if offset is None:
+            return None
+        with self.lock:
+            if expected_reset_epoch is not None and self._reset_epoch != expected_reset_epoch:
+                return None
+            resend_req = self._advance_checkpoint_locked(
+                offset, fgen=fgen, start_offset=start_offset, entry_count=entry_count,
+            )
+        if notify and resend_req is not None:
+            self.send_request(resend_req)
+        return resend_req
+
+    def send_request(self, req: Optional[dict]) -> None:
+        if req is None or self.backend is None:
+            return
+        link = getattr(self.backend, "links", {}).get(self.label)
+        if link is not None and callable(getattr(link, "_send", None)):
+            try:
+                link._send(req)
+            except Exception:
+                pass
+
+    def consume_reset(self) -> bool:
+        with self.lock:
+            was = self._reset_seen
+            self._reset_seen = False
+            return was
+
+    def _dispatch_side_effects(self, reset_notify, resend_req) -> None:
+        if reset_notify is not None:
+            obs, ep, rid, at, fg, seq = reset_notify
+            try:
+                try:
+                    obs(ep, rid, at, fg, reset_seq=seq)
+                except TypeError:
+                    obs(ep, rid, at, fg)
+            except Exception:
+                pass
+        if resend_req is not None:
+            self.send_request(resend_req)
+
+    def on_event(self, ev, *, defer_side_effects: bool = False):
+        resend_req = None
+        reset_notify = None
         with self.lock:
             kind = ev.get("ev")
             if kind == "entries":
+                ev_fgen = ev.get("fgen")
+                ev_start = ev.get("start") if isinstance(ev.get("start"), int) else None
+                ev_end = ev.get("end")
+                items = list(ev.get("items") or [])
+                raw_ends = ev.get("item_ends")
+                if isinstance(raw_ends, list) and len(raw_ends) == len(items):
+                    norm_ends = [e if isinstance(e, int) and not isinstance(e, bool) else None for e in raw_ends]
+                else:
+                    norm_ends = [None] * len(items)
                 if ev.get("attached") and self.offset is None:
-                    self.fgen, self.offset = ev.get("fgen"), ev.get("end")
-                    return
-                self.queue.append((ev.get("fgen"), ev.get("end"), ev.get("items") or []))
+                    self.fgen, self.offset = ev_fgen, ev_end
+                    return (None, None) if defer_side_effects else None
+                keep, eff_start, eff_items, failed_wm = self._reconcile_chunk_locked(
+                    ev_fgen, ev_start, ev_end, items, is_skipped=False,
+                )
+                if failed_wm is not None:
+                    if not self.fgen or not ev_fgen or self.fgen == ev_fgen:
+                        if self.offset is None or self.offset < failed_wm:
+                            self.offset = failed_wm
+                        if ev_fgen:
+                            self.fgen = ev_fgen
+                        resend_req = {"op": "tail", "sid": self.sid, "path": self.path, "fgen": self.fgen,
+                                      "offset": self.offset, "since": self.since, "kind": self.kind}
+                elif keep:
+                    trim = len(items) - len(eff_items)
+                    eff_ends = norm_ends[trim:] if trim > 0 else norm_ends
+                    self.queue.append((ev_fgen, eff_start, ev_end, eff_items, False, eff_ends))
             elif kind == "reset":
                 self.queue.clear()
-                self.fgen, self.offset = ev.get("fgen"), ev.get("at")
+                self._skip_prefix = None
+                self._reset_seen = True
+                self._reset_epoch += 1
+                self._reset_seq = next(self._RESET_SEQ)
+                old_fgen = self.fgen
+                ev_old_fgen = ev.get("old_fgen")
+                ev_fgen = ev.get("fgen")
+                ev_at = ev.get("at")
+                for fg in (old_fgen, ev_old_fgen, ev_fgen):
+                    if fg:
+                        self._committed_watermarks.pop(fg, None)
+                self.fgen, self.offset = ev_fgen, ev_at
+                self._reset_offset = ev_at
+                self._reset_fgen = ev_fgen
+                self._reset_id = uuid.uuid4().hex[:16]
+                if callable(self._reset_observer):
+                    reset_notify = (
+                        self._reset_observer, self._reset_epoch, self._reset_id,
+                        ev_at, ev_fgen, self._reset_seq,
+                    )
                 self.notes.append("记录文件被替换或截断，从新位置接着读，中间的内容可能没贴出来。")
             elif kind == "skipped":
-                self.queue.append((ev.get("fgen"), ev.get("end"), []))
-                self.notes.append(f"跳过了一行过长的记录（{ev.get('bytes')} 字节）。")
+                ev_fgen = ev.get("fgen")
+                ev_start = ev.get("start") if isinstance(ev.get("start"), int) else None
+                ev_end = ev.get("end")
+                keep, eff_start, _, failed_wm = self._reconcile_chunk_locked(
+                    ev_fgen, ev_start, ev_end, [], is_skipped=True,
+                )
+                if failed_wm is not None:
+                    if not self.fgen or not ev_fgen or self.fgen == ev_fgen:
+                        if self.offset is None or self.offset < failed_wm:
+                            self.offset = failed_wm
+                        if ev_fgen:
+                            self.fgen = ev_fgen
+                        resend_req = {"op": "tail", "sid": self.sid, "path": self.path, "fgen": self.fgen,
+                                      "offset": self.offset, "since": self.since, "kind": self.kind}
+                elif keep:
+                    self.queue.append((ev_fgen, eff_start, ev_end, [], True, []))
+                    self.notes.append(f"跳过了一行过长的记录（{ev.get('bytes')} 字节）。")
+        if defer_side_effects:
+            return (reset_notify, resend_req)
+        self._dispatch_side_effects(reset_notify, resend_req)
 
     def drop_queue(self):
         """Connection restarted: the agent re-reads from the committed offset, so queued batches would repeat."""
         with self.lock:
             self.queue.clear()
 
-    def read(self, limit: int = 0) -> List[dict]:
-        with self.lock:
-            batches, self.queue = self.queue, []
+    def _drain_read_locked(self, *, clear_reset_seen: bool = False) -> tuple:
+        was_reset = self._reset_seen
+        epoch = self._reset_epoch
+        reset_id = self._reset_id
+        reset_offset = self._reset_offset
+        start_offset = self.offset
+        batches, self.queue = self.queue, []
         out = []
-        for fgen, end, items in batches:
+        out_ends = []
+        for batch in batches:
+            vals = batch[:6]
+            fgen, _start, end, items = vals[:4]
+            b_ends = vals[5] if len(vals) >= 6 else [None] * len(items)
             self.fgen, self.offset = fgen, end
             out.extend(items)
+            out_ends.extend(b_ends)
+        env = {
+            "entries": out,
+            "entry_ends": out_ends,
+            "start_offset": start_offset,
+            "offset": self.offset,
+            "fgen": self.fgen,
+            "reset_epoch": epoch,
+            "reset_id": reset_id,
+            "reset_offset": reset_offset,
+            "was_reset": was_reset,
+        }
+        self._last_read_envelope = env
+        if clear_reset_seen:
+            self._reset_seen = False
+        return out, env
+
+    def read(self, limit: int = 0) -> List[dict]:
+        """Atomically drain queued batches and advance `(fgen, offset)` under `self.lock` so a concurrent
+        reset can never be overwritten by an older detached batch."""
+        with self.lock:
+            out, _ = self._drain_read_locked(clear_reset_seen=False)
         return out
+
+    def read_envelope(self, limit: Optional[int] = None) -> dict:
+        """Return an atomic read envelope `(entries, entry_ends, start_offset, offset, fgen, reset_epoch,
+        reset_id, reset_offset, was_reset)` provenance-bound to the exact reset epoch drained by `read()`."""
+        if type(self).read is RemoteTail.read and "read" not in self.__dict__:
+            with self.lock:
+                entries, env = self._drain_read_locked(clear_reset_seen=True)
+                return dict(env, entries=entries)
+        entries = self.read() if limit is None else self.read(limit=limit)
+        with self.lock:
+            env = self._last_read_envelope
+            if isinstance(env, dict):
+                if self._reset_epoch == env.get("reset_epoch"):
+                    self._reset_seen = False
+                return dict(env, entries=entries)
+            return {
+                "entries": [],
+                "entry_ends": [],
+                "start_offset": self.offset,
+                "offset": self.offset,
+                "fgen": self.fgen,
+                "reset_epoch": self._reset_epoch,
+                "reset_id": self._reset_id,
+                "reset_offset": self._reset_offset,
+                "was_reset": True,
+            }
 
 
 REMEMBER_BATCH_MAX_RECORDS = 50
@@ -309,6 +697,7 @@ class RemoteBackend:
     def on_event(self, label, ev):
         kind = ev.get("ev")
         save_seq = None
+        deferred_tail_effects = None
         with self.lock:
             if kind == "hello":
                 self.host_state[label] = {"status": "connected", "since": self.clock()}
@@ -345,7 +734,10 @@ class RemoteBackend:
             elif kind in ("entries", "reset", "skipped"):
                 tail = self.tails.get(ev.get("sid"))
                 if tail and tail.label == label:
-                    tail.on_event(ev)
+                    if hasattr(tail, "_dispatch_side_effects"):
+                        deferred_tail_effects = (tail, tail.on_event(ev, defer_side_effects=True))
+                    else:
+                        tail.on_event(ev)
             elif kind == "state":
                 self.states[ev.get("sid")] = ev
             elif kind == "screen":
@@ -356,6 +748,9 @@ class RemoteBackend:
                     done.set()
             elif kind == "error":
                 self.log(f"remote {label}: agent error {ev.get('code')}")
+        if deferred_tail_effects is not None:
+            tail_obj, (reset_notify, resend_req) = deferred_tail_effects
+            tail_obj._dispatch_side_effects(reset_notify, resend_req)
         if save_seq is not None:
             self._persist_state(save_seq)
     def fetch_and_push(self, label, refs) -> list:
@@ -483,13 +878,22 @@ class RemoteBackend:
             link._send(tail.request())
         return tail
 
-    def write(self, label, req, run=None, timeout=45) -> dict:
-        """One write as its own short ssh command (the request and the text travel on stdin)."""
+    def write(self, label, req, run=None, timeout=45, write_guard=None) -> dict:
+        """One write as its own short ssh command (the request and the text travel on stdin).
+        Payload/command preparation stays off-lock; `write_guard` (when given) protects actual submission."""
         target = self.hosts[label]
         body = remote.payload() + (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
+        cmd = remote.command(target)
         run = run or self.run
+        guard = write_guard if callable(write_guard) else contextlib.nullcontext
         try:
-            res = run(remote.command(target), input=body, capture_output=True, timeout=timeout, start_new_session=remote.SSH_OWN_SESSION)
+            if callable(write_guard) and RemoteAdapter._accepts_write_guard(run):
+                res = run(cmd, input=body, capture_output=True, timeout=timeout,
+                          start_new_session=remote.SSH_OWN_SESSION, write_guard=write_guard)
+            else:
+                with guard():
+                    res = run(cmd, input=body, capture_output=True, timeout=timeout,
+                              start_new_session=remote.SSH_OWN_SESSION)
         except subprocess.TimeoutExpired:
             return {"stage": "unknown", "reason": "ssh_timeout"}
         except OSError:
@@ -685,7 +1089,24 @@ class RemoteAdapter:
     KEYS = frozenset({"up", "down", "left", "right", "enter", "esc", "tab", "shift+tab", "space", "backspace",
                       "y", "n", *"123456789"})
 
-    def _write(self, binding: Binding, action: str, **payload) -> dict:
+    @staticmethod
+    def _accepts_write_guard(fn) -> bool:
+        import inspect
+        try:
+            return "write_guard" in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+
+    def _backend_write(self, label: str, req: dict, *, timeout: int, write_guard=None) -> dict:
+        fn = self.backend.write
+        if callable(write_guard):
+            if self._accepts_write_guard(fn):
+                return fn(label, req, timeout=timeout, write_guard=write_guard)
+            with write_guard():
+                return fn(label, req, timeout=timeout)
+        return fn(label, req, timeout=timeout)
+
+    def _write(self, binding: Binding, action: str, *, write_guard=None, **payload) -> dict:
         label = binding.workspace_id
         if self.backend.link_state(label).get("status") != "connected":
             raise AdapterError("remote_unavailable")
@@ -701,7 +1122,7 @@ class RemoteAdapter:
         files = payload.get("files") or []
         n_doc = sum(1 for f in files if f.get("kind") == "file")  # up to 100 MB each, Lark -> server
         timeout = 45 + 30 * (len(files) - n_doc) + 150 * n_doc + (90 if action == "relaunch" else 0)
-        res = self.backend.write(label, req, timeout=timeout)
+        res = self._backend_write(label, req, timeout=timeout, write_guard=write_guard)
         stage, reason = res.get("stage"), str(res.get("reason") or "")
         if stage == "submitted":
             return res
@@ -709,10 +1130,10 @@ class RemoteAdapter:
             raise AdapterError("remote_not_sent:" + reason)
         raise AdapterError("delivery_unknown:" + reason)
 
-    def clear_draft(self, binding):
-        return self._write(binding, "clear_draft")
+    def clear_draft(self, binding, *, write_guard=None):
+        return self._write(binding, "clear_draft", write_guard=write_guard)
 
-    def move_to_herdr(self, binding) -> dict:
+    def move_to_herdr(self, binding, *, write_guard=None) -> dict:
         """/move-herdr for a session in a bare ssh window (remote_agent.move_to_herdr does the work on the host)."""
         label = binding.workspace_id
         if self.backend.link_state(label).get("status") != "connected":
@@ -720,9 +1141,12 @@ class RemoteAdapter:
         _, r, _ = self._check(binding)
         if not r.get("bare"):
             raise AdapterError("remote_not_sent:not_bare")
-        res = self.backend.write(label, {"op": "hello", "mode": "move_herdr", "sid": r["sid"], "pid": r.get("pid"),
-                                         "procStart": r.get("procStart"), "label": label,
-                                         "req": uuid.uuid4().hex[:12]}, timeout=200)
+        res = self._backend_write(
+            label,
+            {"op": "hello", "mode": "move_herdr", "sid": r["sid"], "pid": r.get("pid"),
+             "procStart": r.get("procStart"), "label": label, "req": uuid.uuid4().hex[:12]},
+            timeout=200, write_guard=write_guard,
+        )
         stage, reason = res.get("stage"), str(res.get("reason") or "")
         if stage == "submitted":
             return res
@@ -730,14 +1154,14 @@ class RemoteAdapter:
             raise AdapterError("remote_not_sent:" + reason)
         raise AdapterError("delivery_unknown:" + reason)
 
-    def relaunch(self, binding, *, name, sid, model=None, effort=None, human):
+    def relaunch(self, binding, *, name, sid, model=None, effort=None, human, write_guard=None):
         """/model or /effort: the host exits the idle session and starts the same session id again in its pane with
         the new --model / --effort (remote_agent.relaunch). sid is checked there against the session itself."""
         if human is not True:
             raise AdapterError("human_input_required")
-        return self._write(binding, "relaunch", model=model, effort=effort)
+        return self._write(binding, "relaunch", model=model, effort=effort, write_guard=write_guard)
 
-    def prompt(self, binding, text, files=None, who="群主"):
+    def prompt(self, binding, text, files=None, who="群主", write_guard=None):
         """files: picture and file references (message id, file key; a file also its kind and name); the remote host
         downloads them from Lark itself."""
         try:
@@ -758,9 +1182,9 @@ class RemoteAdapter:
                 extra["stored"] = self.backend.fetch_and_push(binding.workspace_id, refs)
             else:
                 extra["files"] = refs
-        return self._write(binding, "prompt", text=text, **extra)
+        return self._write(binding, "prompt", text=text, write_guard=write_guard, **extra)
 
-    def send_keys(self, binding, keys, *, human, require_blocked=False):
+    def send_keys(self, binding, keys, *, human, require_blocked=False, expected_menu=None, write_guard=None):
         if human is not True:
             raise AdapterError("human_input_required")
         norm = []
@@ -772,12 +1196,20 @@ class RemoteAdapter:
             norm.append(k)
         if not norm:
             raise AdapterError("invalid_keys")
-        extra = {"require_blocked": True} if require_blocked else {}
-        return self._write(binding, "keys", keys=norm, **extra)
+        if expected_menu is not None and not remote_agent.validate_expected_menu_spec(expected_menu):
+            raise AdapterError("bad_expected_menu")
+        extra = {}
+        if require_blocked or expected_menu is not None:
+            extra["require_blocked"] = True
+        if expected_menu is not None:
+            extra["expected_menu"] = expected_menu
+        return self._write(binding, "keys", keys=norm, write_guard=write_guard, **extra)
 
-    def type_text(self, binding, text, *, human):
+    def type_text(self, binding, text, *, human, expected_menu=None, write_guard=None):
         if human is not True:
             raise AdapterError("human_input_required")
+        if expected_menu is not None and not remote_agent.validate_expected_menu_spec(expected_menu):
+            raise AdapterError("bad_expected_menu")
         try:
             text = remote_agent.sanitize_terminal_text(text, action="type")
         except ValueError as exc:
@@ -786,7 +1218,8 @@ class RemoteAdapter:
         st = self._status(binding.workspace_id, binding.native_session_value)
         if st in ("idle", "done", "working"):
             raise AdapterError("not_in_menu")
-        return self._write(binding, "type", text=text)
+        extra = {"expected_menu": expected_menu} if expected_menu is not None else {}
+        return self._write(binding, "type", text=text, write_guard=write_guard, **extra)
 
 
 def remote_transcript(label, cwd, sid) -> str:
@@ -825,17 +1258,38 @@ class CompositeAdapter:
         reader = getattr(target, "read_for_trust", None)
         return reader(binding, lines) if callable(reader) else None
 
-    def prompt(self, binding, text, **kw):
-        return self._pick(binding.pane_id).prompt(binding, text, **kw)
-
-    def send_keys(self, binding, keys, *, human, require_blocked=False):
+    def prompt(self, binding, text, write_guard=None, **kw):
         target = self._pick(binding.pane_id)
-        if require_blocked:
-            return target.send_keys(binding, keys, human=human, require_blocked=True)
-        return target.send_keys(binding, keys, human=human)
+        if write_guard is not None:
+            if RemoteAdapter._accepts_write_guard(target.prompt):
+                return target.prompt(binding, text, write_guard=write_guard, **kw)
+            with write_guard():
+                return target.prompt(binding, text, **kw)
+        return target.prompt(binding, text, **kw)
 
-    def relaunch(self, binding, **kw):
-        return self._pick(binding.pane_id).relaunch(binding, **kw)
+    def send_keys(self, binding, keys, *, human, require_blocked=False, expected_menu=None, write_guard=None):
+        target = self._pick(binding.pane_id)
+        kw = {"human": human}
+        if require_blocked or expected_menu is not None:
+            kw["require_blocked"] = True
+        if expected_menu is not None:
+            kw["expected_menu"] = expected_menu
+        if write_guard is not None:
+            if RemoteAdapter._accepts_write_guard(target.send_keys):
+                kw["write_guard"] = write_guard
+                return target.send_keys(binding, keys, **kw)
+            with write_guard():
+                return target.send_keys(binding, keys, **kw)
+        return target.send_keys(binding, keys, **kw)
+
+    def relaunch(self, binding, write_guard=None, **kw):
+        target = self._pick(binding.pane_id)
+        if write_guard is not None:
+            if RemoteAdapter._accepts_write_guard(target.relaunch):
+                return target.relaunch(binding, write_guard=write_guard, **kw)
+            with write_guard():
+                return target.relaunch(binding, **kw)
+        return target.relaunch(binding, **kw)
 
     def argv_of(self, pid):
         return self.local.argv_of(pid)
@@ -843,7 +1297,9 @@ class CompositeAdapter:
     def native_info(self, kind, pid, cwd=None):
         return self.local.native_info(kind, pid, cwd)  # local codex / agy only; remote ones come with their record
 
-    def resume_session(self, *a, **kw):
+    def resume_session(self, *a, write_guard=None, **kw):
+        if write_guard is not None and RemoteAdapter._accepts_write_guard(self.local.resume_session):
+            return self.local.resume_session(*a, write_guard=write_guard, **kw)
         return self.local.resume_session(*a, **kw)
 
     def server_fingerprint(self):
@@ -851,8 +1307,18 @@ class CompositeAdapter:
         fp = getattr(self.local, "server_fingerprint", None)
         return fp() if fp else None
 
-    def type_text(self, binding, text, *, human):
-        return self._pick(binding.pane_id).type_text(binding, text, human=human)
+    def type_text(self, binding, text, *, human, expected_menu=None, write_guard=None):
+        target = self._pick(binding.pane_id)
+        kw = {"human": human}
+        if expected_menu is not None:
+            kw["expected_menu"] = expected_menu
+        if write_guard is not None:
+            if RemoteAdapter._accepts_write_guard(target.type_text):
+                kw["write_guard"] = write_guard
+                return target.type_text(binding, text, **kw)
+            with write_guard():
+                return target.type_text(binding, text, **kw)
+        return target.type_text(binding, text, **kw)
 
     def open_tail(self, g, offset=None, fgen=None):
         return self.remote.open_tail(g, offset, fgen)
@@ -863,15 +1329,15 @@ class CompositeAdapter:
     def alive(self, binding):
         return self.remote.alive(binding)
 
-    def clear_draft(self, binding):
+    def clear_draft(self, binding, *, write_guard=None):
         if not self.remote.owns(binding.pane_id):
             raise AdapterError("not_supported_here")
-        return self.remote.clear_draft(binding)
+        return self.remote.clear_draft(binding, write_guard=write_guard)
 
-    def move_to_herdr(self, binding):
+    def move_to_herdr(self, binding, *, write_guard=None):
         if not self.remote.owns(binding.pane_id):
             raise AdapterError("not_supported_here")
-        return self.remote.move_to_herdr(binding)
+        return self.remote.move_to_herdr(binding, write_guard=write_guard)
 
     def unknown_hosts(self):
         return self.remote.unknown_hosts()

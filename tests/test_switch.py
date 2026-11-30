@@ -227,7 +227,7 @@ class FrontdeskExitTests(unittest.TestCase):
         self.ready()
         self.adapter.status_value = "working"
         finals = []
-        self.gm.finalize = lambda key, reason: finals.append((key, reason))
+        self.gm.finalize = lambda key, reason, **kw: (finals.append((key, reason)), True)[1]
         with patch.object(groups, "pid_alive", lambda pid: False):
             ask.submit(ask.FRONTDESK, "alpha", "", kind="frontdesk", quote="project-c 那个可以退出关闭了", exit=True,
                        asks_dir=self.gm.asks_dir, clock=lambda: self.now[0])

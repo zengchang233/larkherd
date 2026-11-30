@@ -10,11 +10,16 @@ only. No -A/-R/-J, no own ControlPath, never `ssh -O`. A site's access-control h
 (access_gate.py, config.ACCESS_GATE).
 """
 import argparse
+import codecs
+import errno
 import hashlib
+import io
 import json
 import os
+import selectors
 import shlex
 import signal
+import stat
 import zlib
 import subprocess
 import sys
@@ -209,9 +214,170 @@ def _terminate_popen_group(proc, pgid=None, grace_s: float = 3.0) -> bool:
     return ok and proc.poll() is not None and (gid is None or not _pgroup_alive(gid))
 
 
+STDERR_TAIL_BYTES = 32 * 1024
+STDERR_MAX_LINE_CHARS = 4096
+
+
+class _StderrCollector:
+    """Bounded incremental stderr reader: keeps a small tail and the earliest access-gate refusal."""
+
+    def __init__(self, tail_bytes: int = STDERR_TAIL_BYTES, max_line_chars: int = STDERR_MAX_LINE_CHARS):
+        self._tail_bytes = max(1024, int(tail_bytes))
+        self._max_line_chars = max(256, int(max_line_chars))
+        self._tail = bytearray()
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._line_buf = ""
+        self._line_overflow = False
+        self._refusal = None
+        self.total_bytes = 0
+
+    def _inspect_line(self, line: str) -> None:
+        if self._refusal is not None:
+            return
+        s = line.strip()
+        if not s:
+            return
+        kind, matched = classify(1, s)
+        if kind in STOP_RETRYING:
+            self._refusal = (kind, matched)
+
+    def _consume_text(self, text: str) -> None:
+        if not text:
+            return
+        parts = text.split("\n")
+        for idx, part in enumerate(parts):
+            is_last = (idx == len(parts) - 1)
+            if not self._line_overflow:
+                room = self._max_line_chars - len(self._line_buf)
+                if room > 0:
+                    self._line_buf += part[:room]
+                if len(part) > room:
+                    self._line_overflow = True
+                    self._inspect_line(self._line_buf)
+            if not is_last:
+                self._inspect_line(self._line_buf)
+                self._line_buf = ""
+                self._line_overflow = False
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", "replace")
+        self.total_bytes += len(chunk)
+        self._tail.extend(chunk)
+        if len(self._tail) > self._tail_bytes * 2:
+            del self._tail[:-self._tail_bytes]
+        self._consume_text(self._decoder.decode(chunk, final=False))
+
+    def finish(self, returncode: int, extra_text: str = ""):
+        self._consume_text(self._decoder.decode(b"", final=True))
+        if extra_text:
+            self.feed(extra_text.encode("utf-8", "replace"))
+            self._consume_text(self._decoder.decode(b"", final=True))
+        if self._line_buf:
+            self._inspect_line(self._line_buf)
+            self._line_buf = ""
+            self._line_overflow = False
+        if len(self._tail) > self._tail_bytes:
+            del self._tail[:-self._tail_bytes]
+        if returncode == 0:
+            return None, ""
+        if self._refusal is not None:
+            return self._refusal
+        tail_text = bytes(self._tail).decode("utf-8", "replace")
+        return classify(returncode, tail_text)
+
+
+def _pipe_fd(stream):
+    """Return OS fd for a real non-regular stream (e.g. pipe/socket), or None."""
+    if stream is None:
+        return None
+    try:
+        fd = stream.fileno()
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+        return None
+    if not isinstance(fd, int) or fd < 0:
+        return None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    if stat.S_ISREG(st.st_mode):
+        return None
+    return fd
+
+
+def _drain_stderr_fd(fd: int, collector: _StderrCollector, stop_ev: threading.Event, err_box: list,
+                     sel=None, on_error=None) -> None:
+    """Concurrently drain a non-blocking pipe fd into a bounded collector until EOF or stop_ev.
+    When an unexpected selector/read error occurs while not stopping, records it and signals `on_error`
+    so the supervisor actively terminates/unblocks the child rather than deadlocking on a full stderr pipe."""
+    owned_sel = sel is None
+    failed = False
+    try:
+        if sel is None:
+            os.set_blocking(fd, False)
+            sel = selectors.DefaultSelector()
+            sel.register(fd, selectors.EVENT_READ)
+        while True:
+            try:
+                events = sel.select(timeout=0.05)
+            except (OSError, ValueError) as exc:
+                if not stop_ev.is_set():
+                    err_box.append(exc)
+                    failed = True
+                return
+            if events:
+                while True:
+                    try:
+                        chunk = os.read(fd, 16384)
+                    except BlockingIOError:
+                        break
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            break
+                        if stop_ev.is_set() and exc.errno in (errno.EBADF, errno.EIO):
+                            return
+                        err_box.append(exc)
+                        failed = True
+                        return
+                    if not chunk:
+                        return
+                    collector.feed(chunk)
+            elif stop_ev.is_set():
+                # One last non-blocking drain pass before exit so trailing bytes are not lost.
+                while True:
+                    try:
+                        chunk = os.read(fd, 16384)
+                    except (BlockingIOError, OSError):
+                        return
+                    if not chunk:
+                        return
+                    collector.feed(chunk)
+    except Exception as exc:
+        if not stop_ev.is_set():
+            err_box.append(exc)
+            failed = True
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
+        if failed and callable(on_error):
+            try:
+                on_error()
+            except Exception:
+                pass
+
+
 def encode_frame(obj) -> bytes:
     """Canonical single-line UTF-8 JSON wire encoding for watch-link frames."""
     return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+_UNSET = object()
 
 
 class HostLink:
@@ -243,6 +409,8 @@ class HostLink:
         self.lock = threading.Lock()
         self._ping_dones = set()
         self._pinger_threads = []
+        self._stderr_stops = set()
+        self._stderr_threads = []
         self._uncleaned_procs = []
         self._cleanup_ok = True
 
@@ -408,8 +576,27 @@ class HostLink:
             pgid = _managed_pgid(proc)
             ping_done = threading.Event()
             ping_thread = None
+            stderr_stop = threading.Event()
+            stderr_thread = None
+            stderr_sel = None
+            stderr_errors = []
+            collector = _StderrCollector()
             normal_exit = False
-            stderr = ""
+            proc_stderr = getattr(proc, "stderr", None)
+            stderr_fd = _pipe_fd(proc_stderr)
+            drain_cancel_lock = threading.Lock()
+            drain_cancelled = [False]
+
+            def _on_stderr_drain_error():
+                with drain_cancel_lock:
+                    if drain_cancelled[0] or stderr_stop.is_set():
+                        return
+                    drain_cancelled[0] = True
+                try:
+                    self._stop_proc(proc, pgid=pgid, force_stop=True, timeout=5.0)
+                except Exception:
+                    pass
+
             try:
                 with self.lock:
                     self._launching = False
@@ -420,10 +607,59 @@ class HostLink:
                     self._proc_mode = mode
                     self._hello_sent = False
                     self._ping_dones.add(ping_done)
+                    if stderr_fd is not None:
+                        self._stderr_stops.add(stderr_stop)
+                if stderr_fd is not None:
+                    # Require successful nonblocking + selector setup BEFORE writing bootstrap/hello so a broken
+                    # drainer never leaves the child blocked on stderr while run_once waits on stdout.
+                    try:
+                        os.set_blocking(stderr_fd, False)
+                        stderr_sel = selectors.DefaultSelector()
+                        stderr_sel.register(stderr_fd, selectors.EVENT_READ)
+                    except Exception as exc:
+                        stderr_errors.append(exc)
+                        if stderr_sel is not None:
+                            try:
+                                stderr_sel.close()
+                            except Exception:
+                                pass
+                            stderr_sel = None
+                        self.log(f"{self.label}: stderr drain setup failed: {exc}")
+                        return None, f"stderr drain failed: {exc}"
+                    stderr_thread = threading.Thread(
+                        target=_drain_stderr_fd,
+                        args=(stderr_fd, collector, stderr_stop, stderr_errors, stderr_sel, _on_stderr_drain_error),
+                        daemon=True,
+                        name=f"stderr-{self.label}",
+                    )
+                    with self.lock:
+                        if self._closed or self.stop.is_set():
+                            stderr_sel.close()
+                            stderr_sel = None
+                            return None, "stopped"
+                        self._stderr_threads = [t for t in self._stderr_threads if t.is_alive()]
+                        self._stderr_threads.append(stderr_thread)
+                    try:
+                        stderr_thread.start()
+                        stderr_sel = None  # ownership transferred to stderr_thread
+                    except Exception as exc:
+                        stderr_errors.append(exc)
+                        stderr_thread = None
+                        if stderr_sel is not None:
+                            try:
+                                stderr_sel.close()
+                            except Exception:
+                                pass
+                            stderr_sel = None
+                        self.log(f"{self.label}: stderr drain start failed: {exc}")
+                        return None, f"stderr drain failed: {exc}"
                 init_bytes = payload() + encode_frame({"op": "hello", "mode": mode, "label": self.label})
                 with self.lock:
                     if self._closed or self.stop.is_set():
                         return None, "stopped"
+                if stderr_errors:
+                    self.log(f"{self.label}: stderr drain failed before launch: {stderr_errors[0]}")
+                    return None, f"stderr drain failed: {stderr_errors[0]}"
                 try:
                     proc.stdin.write(init_bytes)
                     proc.stdin.flush()
@@ -440,6 +676,9 @@ class HostLink:
                 with self.lock:
                     if self._closed or self.stop.is_set():
                         return None, "stopped"
+                if stderr_errors:
+                    self.log(f"{self.label}: stderr drain failed: {stderr_errors[0]}")
+                    return None, f"stderr drain failed: {stderr_errors[0]}"
                 self.stats["last_line"] = self.clock()
                 if mode == "watch":
                     ping_thread = threading.Thread(target=self._pinger, args=(proc, ping_done), daemon=True,
@@ -451,6 +690,8 @@ class HostLink:
                         self._pinger_threads.append(ping_thread)
                     ping_thread.start()
                 for raw in iter(proc.stdout.readline, b""):
+                    if stderr_errors:
+                        break
                     self.stats["lines"] += 1
                     self.stats["bytes"] += len(raw)
                     self.stats["last_line"] = self.clock()
@@ -466,16 +707,48 @@ class HostLink:
                         self.stats["state"] = "connected"
                         self.stats["connected_since"] = time.time()
                     self.on_event(self.label, ev)
-                proc.wait()
-                stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-                normal_exit = True
+                if not stderr_errors:
+                    proc.wait()
+                if stderr_thread is not None:
+                    # Wait briefly for natural stderr EOF after child exit before forcing stop.
+                    stderr_thread.join(timeout=1.0)
+                elif proc_stderr is not None and not stderr_errors:
+                    feed_diag = getattr(proc_stderr, "feed_diagnostics", None)
+                    if callable(feed_diag):
+                        try:
+                            feed_diag(collector.feed)
+                        except (OSError, ValueError) as exc:
+                            stderr_errors.append(exc)
+                    else:
+                        try:
+                            while True:
+                                chunk = proc_stderr.read(65536)
+                                if not chunk:
+                                    break
+                                collector.feed(chunk)
+                        except TypeError:
+                            try:
+                                raw_err = proc_stderr.read()
+                                if raw_err:
+                                    collector.feed(raw_err)
+                            except (OSError, ValueError) as exc:
+                                stderr_errors.append(exc)
+                        except (OSError, ValueError) as exc:
+                            stderr_errors.append(exc)
+                normal_exit = not stderr_errors
             finally:
                 ping_done.set()
-                force_stop = (not normal_exit) or self._closed or self.stop.is_set()
+                if stderr_sel is not None:
+                    try:
+                        stderr_sel.close()
+                    except Exception:
+                        pass
+                force_stop = (not normal_exit) or bool(stderr_errors) or self._closed or self.stop.is_set()
                 try:
                     proc_ok = self._stop_proc(proc, pgid=pgid, force_stop=force_stop, timeout=10.0)
                 except Exception:
                     proc_ok = False
+                stderr_stop.set()
                 pinger_ok = True
                 if ping_thread is not None and ping_thread.ident is not None:
                     try:
@@ -484,14 +757,39 @@ class HostLink:
                             pinger_ok = False
                     except Exception:
                         pinger_ok = False
-                for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
+                stderr_ok = True
+                if stderr_thread is not None and stderr_thread.ident is not None:
+                    try:
+                        stderr_thread.join(timeout=5.0)
+                        if stderr_thread.is_alive():
+                            stderr_ok = False
+                    except Exception:
+                        stderr_ok = False
+                if proc_ok and normal_exit and callable(getattr(proc, "cleanup", None)) and proc.returncode is not None:
+                    try:
+                        proc.cleanup()
+                    except Exception:
+                        pass
+                stdout_stream = getattr(proc, "stdout", None)
+                if stdout_stream is not None:
+                    try:
+                        stdout_stream.close()
+                    except Exception:
+                        pass
+                stdin_stream = getattr(proc, "stdin", None)
+                if stdin_stream is not None:
+                    try:
+                        stdin_stream.close()
+                    except Exception:
+                        pass
+                if proc_stderr is not None and stderr_ok:
+                    try:
+                        proc_stderr.close()
+                    except Exception:
+                        pass
                 with self.lock:
                     self._ping_dones.discard(ping_done)
+                    self._stderr_stops.discard(stderr_stop)
                     if proc_ok:
                         if self.proc is proc:
                             self.proc = None
@@ -502,9 +800,14 @@ class HostLink:
                         self._cleanup_ok = False
                         if not any(p is proc for p, _ in self._uncleaned_procs):
                             self._uncleaned_procs.append((proc, pgid))
-                    if not pinger_ok:
+                    if not pinger_ok or not stderr_ok:
                         self._cleanup_ok = False
-            return classify(proc.returncode, stderr)
+            if stderr_errors:
+                self.log(f"{self.label}: stderr drain failed: {stderr_errors[0]}")
+                return None, f"stderr drain failed: {stderr_errors[0]}"
+            if not stderr_ok or not proc_ok:
+                return None, "cleanup failed"
+            return collector.finish(proc.returncode)
         finally:
             with self.lock:
                 self._launching = False
@@ -512,34 +815,83 @@ class HostLink:
                 if self._active_run_count == 0:
                     self._idle_ev.set()
 
+    def _gate_cleared_at(self):
+        if self.gate is None:
+            return None
+        st_fn = getattr(self.gate, "state", None)
+        if not callable(st_fn):
+            return None
+        try:
+            st = st_fn()
+        except OSError:
+            return None
+        if isinstance(st, dict):
+            val = st.get("cleared")
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+        return None
+
+    def _approval_advanced(self, kind, baseline, cleared_baseline) -> bool:
+        paused_now = None
+        if self.gate is not None:
+            paused_now = self.gate.paused()
+            if paused_now == "gate_unreadable":
+                return False
+        now = self.whoami()
+        if now and now != baseline:
+            self.log(f"{self.label}: access approval renewed ({now}); reconnecting")
+            return True
+        if self.gate is not None and paused_now is None:
+            cur_cleared = self._gate_cleared_at()
+            if cur_cleared is not None and (cleared_baseline is None or cur_cleared > cleared_baseline):
+                self.log(f"{self.label}: gateway {self.gate.node} cleared; reconnecting")
+                return True
+            if kind == "gate_unreadable":
+                self.log(f"{self.label}: gateway {self.gate.node} readable again; reconnecting")
+                return True
+        return False
+
     def run(self):
         attempt = 0
         while not self.stop.is_set():
+            pre_token = self.whoami()
+            pre_cleared = self._gate_cleared_at()
             held = self.gate.paused() if self.gate is not None else None
             if held:  # paused by an earlier refusal (maybe of another host, or before a restart): wait, don't connect
                 self.stats["state"] = f"refused:{held}"
                 self.on_event(self.label, {"ev": "refused", "kind": held, "line": "", "notify": False})
-                if not self._await_person(held):
+                if not self._await_person(held, baseline=pre_token, cleared_baseline=pre_cleared):
                     return
                 attempt = 0
                 continue
             started = self.clock()
+            started_wall = time.time()
             kind, line = self.run_once()
             if self.stop.is_set():
                 break
             if kind in STOP_RETRYING:
-                self.stats["state"] = f"refused:{kind}"
                 if self.gate is not None:  # the line goes to the person once, via the leader; not into logs
-                    self.gate.pause(kind, line)
+                    ps_fn = getattr(self.gate, "pause_status", None)
+                    if callable(ps_fn):
+                        gate_state = ps_fn(kind, line, started_at=started_wall)
+                    else:
+                        self.gate.pause(kind, line)
+                        gate_state = "paused"
+                    if gate_state == "stale":
+                        self.log(f"{self.label}: ignoring stale access gate refusal ({kind}) from before gate clear")
+                        attempt = 0
+                        continue
+                    self.stats["state"] = f"refused:{kind}"
                     self.stats["refusal"] = {"kind": kind, "at": time.time()}
                     self.log(f"{self.label}: access gate refused ({kind}); gateway {self.gate.node} paused, "
                              f"waiting for the person")
                     self.on_event(self.label, {"ev": "refused", "kind": kind, "line": "", "notify": False})
                 else:
+                    self.stats["state"] = f"refused:{kind}"
                     self.stats["refusal"] = {"kind": kind, "line": common.redact(line), "at": time.time()}
                     self.log(f"{self.label}: access gate refused ({kind}): {common.redact(line)}; waiting for the person")
                     self.on_event(self.label, {"ev": "refused", "kind": kind, "line": common.redact(line)})
-                if not self._await_person(kind):
+                if not self._await_person(kind, baseline=pre_token, cleared_baseline=pre_cleared):
                     return
                 attempt = 0
                 continue
@@ -552,19 +904,26 @@ class HostLink:
             self.log(f"{self.label}: disconnected ({common.redact(line)}); reconnecting in {wait}s")
             self.stop.wait(wait)
 
-    def _await_person(self, kind) -> bool:
+    def _await_person(self, kind, *, baseline=_UNSET, cleared_baseline=_UNSET) -> bool:
         """True when it is time to try again (see APPROVAL_POLL); False when the bridge is stopping."""
         wait = self.wait or self.stop.wait
-        baseline, since = self.whoami(), self.clock()
+        pre_sampled = baseline is not _UNSET
+        if not pre_sampled:
+            baseline = self.whoami()
+        if cleared_baseline is _UNSET:
+            cleared_baseline = self._gate_cleared_at()
+        since = self.clock()
+        if pre_sampled:
+            if self.stop.is_set():
+                return False
+            if self._approval_advanced(kind, baseline, cleared_baseline):
+                return True
         while not self.stop.is_set():
             wait(APPROVAL_POLL)
             if self.stop.is_set():
                 return False
-            now = self.whoami()
-            if now and baseline and now != baseline:
-                self.log(f"{self.label}: access approval renewed ({now}); reconnecting")
+            if self._approval_advanced(kind, baseline, cleared_baseline):
                 return True
-            baseline = baseline or now
             if kind == "renew_required" and self.renew_retry and self.clock() - since >= self.renew_retry:
                 self.log(f"{self.label}: still waiting for reapproval; trying once")
                 return True
@@ -580,8 +939,11 @@ class HostLink:
             proc_mode = self._proc_mode
             hello_sent = self._hello_sent
             ping_dones = list(self._ping_dones)
+            stderr_stops = list(self._stderr_stops)
             uncleaned = list(self._uncleaned_procs)
         for ev in ping_dones:
+            ev.set()
+        for ev in stderr_stops:
             ev.set()
         if proc is not None:
             # Never append a watch stop frame to one-shots or un-hello'd links, and always revoke
@@ -630,7 +992,7 @@ class HostLink:
     def join_pingers(self, timeout=None) -> bool:
         ok = True
         with self.lock:
-            threads = list(self._pinger_threads)
+            threads = list(self._pinger_threads) + list(self._stderr_threads)
         cur = threading.current_thread()
         deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
         for t in threads:

@@ -6,15 +6,16 @@ install hooks, choose permissions, read ~/.claude, or configure Lark. No retries
 made after input delivery errors: the caller must resolve uncertain delivery.
 The caller must authenticate the sender and redact text before forwarding to Lark.
 """
+import contextlib
+import inspect
 import json
 import os
 import re
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import envpolicy  # noqa: E402
 import platforms  # noqa: E402
@@ -306,12 +307,14 @@ class HerdrAdapter:
         self._check(binding)
         return self._call(["pane", "read", binding.pane_id, "--source", "visible", "--format", "ansi"], raw=True)
 
-    def prompt(self, binding: Binding, text: str) -> dict:
+    def prompt(self, binding: Binding, text: str,
+               write_guard: Optional[Callable[[], Any]] = None) -> dict:
         try:
             text = remote_agent.sanitize_terminal_text(text, action="prompt")
         except ValueError as exc:
             code = str(exc)
             raise AdapterError("invalid_prompt" if code == "empty_text" else code) from None
+        guard = write_guard if callable(write_guard) else contextlib.nullcontext
         agent = self._check(binding, fresh=True)
         if agent.get("agent_status") == "blocked":
             raise AdapterError("agent_blocked")
@@ -320,10 +323,20 @@ class HerdrAdapter:
         # v0.9.0 consumes text as the second positional argument, even --help.
         # Its parser does NOT support inserting an extra -- before this text.
         # prompt submits Enter itself; NEVER append a second send-keys Enter.
-        return self._call(["agent", "prompt", binding.pane_id, text])
+        with guard():
+            return self._call(["agent", "prompt", binding.pane_id, text])
+
+    def _read_expected_menu_screen(self, binding: Binding, expected_menu: dict) -> str:
+        if expected_menu.get("mode") == "trust":
+            scr = self.read_for_trust(binding, 45)
+            if not isinstance(scr, str) or not scr:
+                raise AdapterError("capture_failed")
+            return scr
+        return self.read(binding, 45)
 
     def send_keys(self, binding: Binding, keys: Sequence[str], *, human: bool,
-                  require_blocked: bool = False) -> dict:
+                  require_blocked: bool = False, expected_menu: Optional[dict] = None,
+                  write_guard: Optional[Callable[[], Any]] = None) -> dict:
         # Sender authentication is the caller's job. Untrusted bots and unauthorized senders get no keys.
         if human is not True:
             raise AdapterError("human_input_required")
@@ -338,11 +351,53 @@ class HerdrAdapter:
             if key not in self.KEYS:
                 raise AdapterError("key_not_allowed")
             normalized.append(key)
+        if expected_menu is not None and not remote_agent.validate_expected_menu_spec(expected_menu):
+            raise AdapterError("bad_expected_menu")
+        eff_blocked = bool(require_blocked or expected_menu is not None)
+        guard = write_guard if callable(write_guard) else contextlib.nullcontext
         agent = self._check(binding, fresh=True)
-        if require_blocked and agent.get("agent_status") != "blocked":
+        if eff_blocked and agent.get("agent_status") != "blocked":
             raise AdapterError("not_in_menu")
-        if require_blocked and len(normalized) > 1:
-            self._call(["agent", "send-keys", binding.pane_id] + normalized[:-1])
+        agent_home = getattr(self, "home", None)
+        if expected_menu is not None:
+            scr0 = self._read_expected_menu_screen(binding, expected_menu)
+            ok_m, why_m = remote_agent.verify_expected_menu(
+                scr0, expected_menu, phase="before", keys=normalized, step_index=0, agent_home=agent_home,
+            )
+            if not ok_m:
+                raise AdapterError(why_m)
+        if eff_blocked and len(normalized) > 1:
+            if expected_menu is not None:
+                res = {}
+                for i, key in enumerate(normalized):
+                    if i > 0:
+                        try:
+                            agent_after = self._check(binding, fresh=True)
+                        except AdapterError as exc:
+                            raise AdapterError(f"delivery_unknown:{exc.code}") from None
+                        if agent_after.get("agent_status") != "blocked":
+                            raise AdapterError("delivery_unknown:left_menu_before_enter")
+                        try:
+                            scr_after = self._read_expected_menu_screen(binding, expected_menu)
+                        except AdapterError as exc:
+                            raise AdapterError(f"delivery_unknown:{exc.code}") from None
+                        phase = "before_enter" if (i == len(normalized) - 1 and key == "enter") else "after_step"
+                        ok_m, why_m = remote_agent.verify_expected_menu(
+                            scr_after, expected_menu, phase=phase, keys=normalized, step_index=i,
+                            agent_home=agent_home,
+                        )
+                        if not ok_m:
+                            raise AdapterError(f"delivery_unknown:{why_m}")
+                    try:
+                        with guard():
+                            res = self._call(["agent", "send-keys", binding.pane_id, key])
+                    except AdapterError as exc:
+                        if i > 0 and exc.code != "leadership_lost" and not exc.code.startswith("delivery_unknown:"):
+                            raise AdapterError(f"delivery_unknown:{exc.code}") from None
+                        raise
+                return res
+            with guard():
+                self._call(["agent", "send-keys", binding.pane_id] + normalized[:-1])
             try:
                 agent_after = self._check(binding, fresh=True)
             except AdapterError as exc:
@@ -350,22 +405,28 @@ class HerdrAdapter:
             if agent_after.get("agent_status") != "blocked":
                 raise AdapterError("delivery_unknown:left_menu_before_enter")
             try:
-                return self._call(["agent", "send-keys", binding.pane_id, normalized[-1]])
+                with guard():
+                    return self._call(["agent", "send-keys", binding.pane_id, normalized[-1]])
             except AdapterError as exc:
+                if exc.code == "leadership_lost" or exc.code.startswith("delivery_unknown:"):
+                    raise
                 raise AdapterError(f"delivery_unknown:{exc.code}") from None
-        return self._call(["agent", "send-keys", binding.pane_id] + normalized)
+        with guard():
+            return self._call(["agent", "send-keys", binding.pane_id] + normalized)
 
     def status(self, binding: Binding) -> str:
         return str(self._check(binding).get("agent_status") or "unknown")
 
     def relaunch(self, binding: Binding, *, name: str, sid: str, model: str = None, effort: str = None,
                  human: bool, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
-                 argv_of: Callable = None, shell_of: Callable = None, alive: Callable = None) -> dict:
+                 argv_of: Callable = None, shell_of: Callable = None, alive: Callable = None,
+                 write_guard: Optional[Callable[[], Any]] = None) -> dict:
         """The owner's /model or /effort: /exit this idle session, then start the same session id again in the same
         pane with the new --model / --effort (Claude Code's own /model and /effort would also change the default
         for every new session). Humans only; refused while busy or with a draft in the input box."""
         if human is not True:
             raise AdapterError("human_input_required")
+        guard = write_guard if callable(write_guard) else contextlib.nullcontext
         agent = self._check(binding)
         status = str(agent.get("agent_status") or "unknown")
         if status not in ("idle", "done"):
@@ -385,7 +446,18 @@ class HerdrAdapter:
             args = remote_agent.kind_relaunch_args(binding.kind, argv, sid, model, effort)
         except ValueError as exc:
             raise AdapterError("unknown_start_flag:" + re.sub(r"[^A-Za-z0-9_\-]", "", str(exc))[:40]) from None
-        self.prompt(binding, "/exit")
+        if write_guard is not None:
+            try:
+                accepts_wg = "write_guard" in inspect.signature(self.prompt).parameters
+            except (TypeError, ValueError):
+                accepts_wg = False
+            if accepts_wg:
+                self.prompt(binding, "/exit", write_guard=write_guard)
+            else:
+                with guard():
+                    self.prompt(binding, "/exit")
+        else:
+            self.prompt(binding, "/exit")
         deadline = clock() + 20
         while (alive or pid_alive)(binding.pid):
             try:
@@ -393,7 +465,8 @@ class HerdrAdapter:
             except AdapterError:
                 dialog = False  # it is on its way out
             if dialog:  # background work after all: answer "Stay", nothing is stopped
-                self._call(["agent", "send-keys", binding.pane_id, "esc"], raw=True)
+                with guard():
+                    self._call(["agent", "send-keys", binding.pane_id, "esc"], raw=True)
                 raise AdapterError("background_work")
             if clock() >= deadline:
                 raise AdapterError("exit_timeout")
@@ -409,11 +482,13 @@ class HerdrAdapter:
             sleep(0.5)
         code = "relaunch_failed"
         safe_name = self._agent_name(name, binding.kind)
+        cmd = [self.executable, "agent", "start", safe_name, "--kind", binding.kind,
+               "--pane", binding.pane_id, "--timeout", "60000", "--"] + args
+        env = self._env()
         for attempt in range(4):
             try:
-                result = self.run([self.executable, "agent", "start", safe_name, "--kind", binding.kind,
-                                   "--pane", binding.pane_id, "--timeout", "60000", "--"] + args,
-                                  capture_output=True, text=True, env=self._env(), timeout=90)
+                with guard():
+                    result = self.run(cmd, capture_output=True, text=True, env=env, timeout=90)
             except (subprocess.TimeoutExpired, OSError):
                 raise AdapterError("relaunch_unknown") from None
             if not result.returncode or "agent_not_ready" in (result.stderr or ""):
@@ -467,7 +542,8 @@ class HerdrAdapter:
                         .lstrip("-") in IDLE_SHELLS for x in procs))
 
     def resume_session(self, workspace_id: str, cwd: str, name: str, args: Sequence[str], label: str,
-                       kind: str = "claude", preferred_pane: str = None) -> dict:
+                       kind: str = "claude", preferred_pane: str = None,
+                       write_guard: Optional[Callable[[], Any]] = None) -> dict:
         """After the Mac or herdr restarted: the session started again with `claude <args>` (args carry --resume
         <its id>; for codex / agy see remote_agent.kind_relaunch_args). In its own old pane when herdr kept it as an
         idle shell (preferred_pane, checked by _reusable), so restarts do not pile up empty tabs; else in a new tab."""
@@ -475,48 +551,91 @@ class HerdrAdapter:
             raise AdapterError("unknown_agent_kind")
         if workspace_id not in self.allowed:
             raise AdapterError("binding_outside_scope")
+        guard = write_guard if callable(write_guard) else contextlib.nullcontext
         reused = bool(preferred_pane) and self._reusable(self._target(preferred_pane), workspace_id, cwd)
+        created_tab_id = None
         if reused:
             pane = preferred_pane
         else:
-            created = self._call(["tab", "create", "--workspace", self._target(workspace_id), "--cwd", cwd,
-                                  "--label", label[:60] or name, "--no-focus"])
-            pane = (created.get("root_pane") or {}).get("pane_id") or created.get("pane_id")
+            with guard():
+                created = self._call(["tab", "create", "--workspace", self._target(workspace_id), "--cwd", cwd,
+                                      "--label", label[:60] or name, "--no-focus"])
+            if isinstance(created, dict):
+                pane = (created.get("root_pane") or {}).get("pane_id") or created.get("pane_id")
+                created_tab_id = created.get("tab_id") or (created.get("tab") or {}).get("tab_id")
+            else:
+                pane = None
         if not isinstance(pane, str) or not pane:
             raise AdapterError("tab_create_returned_no_pane")
+        cmd = [self.executable, "agent", "start", self._agent_name(name, kind), "--kind", kind,
+               "--pane", pane, "--timeout", "60000", "--"] + list(args)
+        env = self._env()
         try:
-            result = self.run([self.executable, "agent", "start", self._agent_name(name, kind), "--kind", kind,
-                               "--pane", pane, "--timeout", "60000", "--"] + list(args), capture_output=True, text=True,
-                              env=self._env(), timeout=90)
+            with guard():
+                result = self.run(cmd, capture_output=True, text=True, env=env, timeout=90)
         except (subprocess.TimeoutExpired, OSError):
             raise AdapterError("resume_unknown") from None
+        except AdapterError as exc:
+            if created_tab_id and exc.code == "resume_revoked":
+                try:
+                    self._call(["tab", "close", created_tab_id])
+                except Exception:
+                    pass
+            raise
         if result.returncode and "agent_not_ready" not in (result.stderr or ""):
             raise AdapterError("resume_failed")
         return {"pane": pane, "reused": reused}
 
-    def type_text(self, binding: Binding, text: str, *, human: bool) -> dict:
+    def type_text(self, binding: Binding, text: str, *, human: bool,
+                  expected_menu: Optional[dict] = None,
+                  write_guard: Optional[Callable[[], Any]] = None) -> dict:
         """Literal text then Enter, for a custom answer inside a menu (`/type`). Authorized owner only, blocked menu only.
 
         agent prompt refuses blocked agents by design, so menus use pane send-text after the identity and menu checks.
         """
         if human is not True:
             raise AdapterError("human_input_required")
+        if expected_menu is not None and not remote_agent.validate_expected_menu_spec(expected_menu):
+            raise AdapterError("bad_expected_menu")
         try:
             text = remote_agent.sanitize_terminal_text(text, action="type")
         except ValueError as exc:
             code = str(exc)
             raise AdapterError("invalid_prompt" if code == "empty_text" else code) from None
+        guard = write_guard if callable(write_guard) else contextlib.nullcontext
         agent = self._check(binding, fresh=True)
         if agent.get("agent_status") != "blocked":
             raise AdapterError("not_in_menu")
-        self._call(["pane", "send-text", binding.pane_id, text])
+        agent_home = getattr(self, "home", None)
+        if expected_menu is not None:
+            scr0 = self._read_expected_menu_screen(binding, expected_menu)
+            ok_m, why_m = remote_agent.verify_expected_menu(
+                scr0, expected_menu, phase="before", agent_home=agent_home,
+            )
+            if not ok_m:
+                raise AdapterError(why_m)
+        with guard():
+            self._call(["pane", "send-text", binding.pane_id, text])
         try:
             agent_after = self._check(binding, fresh=True)
         except AdapterError as exc:
             raise AdapterError(f"delivery_unknown:{exc.code}") from None
         if agent_after.get("agent_status") != "blocked":
             raise AdapterError("delivery_unknown:left_menu_before_enter")
+        if expected_menu is not None:
+            try:
+                scr_after = self._read_expected_menu_screen(binding, expected_menu)
+            except AdapterError as exc:
+                raise AdapterError(f"delivery_unknown:{exc.code}") from None
+            ok_m, why_m = remote_agent.verify_expected_menu(
+                scr_after, expected_menu, phase="before_enter", typed_text=text, agent_home=agent_home,
+            )
+            if not ok_m:
+                raise AdapterError(f"delivery_unknown:{why_m}")
         try:
-            return self._call(["agent", "send-keys", binding.pane_id, "enter"])
+            with guard():
+                return self._call(["agent", "send-keys", binding.pane_id, "enter"])
         except AdapterError as exc:
+            if exc.code == "leadership_lost" or exc.code.startswith("delivery_unknown:"):
+                raise
             raise AdapterError(f"delivery_unknown:{exc.code}") from None
