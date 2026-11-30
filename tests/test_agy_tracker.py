@@ -64,6 +64,35 @@ class AgyTrackerTests(unittest.TestCase):
         t = tr.flush()
         self.assertEqual((t.reply, t.error), ("先读配置。", False))
 
+    def test_a_tool_error_the_model_went_on_from_is_not_reported_later(self):
+        """Seen on a server: edit_file missed, the model fixed it and kept working; a later flush posted a red card
+        with the old error although nothing was wrong."""
+        tr, turns = run([user(1, "改一下"), step(2, "PLANNER_RESPONSE", content="", tool_calls=[{"name": "edit_file"}]),
+                         step(3, "GENERIC", status="ERROR", error="edit_file: target content not found"),
+                         step(4, "PLANNER_RESPONSE", content="", tool_calls=[{"name": "view_file"}]),
+                         step(5, "GENERIC", content="Showing lines 1-40")])
+        self.assertEqual(turns, [])
+        t = tr.flush()
+        self.assertEqual((t.reply, t.error), ("（这一轮没有文字回复）", False))
+
+    def test_a_new_tool_error_after_that_is_still_reported(self):
+        tr, _ = run([user(1, "改一下"), step(2, "PLANNER_RESPONSE", content="", tool_calls=[{"name": "edit_file"}]),
+                     step(3, "GENERIC", status="ERROR", error="edit_file: target content not found"),
+                     step(4, "PLANNER_RESPONSE", content="", tool_calls=[{"name": "run_command"}]),
+                     step(5, "GENERIC", status="ERROR", error="cannot kill task: status DONE")])
+        t = tr.flush()
+        self.assertTrue(t.error)
+        self.assertIn("cannot kill task", t.reply)
+        self.assertNotIn("edit_file", t.reply)
+
+    def test_a_successful_sibling_in_the_same_batch_does_not_hide_the_error(self):
+        tr, _ = run([user(1, "看下"), step(2, "PLANNER_RESPONSE", content="", tool_calls=[{"name": "a"}, {"name": "b"}]),
+                     step(3, "GENERIC", status="ERROR", error="file does not exist"),
+                     step(4, "GENERIC", content="ok")])
+        t = tr.flush()
+        self.assertTrue(t.error)
+        self.assertIn("file does not exist", t.reply)
+
     def test_the_tool_error_is_forgotten_with_the_turn(self):
         tr, turns = run([user(1, "一"), step(2, "GENERIC", status="ERROR", error="file does not exist"),
                          step(3, "PLANNER_RESPONSE", content="好了。"), user(4, "二")])

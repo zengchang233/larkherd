@@ -298,7 +298,9 @@ class AgyTracker:
     A failed tool step (a GENERIC step with status ERROR, e.g. "file does not exist" or a refused permission) does not
     end the turn: the model reads the error and goes on. Ending the turn there posted a red card with the bare error,
     then the real reply a few seconds later. Only a failed model response ends it as an error; a tool error is kept
-    for flush(), in case the session stops without replying."""
+    for flush(), in case the session stops without replying, until the model's next response shows it went on. A
+    successful sibling in the same batch of tool calls does not clear it: that says nothing about the failed call.
+    (A remote tail carries only failed tool steps; successful tool output stays on the host.)"""
 
     def __init__(self):
         self._reset()
@@ -334,6 +336,7 @@ class AgyTracker:
             content = str(entry.get("content") or "")
             if entry.get("status") not in (None, "DONE") or entry.get("error"):
                 return self._finish(content.strip() or str(entry.get("error") or entry.get("status")), error=True)
+            self.tool_error = None  # the model read the tool's error and went on: it is handled
             if entry.get("tool_calls"):
                 self.after_tool = [content] if content.strip() else []
                 return None

@@ -669,6 +669,76 @@ class GroupManagerTests(unittest.TestCase):
         self.assertIn("new answer", texts)
         self.assertNotIn("old answer", texts)
 
+    def agy_mid_turn(self):
+        """alpha as an agy session in the middle of a turn: a prompt and a tool call so far, herdr saying idle."""
+        self.ready()
+        self.gm.trackers["w1/alpha"] = transcript.tracker_for("agy")
+        iso = lambda t: datetime.datetime.utcfromtimestamp(t).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.write({"type": "USER_INPUT", "status": "DONE", "source": "USER_EXPLICIT", "created_at": iso(self.now[0] + 1),
+                    "content": "<USER_REQUEST>\n跑一下\n</USER_REQUEST>"},
+                   {"type": "PLANNER_RESPONSE", "status": "DONE", "source": "MODEL", "created_at": iso(self.now[0] + 2),
+                    "content": "", "tool_calls": [{"name": "run_command"}]})
+        self.adapter.status_value = "idle"  # herdr says idle in the middle of agy's work
+        self.gm.tail()
+        self.assertTrue(self.gm.trackers["w1/alpha"].active)
+        self.sent.clear()
+        return iso
+
+    def closing_cards(self):
+        return [s["text"] for s in self.sent if "没有文字回复" in s["text"] or "出错" in s["text"]]
+
+    def test_an_agy_turn_still_writing_is_not_closed_on_herdr_idle(self):
+        """Seen on a server: herdr said idle while agy wrote a step every few seconds; every 20 s or so the group got
+        an empty "no text reply" card."""
+        iso = self.agy_mid_turn()
+        for _ in range(40):  # ten minutes, a tool output line every 15 s
+            self.now[0] += 15
+            self.write({"type": "GENERIC", "status": "DONE", "source": "MODEL", "created_at": iso(self.now[0]),
+                        "content": "ok"})
+            self.gm.tail()
+        self.assertEqual(self.closing_cards(), [])
+        self.now[0] += groups.GroupManager.FLUSH_AFTER - 1
+        self.gm.tail()
+        self.assertEqual(self.closing_cards(), [])
+        self.now[0] += 2  # idle and silent for the whole wait: the turn really stopped
+        self.gm.tail()
+        cards = self.closing_cards()
+        self.assertEqual(len(cards), 1)
+        self.assertIn("（这一轮没有文字回复）", cards[0])
+        self.assertFalse(self.gm.trackers["w1/alpha"].active)
+
+    def test_a_tail_batch_whose_lines_were_all_left_on_the_host_still_counts(self):
+        """A server tail leaves agy's tool output on the host; the batch still moves the offset (at most a minute
+        apart, remote_agent.EMPTY_EVERY), and that is progress."""
+        self.agy_mid_turn()
+
+        class HostFiltered:
+            offset, moving = 0, True
+
+            def read(self, limit=0):
+                if self.moving:
+                    self.offset += 100
+                return []
+        tail = self.gm.tails["w1/alpha"] = HostFiltered()
+        for _ in range(12):
+            self.now[0] += 60
+            self.gm.tail()
+        self.assertEqual(self.closing_cards(), [])
+        tail.moving = False
+        self.now[0] += groups.GroupManager.FLUSH_AFTER + 1
+        self.gm.tail()
+        self.assertEqual(len(self.closing_cards()), 1)
+
+    def test_a_busy_status_resets_the_wait(self):
+        self.agy_mid_turn()
+        self.now[0] += groups.GroupManager.FLUSH_AFTER - 10
+        self.adapter.status_value = "working"
+        self.gm.tail()
+        self.adapter.status_value = "idle"
+        self.now[0] += 20
+        self.gm.tail()
+        self.assertEqual(self.closing_cards(), [])
+
     def test_blocked_session_gets_menu_instead_of_task(self):
         self.ready()
         self.adapter.status_value = "blocked"

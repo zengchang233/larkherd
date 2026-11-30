@@ -2273,7 +2273,12 @@ class GroupManager:
                 # No transcript yet (still on a startup dialog such as folder trust): nothing to post, but the
                 # blocked-menu check below must still run, or the dialog never reaches the group.
                 floor = g.get("created")
-                for entry in (tail.read() if tail and tracker else []):
+                before = getattr(tail, "offset", None)
+                entries = tail.read() if tail and tracker else []
+                # The transcript grew: the session is still working, whatever herdr says. A remote tail moves its
+                # offset on batches whose lines were all filtered out too (agy tool output), at most a minute apart.
+                moved = bool(tail and tracker) and getattr(tail, "offset", None) != before
+                for entry in entries:
                     when = transcript.entry_time(entry)
                     if floor and when is not None and when < floor:
                         # A forked or resumed session writes its whole copied history (original timestamps) into
@@ -2293,7 +2298,7 @@ class GroupManager:
                         continue
                     g["agent_status"] = status
                     if tracker is not None and hasattr(tracker, "flush"):
-                        self._maybe_flush(key, g, tracker, status)
+                        self._maybe_flush(key, g, tracker, status, moved)
                     if g.get("remote"):
                         self._remote_notice(g, status)
                     if status == "blocked" and not g.get("restarting"):
@@ -2319,13 +2324,17 @@ class GroupManager:
                             self._post(g, f"上一轮因为连接错误中断，没有自动续跑（{exc.code}）。", level=levels.ACTION)
             self.save()
 
-    FLUSH_AFTER = 20  # seconds herdr says idle before an open codex / agy turn is closed without an end line
+    # Seconds herdr must say idle while the transcript stays silent before an open codex / agy turn is closed without
+    # an end line. herdr reports agy idle in the middle of its work, and agy can go minutes between transcript lines
+    # (long thinking, long tool runs); a turn that really stopped without a reply is rare, so waiting long costs little.
+    FLUSH_AFTER = 300
 
-    def _maybe_flush(self, key, g, tracker, status):
+    def _maybe_flush(self, key, g, tracker, status, moved=False):
         if status not in ("idle", "done") or not tracker.active:
             g.pop("idle_since", None)
             return
-        g.setdefault("idle_since", int(self.clock()))
+        if moved or "idle_since" not in g:
+            g["idle_since"] = int(self.clock())  # quiet is counted from the transcript's last growth
         if self.clock() - g["idle_since"] >= self.FLUSH_AFTER:
             g.pop("idle_since", None)
             turn = tracker.flush()
