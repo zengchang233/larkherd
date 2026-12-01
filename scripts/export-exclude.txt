@@ -48,6 +48,11 @@ router/group_style.json
 router/sessions_registry.txt
 router/server_sessions.json
 router/server_state.json
+router/.prev-*/
+router/.tmp-tasks/
+router/notify-files/
+router/groups.resets.json
+router/outbox-rejected.json
 
 # 收到的附件、语音、跨会话队列、群记录、工作文档状态、测试注入
 router/inbox/

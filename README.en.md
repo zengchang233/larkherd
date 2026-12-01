@@ -124,7 +124,7 @@ Copy the block below and send it to your coding agent (such as Claude Code or Co
 ```text
 Please install and configure larkherd for me.
 
-1. Repository URL: https://github.com/zengchang233/larkherd.git (private repo; access is required first).
+1. Repository URL: https://github.com/zengchang233/larkherd.git (public repository).
 2. Read README.md and docs/agent-checklist.md in full first, and follow the checklist strictly step by step.
 3. Setup mode for this run: <Mac only / Linux only / Both>.
 4. Before running install.py, run it with --dry-run first and show me the planned steps for confirmation.
@@ -152,10 +152,11 @@ Please install and configure larkherd for me.
 
 | Command | Behavior |
 |---|---|
-| `@bot <task>` | Sends the task directly into the terminal (when stuck at a menu, send `@bot 2` to pick item N) |
-| `/status` | Status, actual model and effort of the last turn, session ID, and the last 12 lines of the screen (owner does not need `@`; others must `@`) |
-| `/screen` | Returns the full screen (45 lines) (owner does not need `@`; others must `@`) |
+| `@bot <task>` | Sends the task directly into the terminal (when stuck at a menu, the owner sends `@bot 2` to pick item N); in local groups, colleagues and other bots can only send plain-text tasks |
+| `/status` | Status, actual model and effort of the last turn, session ID, and the last 12 lines of the screen (owner only, no `@` needed) |
+| `/screen` | Returns the full screen (45 lines) (owner only, no `@` needed) |
 | `/model` | Views or safely reopens the session with the same session ID to switch models (owner only, no `@` needed) |
+| `/uncertain` | Lists outputs whose delivery is uncertain and that were not resent automatically; after checking, archive them with `/uncertain ack <ID>` or `/uncertain clear` (owner only, no `@` needed) |
 | `/exit` | Gracefully exits the session (waits up to 20 seconds) and dissolves the group (owner only, no `@` needed) |
 
 To pick up a session you already closed, just DM the front desk, e.g. 「把上次关掉的那个……接着做」 (continue the one I closed last time). The front desk takes it up again under its original session ID in a new group, with the session's own context intact; when it is not sure which one you mean, it lists the candidates for you to confirm first (see [guide 4.2](docs/usage.md#42-spawn_sessionpy新开会话接回已关闭的旧会话)).
@@ -467,7 +468,7 @@ Top issues are summarized below. See all 37 items in [Common pitfalls and troubl
 See [Security notes](docs/security.md) for the full security model. Understand these boundaries before going live:
 
 - **Bypass permission scope**: Claude Code (`--dangerously-skip-permissions`), Codex (`--dangerously-bypass-approvals-and-sandbox`), agy (`--dangerously-skip-permissions`), and the front desk all run with approvals bypassed. Anyone or any bot allowed to dispatch tasks in a group can effectively run commands as your user on that machine.
-- **Identity and default read-only**: DMs accept only `USER_OPEN_ID` (Mac) or the paired `open_id` (server). Remote groups default to read-only, and even after enabling input, only the group owner is accepted. Session-side scripts verify identity via the process tree.
+- **Identity and group permissions**: DMs accept only `USER_OPEN_ID` (Mac) or the paired `open_id` (server). In local groups, colleagues and other bots can only send plain-text tasks; every command, key press, menu choice, `/type`, and attachment is accepted from the group owner only. Remote groups are read-only by default, and even after input is enabled, only the group owner is accepted. Session-side scripts verify identity through the process tree; forged session environment variables do not count.
 - **No credentials in code or config**: The Mac bot Secret lives in `lark-cli` storage (and in `~/.config/lark-bridge/app.json` with mode 0600 on the server if `remote_lark_setup.py` was run). The server bot Secret lives in `~/.config/lark-bridge/server-app.json` (0600) on the server and in the lark-cli store initialized from it by the primary node (`~/.config/lark-bridge/lark-cli/<node>`), passed over ssh stdin with no copy kept on Mac. All outbound text is automatically redacted.
 - **Never bypass access control**: When `ACCESS_GATE` is configured, the bridge never auto-approves or bypasses it; it only notifies you to handle it manually.
 - **Shared `/home` boundary**: `0600` permissions isolate other regular users only; machine administrators and root can still read your credentials and session transcripts.

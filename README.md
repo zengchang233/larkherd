@@ -120,7 +120,7 @@
 ```text
 请帮我安装和配置 larkherd。
 
-1. 仓库地址：https://github.com/zengchang233/larkherd.git（私有仓库，需先有访问权限）。
+1. 仓库地址：https://github.com/zengchang233/larkherd.git（公开仓库）。
 2. 先完整阅读 README.md 和 docs/agent-checklist.md，并严格按清单逐步执行。
 3. 本次装法：<只装 Mac / 只装 Linux / 两边都装>。
 4. 运行 install.py 之前，先带 --dry-run 跑一遍，把计划要做的步骤展示给我确认。
@@ -148,10 +148,11 @@
 
 | 命令 | 行为 |
 |---|---|
-| `@机器人 <任务>` | 作为任务打进终端（卡菜单时发 `@机器人 2` 选第 N 项） |
-| `/status` | 状态、最近一轮实际模型与强度、会话号 + 屏幕最后 12 行（群主不用 `@`，他人要 `@`） |
-| `/screen` | 返回整屏（45 行）（群主不用 `@`，他人要 `@`） |
+| `@机器人 <任务>` | 作为任务打进终端（卡菜单时群主发 `@机器人 2` 选第 N 项）；本机群的同事和其他机器人只能发纯文字任务 |
+| `/status` | 状态、最近一轮实际模型与强度、会话号 + 屏幕最后 12 行（仅群主，不用 `@`） |
+| `/screen` | 返回整屏（45 行）（仅群主，不用 `@`） |
 | `/model` | 查看或以同一会话号安全重开切换模型（仅群主，不用 `@`） |
+| `/uncertain` | 查看送达不确定、没有自动重发的输出，核对后用 `/uncertain ack <ID>` 或 `/uncertain clear` 归档（仅群主，不用 `@`） |
 | `/exit` | 优雅退出会话（最多等 20 秒）并解散群（仅群主，不用 `@`） |
 
 想接着做已经关掉的会话，直接私信前台「把上次关掉的那个……接着做」：前台按原会话号接回，建一个新群，会话自己的上下文都在；拿不准是哪个时会先把候选列给你确认（见 [手册 4.2](docs/usage.md#42-spawn_sessionpy新开会话接回已关闭的旧会话)）。
@@ -463,7 +464,7 @@ python3 install.py --platform linux --check
 完整安全模型见 [安全说明](docs/security.md)，上线前必须明确以下边界：
 
 - **bypass 权限范围**：桥启动的 Claude Code（`--dangerously-skip-permissions`）、Codex（`--dangerously-bypass-approvals-and-sandbox`）、agy（`--dangerously-skip-permissions`）和前台均跳过审批。任何被你允许在群里派活的人或机器人，实质上都能以你的账号在该机器上执行命令。
-- **身份与默认只读**：私信只认 `USER_OPEN_ID`（Mac）或配对后的 `open_id`（服务器）；远端群默认只出不进，开启后仍只认群主本人；会话侧脚本按进程树校验身份。
+- **身份与群权限**：私信只认 `USER_OPEN_ID`（Mac）或配对后的 `open_id`（服务器）；本机群里同事和其他机器人只能发纯文字任务，所有命令、按键、菜单选择、`/type` 和附件只认群主本人；远端群默认只出不进，开启输入后仍只认群主本人；会话侧脚本按进程树校验身份，伪造会话环境变量无效。
 - **凭据不进代码与配置**：Mac 机器人 Secret 存在 `lark-cli` 存储里（跑过 `remote_lark_setup.py` 的话，服务器 `~/.config/lark-bridge/app.json` 也有一份，0600）；服务器机器人 Secret 存在服务器 `~/.config/lark-bridge/server-app.json`（0600）以及主节点据此初始化的 lark-cli 存储（`~/.config/lark-bridge/lark-cli/<节点>`）里，经 ssh stdin 传入，Mac 不留副本；所有外发文本自动脱敏。
 - **不绕过访问控制**：配置 `ACCESS_GATE` 时，桥从不自动批准或绕过，只通知你本人处理。
 - **共享 `/home` 边界**：`0600` 权限仅隔离其他普通用户，机器管理员/root 仍可读你的凭据和会话记录。

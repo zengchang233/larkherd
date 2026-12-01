@@ -36,6 +36,11 @@ router/group_style.json
 router/sessions_registry.txt
 router/server_sessions.json
 router/server_state.json
+router/.prev-*/
+router/.tmp-tasks/
+router/notify-files/
+router/groups.resets.json
+router/outbox-rejected.json
 
 # Received attachments, voice, queues, group logs, work-doc state, test injection
 router/inbox/
